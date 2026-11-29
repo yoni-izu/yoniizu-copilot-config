@@ -13,10 +13,29 @@ judged only on that host. Elsewhere the status is `remote`.
 
 ## Id
 
-`<runner>-<host|target>-<YYYYmmddTHHMMSSZ>-<4 hex>`, matching
+`<runner>-<host|target>-[<label-slug>-]<YYYYmmddTHHMMSSZ>-<4 hex>`, matching
 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. The directory name is the id. A caller may
 pass its own id (for example, mctl generates it locally, then launches the job
 remotely under the same id).
+
+## Name
+
+Every job needs a functional name. `job run` refuses (exit 2) unless it gets
+`--label TEXT` or an explicit `-t ID`. With a label and no id, the id carries
+the label's slug: lower case, `[a-z0-9-]`, at most 40 characters
+(`jobs.slug`/`jobs.new_id(..., label)`).
+
+`jobs.display_name(id, label, cmd)` returns `(name, derived)`, and every view
+(the portal, `job list`) uses it. It picks the first that applies:
+
+1. the `label`;
+2. a custom id, humanised (trailing UTC and hex parts are stripped, and `-`/`_`
+   become spaces);
+3. a name derived from `cmd.sh`, with `derived=True`. Examples:
+   `BMC: netstat, bmccli device oam-status`, `pilot sat details`,
+   `fw_ctl por_safe_reset`, `capture.py`.
+
+Names are capped at 60 characters. Records are never rewritten to add a name.
 
 ## Files
 
@@ -28,7 +47,8 @@ remotely under the same id).
 | `target` | launcher | the machine or mctl target the job is *about* (optional) |
 | `cwd` | launcher | working directory / workspace on `host` (busy-guard key) |
 | `local_cwd` | pointer only | the local workspace a remote job mirrors |
-| `user`, `label` | launcher | free text |
+| `user` | launcher | free text |
+| `label` | launcher | the job's functional name (what it does); shown by the portal |
 | `cmd.sh` | launcher | the script that runs |
 | `started` | launcher | ISO UTC `YYYY-mm-ddTHH:MM:SSZ` |
 | `pid` | wrapper | session leader (process group id) |

@@ -77,6 +77,16 @@ class Local(Base):
         self.assertEqual(rows["ok"]["last_line"], "last words")
         self.assertIn("old", {r["tag"] for r in pj.list_local(None, reg=REG)})
 
+    def test_rows_carry_a_functional_name(self):
+        gen = "pilot-srv12-20261126T120009Z-6b16"
+        d = self.job(gen, rc="0", target="srv12")
+        (d / "cmd.sh").write_text("rtk proxy timeout 18s pilot -t srv12 sat details\n")
+        lab = self.job("pilot-srv12-x-20261126T120010Z-0001", rc="0")
+        (lab / "label").write_text("C2C snapshot\n")
+        rows = {r["tag"]: r for r in pj.list_local(None, reg=REG)}
+        self.assertEqual((rows[gen]["name"], rows[gen]["name_derived"]), ("pilot sat details", True))
+        self.assertEqual((rows[lab.name]["name"], rows[lab.name]["name_derived"]), ("C2C snapshot", False))
+
     def test_reused_pid_is_not_running(self):
         self.job("reuse", rc="", pid=os.getpid())   # alive, but not this job's wrapper
         (r,) = pj.list_local(None, reg=REG)
@@ -145,6 +155,7 @@ class Bmc(Base):
         self.assertEqual(rows["fl1"]["status"], "running")
         self.assertTrue(rows["fl1"]["stop_refusal"])
         self.assertEqual(rows["ok1"]["status"], "passed")
+        self.assertEqual((rows["ok1"]["name"], rows["ok1"]["name_derived"]), ("ok1", False))
 
     def test_failed_read_keeps_rows_and_ages_them(self):
         t0 = 1_800_000_000

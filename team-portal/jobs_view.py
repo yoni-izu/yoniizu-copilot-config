@@ -75,7 +75,7 @@ def to_row(r: dict, now: float) -> dict:
         "id": r["id"] if bmc else "job:" + r["tag"], "job_id": "" if bmc else r["tag"],
         "runner_name": "bmcjob" if bmc else (r.get("runner") or "pilot"), "target": r["target"] or UNATTRIBUTED, "attributed": bool(r["target"]),
         "dest": "bmc" if bmc else "", "kind": "bmcjob" if bmc else "job",
-        "ws": "", "ws_label": r["tag"], "tag": r["tag"], "cmd": r.get("cmd", ""),
+        "ws": "", "ws_label": r.get("name") or r["tag"], "name_derived": bool(r.get("name_derived")), "tag": r["tag"], "cmd": r.get("cmd", ""),
         "started": _iso(r["started_ts"]), "finished": "" if running else _iso(end),
         "started_ts": r["started_ts"], "duration": dur, "duration_h": _dur(dur),
         "age_h": int((now - r["started_ts"]) // 3600) if r["started_ts"] else 0,

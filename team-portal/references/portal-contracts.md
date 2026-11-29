@@ -888,7 +888,12 @@ navigation badge continues to count confirmed running delegated jobs; the separa
   running, stale, per-target `target_state`, nav badge, pulse). Local-record rows carry
   `source` `pilot-local`, id `job:<record id>` and `job_id`; `pj:L:<id>` is still accepted.
   Legacy BMC rows are `pilot-bmc`, ids `pj:B:<target>:<tag>`. The Kind cell shows the runner
-  name, and the **Source** multi-select filters Delegated / Flash / Local job / Legacy bmcjob. The target is the `job run -T <target>` record, else a
+  name, and the **Source** multi-select filters Delegated / Flash / Local job / Legacy bmcjob.
+  The Workspace/name cell of a pilot row shows the job's functional name in bold,
+  from `jobs.display_name`: the `label`, else a humanised custom id, else a name derived from
+  the command. A derived name is muted and italic, with a tooltip asking for `--label`. The
+  record id follows in small grey monospace, and the live card shows the same pair. Delegated
+  rows keep their workspace label. The target is the `job run -T <target>` record, else a
   known name guessed from the command/host/tag, else `(unattributed)` (muted; it never scopes Refresh).
   Local rows are read from `~/.jobs` (a `portal-pilot-jobs` thread polls them for start/finish
   notifications). bmcjob rows come from a per-target cache that **Refresh status** fills through

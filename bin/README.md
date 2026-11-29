@@ -10,8 +10,8 @@ is unclear.
 |------|---------|
 | `wip`, `wip-deploy` | Multi-repo workspace operations and remote installation |
 | `mctl`, `vmctl`, `setup_machine.sh` | Machine delegation and compatibility helpers |
-| `job` | Detached jobs in the shared `~/.jobs/<id>/` record (format: `lib/jobs.md`); also installed on mctl targets |
-| `lsctl`, `bmcjob` | Local lab console; `bmcjob` is retired: `run` is refused (use `job run --kind bmc -T <t> -- mctl -t <t> bmc '<cmd>'`), the rest only drains old BMC jobs |
+| `job` | Detached jobs in the shared `~/.jobs/<id>/` record (format: `lib/jobs.md`); `run` needs `--label` or `-t ID`; also installed on mctl targets |
+| `lsctl`, `bmcjob` | Local lab console; `bmcjob` is retired: `run` is refused (use `job run --kind bmc -T <t> --label '<what>' -- mctl -t <t> bmc '<cmd>'`), the rest only drains old BMC jobs |
 | `sat` | Read-only client for SAT inventory, allocation, workflow and power status APIs |
 | `fw-deploy` | Launcher for `skills/fw-deploy/scripts/fw_deploy.py` |
 

@@ -4,12 +4,13 @@
 # Format: ~/.copilot/lib/jobs.md (Python twin: ~/.copilot/lib/jobs.py).
 #
 #   job run [opts] [--] '<cmd>'   launch detached, print the job id (returns at once)
-#       -t|--id ID        job id (default <runner>-<host>-<UTC>-<rand>)
+#     A job needs a functional name: --label TEXT and/or -t ID (refused otherwise).
+#       -t|--id ID        job id (default <runner>-<target|host>-<label-slug>-<UTC>-<rand>)
 #       -T|--target NAME  machine the job is about (default $PILOT_TARGET)
 #       --runner NAME     pilot (default) | mctl | flash
 #       --kind NAME       job (default) | build | test | run | bmc | ...
 #       --cwd DIR         run in DIR (also the busy-guard key)
-#       --label TEXT      free-text label
+#       --label TEXT      what the job does, e.g. "C2C + CCE snapshot x3" (portal name)
 #       --plain           NO_COLOR=1 TERM=dumb, strip ANSI from the log
 #       --unstoppable P   space-separated phases 'job kill' refuses
 #   job status [ID]          RUNNING / DONE rc=N / CANCELLED / DIED / REMOTE
@@ -92,10 +93,17 @@ cmd_run() {
 		esac
 	done
 	[[ $# -gt 0 ]] || die "run needs a command"
+	if [[ -z "$id" && -z "${label//[[:space:]]/}" ]]; then
+		echo "job: name the job: --label 'what it does' (or -t <functional-id>)" >&2
+		echo "  e.g. job run -T srv12 --label 'C2C + CCE snapshot' -- '<cmd>'" >&2
+		exit 2
+	fi
 	safe "$runner" || die "bad runner: $runner"
 	safe "$kind" || die "bad kind: $kind"
 	[[ -z "$target" ]] || safe "$target" || die "bad target: $target"
-	[[ -n "$id" ]] || id="$runner-${target:-$HOST}-$(date -u +%Y%m%dT%H%M%SZ)-$(printf '%04x' $((RANDOM % 65536)))"
+	local slug
+	slug=$(printf '%s' "$label" | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9]+/-/g' | cut -c1-40 | sed -E 's/^-+//; s/-+$//')
+	[[ -n "$id" ]] || id="$runner-${target:-$HOST}-${slug:+$slug-}$(date -u +%Y%m%dT%H%M%SZ)-$(printf '%04x' $((RANDOM % 65536)))"
 	safe "$id" || die "bad job id: $id"
 	[[ -z "$cwd" || -d "$cwd" ]] || die "no such directory: $cwd"
 	local jd="$JOBS_ROOT/$id"
@@ -166,7 +174,9 @@ line_of() {
 	esac
 	local word=${st^^}
 	[[ "$st" == passed || "$st" == failed ]] && word=DONE
-	echo "$id $word $extra since=$(field "$jd" started) log=$(wc -c <"$jd/log" 2>/dev/null || echo 0)B"
+	local label
+	label=$(field "$jd" label)
+	echo "$id $word $extra since=$(field "$jd" started) log=$(wc -c <"$jd/log" 2>/dev/null || echo 0)B${label:+ — $label}"
 }
 
 cmd_status() {

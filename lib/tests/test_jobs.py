@@ -62,7 +62,7 @@ class JobsTest(unittest.TestCase):
         cwd.mkdir()
         jid = self.run_job("--runner", "mctl", "--kind", "build", "--cwd", str(cwd),
                            "-T", "vm", "--label", "a b", "--", "pwd; echo $JOB_ID; exit 3")
-        self.assertTrue(jid.startswith("mctl-vm-"), jid)
+        self.assertRegex(jid, r"^mctl-vm-a-b-\d{8}T\d{6}Z-[0-9a-f]{4}$")
         rec = self.settle(jid)
         self.assertEqual((rec["status"], rec["rc"], rec["runner"], rec["kind"], rec["target"]),
                          ("failed", 3, "mctl", "build", "vm"))
@@ -76,7 +76,7 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(row[13], jid)
 
     def test_plain_strips_ansi_and_sets_term(self):
-        jid = self.run_job("--plain", "printf '\\033[31mred\\033[0m %s\\n' \"$TERM\"")
+        jid = self.run_job("--plain", "--label", "ansi", "printf '\\033[31mred\\033[0m %s\\n' \"$TERM\"")
         rec = self.settle(jid)
         self.assertEqual(rec["status"], "passed")
         log = Path(rec["log"]).read_text()
@@ -95,7 +95,7 @@ class JobsTest(unittest.TestCase):
         self.assertIn("__JOB_KILL__ DIED", self.sh("kill", jid).stdout)
 
     def test_python_stop_and_unstoppable_phase(self):
-        jid = self.run_job("--unstoppable", "write verify",
+        jid = self.run_job("--unstoppable", "write verify", "--label", "phased",
                            f"echo '{{\"type\":\"phase\",\"phase\":\"write\"}}' > {self.root}/$JOB_ID/events.jsonl; sleep 30")
         time.sleep(0.4)
         self.assertIn("refusing", jobs.stop(jid, base=self.root)["error"])
@@ -108,7 +108,7 @@ class JobsTest(unittest.TestCase):
 
     def test_busy_guard_local_and_remote(self):
         cwd = str(Path(self.tmp.name))
-        jid = self.run_job("--cwd", cwd, "sleep 30")
+        jid = self.run_job("--cwd", cwd, "--label", "busy", "sleep 30")
         time.sleep(0.3)
         p = self.sh("busy", "--cwd", cwd, check=False)
         self.assertEqual(p.returncode, 3)
@@ -174,6 +174,39 @@ class JobsTest(unittest.TestCase):
         jid = jobs.new_id("mctl", "vm")
         self.assertRegex(jid, r"^mctl-vm-\d{8}T\d{6}Z-[0-9a-f]{4}$")
         self.assertTrue(jobs.safe(jid))
+        self.assertRegex(jobs.new_id("pilot", "srv12", "C2C + CCE snapshot (x3)"),
+                         r"^pilot-srv12-c2c-cce-snapshot-x3-\d{8}T\d{6}Z-[0-9a-f]{4}$")
+
+    def test_run_refuses_an_unnamed_job(self):
+        p = self.sh("run", "true", check=False)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--label", p.stderr)
+        self.assertFalse(self.root.exists() and any(self.root.iterdir()))
+        self.assertEqual(self.run_job("-t", "named", "true"), "named")
+
+    def test_display_name(self):
+        gen = "pilot-srv12-20261126T120009Z-6b16"
+        cases = [
+            (("custom-id-x", "C2C snapshot", "true"), ("C2C snapshot", False)),
+            (("aqua-uart-copy-20261126T1031Z", "", "x"), ("aqua uart copy", False)),
+            (("srv12-r7b-clr1", "", "x"), ("srv12 r7b clr1", False)),
+            ((gen, "", 'rtk proxy timeout 12s mctl -t srv12 bmc "netstat -tn; ps | grep -E x"'),
+             ("BMC: netstat, ps", True)),
+            ((gen, "", "mctl -t srv12 bmc for d in 0 1; do bmccli device reset-hold a1 assert -d $d; done"),
+             ("BMC: bmccli device reset-hold", True)),
+            ((gen, "", "rtk proxy timeout 18s pilot -t srv12 sat details; pilot -t srv12 probe"),
+             ("pilot sat details, pilot probe", True)),
+            ((gen, "", "/x/srv12_root.sh 'python3 -m fw_ctl.cli --variant asic por_safe_reset --all'"),
+             ("fw_ctl por_safe_reset", True)),
+            ((gen, "", "python3 /e/srv12-three-rounds-20261126T1823Z.py --n 3"), ("srv12-three-rounds.py", True)),
+            (("pilot-yonatan-iz-8k-l-20261126T201417Z-7b8c", "", "fw-flash run --target srv12 --method bmc"),
+             ("fw-flash run", True)),
+            ((gen, "", ""), (gen, True)),
+        ]
+        for args, want in cases:
+            self.assertEqual(jobs.display_name(*args), want, args)
+        name, _ = jobs.display_name(gen, "x" * 80)
+        self.assertEqual(len(name), jobs.NAME_MAX)
 
 
 if __name__ == "__main__":

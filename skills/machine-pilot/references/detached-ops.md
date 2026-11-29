@@ -12,12 +12,12 @@ job record `~/.jobs/<id>/` ([format](../../../lib/jobs.md), owners
 
 | Where the work runs | How to launch | Record |
 |---|---|---|
-| Workstation (local) | `job run -T <target> …` | `~/.jobs/<id>/` here |
-| ELS tray BMC | `job run --kind bmc -T <target> -- mctl -t <target> bmc '<cmd>'` | `~/.jobs/<id>/` here; **nothing on the BMC** |
+| Workstation (local) | `job run -T <target> --label '<what>' …` | `~/.jobs/<id>/` here |
+| ELS tray BMC | `job run --kind bmc -T <target> --label '<what>' -- mctl -t <target> bmc '<cmd>'` | `~/.jobs/<id>/` here; **nothing on the BMC** |
 | VMs / remote build hosts | `mctl build`/`test`/`run` (+ `*-status`) | `~/.jobs/<id>/` on the target, mirrored here |
 
 ```
-job run [-t ID] [-T TARGET] [--kind K] [--cwd DIR] [--label TEXT] [--plain] [--] '<cmd>'
+job run {--label TEXT | -t ID} [-T TARGET] [--kind K] [--cwd DIR] [--plain] [--] '<cmd>'
 job status [ID] | log ID [N] | wait ID [SECS] | list [--tsv] [--host H] [--since DAYS] [--runner R]
 job busy --cwd DIR | kill ID [--wait S] | clean [DAYS]        # clean defaults to 30 days
 ```
@@ -44,6 +44,13 @@ It writes `<id>/target`, which the Team Portal's Machines job view uses to put
 the job under that machine. Without it the portal guesses from the command
 (`-t <target>`, a BMC or host name) or the id, and otherwise lists the job as
 unattributed.
+
+**Always name the job: `--label '<what it does>'`** (or a functional `-t ID`).
+`job run` refuses (exit 2) a job with neither. The label is the job's name in
+the portal and in `job list`, and its slug goes into the auto id
+(`pilot-srv12-c2c-cce-snapshot-<UTC>-<hex>`). Name the purpose ("C2C + CCE
+snapshot x3"), not the tool ("mctl bmc"). Older unnamed records show a name
+derived from the command (in italics in the portal); see `lib/jobs.md` § Name.
 
 ### Jobs as data (portal / other skills)
 

@@ -4606,7 +4606,8 @@ function vmLiveCard(j){
   return '<div class="vm-live"><div class="vm-live-l">'
     +'<div class="vm-live-t"><span class="spin">\u21bb</span> Running now \u00b7 '+esc(j.target)
     +' \u00b7 '+esc(j.kind)+(vmIsPilot(j)?' \u00b7 machine-pilot':"")+'</div>'
-    +'<h4>'+esc(j.ws_label||j.tag)+'</h4>'
+    +'<h4'+(j.name_derived?' class="vm-derived" title="'+esc(VM_DERIVED_TIP)+'"':"")+'>'+esc(j.ws_label||j.tag)+'</h4>'
+    +(vmIsPilot(j)&&j.tag&&j.tag!==j.ws_label?'<div class="vm-live-m vm-jid">'+esc(j.tag)+'</div>':"")
     +(j.cmd?'<code>'+esc(j.cmd)+'</code>':"")
     +'<div class="vm-live-m">started '+esc(formatPortalDate(j.started))
     +(j.pid?' \u00b7 pid '+j.pid:"")
@@ -4695,7 +4696,7 @@ function renderVmlog(){
     ? js.map(vmRow).join("")
     : '<tr><td colspan="8"><div class="empty">No machine jobs recorded yet. '
       +'Every <code>mctl build</code> / <code>mctl test</code> and machine-pilot '
-      +'<code>job run -T &lt;target&gt;</code> lands here.</div></td></tr>';
+      +'<code>job run -T &lt;target&gt; --label &lt;what&gt;</code> lands here.</div></td></tr>';
   vmBindLogs();
   vmTimersSync();
   applyTableStandards(document.getElementById("sec-vm"));
@@ -5706,6 +5707,13 @@ function vmAddDialog(instance=""){
   });
   dialog.showModal();
 }
+const VM_DERIVED_TIP="Name derived from the command \u2014 launch with job run --label '<what it does>' to name it";
+// Pilot rows: the functional name (label, custom id or derived), with the job id under it.
+function vmJobName(j){
+  const name=j.ws_label||j.tag;
+  return '<b'+(j.name_derived?' class="vm-derived" title="'+esc(VM_DERIVED_TIP)+'"':"")+'>'+esc(name)+'</b>'
+    +(vmIsPilot(j)&&j.tag&&j.tag!==name?'<span class="vm-jid">'+esc(j.tag)+'</span>':"");
+}
 function vmRow(j){
   const c=VM_STATUS_COLOR[j.status]||PBI.grey;
   const rc=(j.rc===null||j.rc===undefined)?"":" rc="+j.rc;
@@ -5720,7 +5728,7 @@ function vmRow(j){
       +(j.source==="pilot-bmc"?"machine-pilot bmcjob on the BMC (read on Refresh)"
         :"job runner on this workstation"+(j.job_id?" \u00b7 record "+esc(j.job_id):""))+'">'
       +esc(j.runner_name||"pilot")+'</span>':"")+'</td>'
-    +'<td class="vm-ws"><b>'+esc(j.ws_label||j.tag)+'</b>'
+    +'<td class="vm-ws">'+vmJobName(j)
       +(j.adopted?'<span>found on target \u00b7 not dispatched from here</span>':"")+'</td>'
     +'<td class="vm-cmd">'+(j.cmd?'<code>'+esc(j.cmd)+'</code>'
       :'<span class="muted" title="This job predates the dispatch log, so the command was '

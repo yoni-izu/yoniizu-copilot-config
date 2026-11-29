@@ -169,6 +169,7 @@ def list_local(days: int | None = 14, now: float | None = None, reg: dict | None
             "id": f"pj:L:{tag}", "source": "local", "tag": tag, "target": target,
             "target_how": how, "bmc": reg["target_bmc"].get(target, ""),
             "host": rec["host"], "runner": rec["runner"], "kind": rec["kind"], "cwd": rec["cwd"], "label": rec["label"],
+            "name": rec["name"], "name_derived": rec["name_derived"],
             "cmd": rec["cmd"], "started_ts": rec["started_ts"], "finished_ts": rec["finished_ts"],
             "status": status, "rc": rec["rc"], "pid": rec["pid"], "last_line": rec["last_line"],
             "log_bytes": rec["log_bytes"], "checked_ts": now, "stale": False,
@@ -295,8 +296,10 @@ def list_bmc(days: int | None = 14, now: float | None = None, reg: dict | None =
                     stale = True
             if horizon and status != "running" and max(started_ts, fin) < horizon:
                 continue
+            name, derived = jobs.display_name(r["tag"], "", r.get("cmd", ""))
             out.append({
                 "id": f"pj:B:{target}:{r['tag']}", "source": "bmc", "tag": r["tag"],
+                "name": name, "name_derived": derived,
                 "target": target, "target_how": "bmc", "bmc": cache.get("bmc", ""),
                 "cmd": r.get("cmd", ""), "started_ts": started_ts, "finished_ts": fin,
                 "status": status, "rc": r.get("rc"), "pid": r.get("pid"),

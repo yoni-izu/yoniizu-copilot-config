@@ -16,6 +16,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import socket
 import time
@@ -46,10 +47,152 @@ def safe(value: str) -> bool:
     return bool(SAFE.match(value or "")) and ".." not in value
 
 
-def new_id(runner: str, where: str = "") -> str:
+def slug(text: str, limit: int = 40) -> str:
+    """``Read C2C snapshot (x3)`` -> ``read-c2c-snapshot-x3``; ``""`` when nothing is left."""
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", (text or "").lower()))[:limit].strip("-")
+
+
+def new_id(runner: str, where: str = "", label: str = "") -> str:
     where = re.sub(r"[^A-Za-z0-9._-]", "", where or this_host())[:40] or "local"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return f"{runner}-{where}-{stamp}-{secrets.token_hex(2)}"
+    name = slug(label)
+    return f"{runner}-{where}-{name + '-' if name else ''}{stamp}-{secrets.token_hex(2)}"
+
+
+# <runner>-<where>-<UTC>-<hex>: an auto id that says nothing about the work.
+_GENERIC_ID = re.compile(r"\A[A-Za-z0-9.]+-[A-Za-z0-9._-]+-\d{8}T\d{6}Z-[0-9a-f]{4}\Z")
+_ID_TAIL = re.compile(r"(?:[-_]\d{8}(?:T\d{2,6}Z?)?)?(?:-[0-9a-f]{4})?\Z")
+_WRAPPERS = {"rtk", "proxy", "env", "nohup", "setsid", "sudo", "exec", "command", "stdbuf", "nice", "time"}
+_SKIP_LINE = re.compile(r"^(?:#|set\s|umask\s|trap\s|export\s|cd\s|[A-Za-z_][A-Za-z0-9_]*=|exec\s+\d*[<>]|mkdir\s)")
+_KEYWORDS = {"for", "while", "until", "if", "then", "else", "elif", "fi", "do", "done", "in", "case", "esac", "!"}
+_FILTERS = {"grep", "egrep", "head", "tail", "sed", "awk", "sort", "uniq", "wc", "cut", "tr", "tee", "true",
+            "false", "echo", "printf", "sleep", "cat", "xargs", ":", "test", "[", "date", "hostname", "uptime"}
+_MULTI = {"bmccli", "pilot", "mctl", "fw-flash", "fw_ctl", "fwloader", "regcli", "job", "octl", "git",
+          "oam_exec", "oam_exec.sh", "lsctl", "wip", "systemctl", "docker"}
+_INTERP = {"python", "python3", "bash", "sh"}
+_SEP = {";", "&&", "||", "|", "&", ";;", "(", ")", "{", "}"}
+NAME_MAX = 60
+
+
+def _tokens(text: str) -> list[str]:
+    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|(){}")
+    lex.whitespace_split = True
+    lex.commenters = "#"
+    try:
+        return list(lex)
+    except ValueError:
+        return text.split()
+
+
+def _segments(tokens: list[str]) -> list[list[str]]:
+    out, cur = [], []
+    for t in tokens:
+        if t in _SEP or set(t) <= set(";&|(){}"):
+            if cur:
+                out.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    return out + ([cur] if cur else [])
+
+
+def _unwrap(words: list[str]) -> list[str]:
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in _WRAPPERS or w in _KEYWORDS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w):
+            i += 1
+            if w in ("for", "case"):
+                return []
+        elif w == "timeout":
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or re.fullmatch(r"\d+[smhd]?", words[i])):
+                i += 1
+        else:
+            break
+    return words[i:]
+
+
+def _args(words: list[str]) -> list[str]:
+    """Positional words; a ``--long`` option is assumed to take the following word."""
+    out, skip = [], False
+    for w in words:
+        if skip:
+            skip = False
+        elif w in ("-t", "-T", "-d", "-b", "-o") or (w.startswith("--") and "=" not in w):
+            skip = True
+        elif not w.startswith("-") and "=" not in w:
+            out.append(w)
+    return out
+
+
+def _sub(w: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]*", w)) and not re.fullmatch(r"[0-9a-f]{7,}", w)
+
+
+def _names(text: str, depth: int = 0) -> list[str]:
+    tokens = _tokens(text)
+    names = []
+    for seg in _segments(tokens):
+        words = _unwrap(seg)
+        if not words:
+            continue
+        prog = os.path.basename(words[0])
+        rest = words[1:]
+        if depth < 3 and len(rest) == 1 and " " in rest[0]:             # wrapper 'quoted cmd'
+            names += _names(rest[0], depth + 1)
+            continue
+        args = _args(rest)
+        if prog == "mctl" and "bmc" in rest and depth < 3:
+            # Unquoted, the rest of the line is the BMC command too.
+            at = tokens.index(seg[0]) + len(seg) - len(rest) + rest.index("bmc")
+            inner = tokens[at + 1:]
+            text_in = inner[0] if len(inner) == 1 else " ".join(
+                w if set(w) <= set(";&|(){}") else shlex.quote(w) for w in inner)
+            names.append("BMC: " + (", ".join(_keep(_names(text_in, depth + 1))) or "shell"))
+            break
+        if prog in _INTERP:
+            if "-c" in rest[:-1] and depth < 3:
+                names += _names(rest[rest.index("-c") + 1], depth + 1)
+            elif rest[:1] == ["-m"] and len(rest) > 1:
+                mod = re.sub(r"\.(cli|__main__|main)$", "", rest[1])
+                names.append(" ".join([mod, *[a for a in _args(rest[2:]) if _sub(a)][:1]]))
+            elif args:
+                names.append(re.sub(r"[-_]\d{8}T\d{4,6}Z", "", os.path.basename(args[0])))
+            continue
+        if prog in _MULTI:
+            names.append(" ".join([prog, *[a for a in args if _sub(a)][:2]]))
+        else:
+            names.append(prog)
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def _keep(names: list[str]) -> list[str]:
+    """Drop plumbing (grep, sleep, date...) unless nothing else is left."""
+    return [n for n in names if n.split()[0] not in _FILTERS] or names
+
+
+def _from_cmd(cmd: str) -> str:
+    for raw in (cmd or "").splitlines():
+        line = raw.strip()
+        if not line or _SKIP_LINE.match(line):
+            continue
+        names = _keep(_names(line))
+        if names:
+            return ", ".join(names[:3])
+    return ""
+
+
+def display_name(job_id: str, label: str = "", cmd: str = "") -> tuple[str, bool]:
+    """(name, derived): the label, else a humanised custom id, else a name read from the command."""
+    if (label or "").strip():
+        name, derived = label.strip(), False
+    elif job_id and not _GENERIC_ID.match(job_id):
+        name, derived = _ID_TAIL.sub("", job_id).replace("_", " ").replace("-", " ").strip() or job_id, False
+    else:
+        name, derived = _from_cmd(cmd) or job_id, True
+    name = re.sub(r"\s+", " ", name)
+    return (name if len(name) <= NAME_MAX else name[:NAME_MAX - 1].rstrip() + "\u2026"), derived
 
 
 def _utc(ts: float | None = None) -> str:
@@ -247,6 +390,7 @@ def read(d: Path, *, errors: bool = False) -> dict | None:
         "last_line": last, "log_bytes": size, "log": str(d / "log"),
         "meta": meta, "mtime": mtime,
     }
+    rec["name"], rec["name_derived"] = display_name(rec["id"], rec["label"], rec["cmd"])
     rec["local"] = is_local(rec)
     rec["phase"] = phase(d) if (d / "events.jsonl").exists() else ""
     rec["unstoppable"] = sorted(set(_read(d / "unstoppable", 512).split()))

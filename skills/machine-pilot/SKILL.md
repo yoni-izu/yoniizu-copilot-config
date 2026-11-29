@@ -54,10 +54,13 @@ Never paste a full dmesg or lspci into chat; save it with `evidence` and quote l
   a command you have to re-run blind (dangerous for resets/flashes). So **never run a
   lab operation in the foreground**: launch it with a job runner that returns a TAG
   immediately, then poll. One record everywhere (`~/.jobs/<id>/`): `job` (local),
-  `job run --kind bmc -- mctl -t <t> bmc '<cmd>'` (BMC; no state on the BMC; `bmcjob`
+  `job run --kind bmc --label '<what>' -- mctl -t <t> bmc '<cmd>'` (BMC; no state on the BMC; `bmcjob`
   is retired and refuses `run`), `mctl` (VMs/remote hosts). See [detached-ops.md](./references/detached-ops.md).
-  - Launch local jobs as `job run -T <target> …` so the Team Portal's Machines job
-    view files them under that machine (`scripts/pilot_jobs.py` is the data API).
+  - Launch local jobs as `job run -T <target> --label '<what it does>' …` so the Team
+    Portal's Machines job view files them under that machine with a recognisable name
+    (`scripts/pilot_jobs.py` is the data API). `job run` refuses a job with neither
+    `--label` nor a functional `-t ID`. Name the *purpose*, not the tool: for example
+    "C2C + CCE snapshot x3" or "OAM4/7 UART save after FLR".
   - A timeout on *your* poll means "not finished yet", **never** "it failed" — the work
     is still running on the far side. Re-poll; do not relaunch.
   - This is how `bmccli device reset` (can exceed 120 s) and any flash must be run.

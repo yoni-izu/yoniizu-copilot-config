@@ -2456,3 +2456,13 @@ test("morning brief shows the AI paragraph escaped, above the sections", () => {
   assert.ok(out.body.indexOf("brief-ai")<out.body.indexOf("brief-grid"));
   assert.doesNotMatch(context.briefHtml({run:{},sections:[]},Date.now()).body,/brief-ai/);
 });
+
+test("pilot job rows show the functional name over the job id", () => {
+  const context = vm.createContext({esc: v => String(v), vmIsPilot: j => /^pilot/.test(j.source||"")});
+  vm.runInContext(block("const VM_DERIVED_TIP=", "function vmRow("), context);
+  const named = context.vmJobName({source: "pilot-local", ws_label: "C2C snapshot", tag: "pilot-srv12-c2c-snapshot-x"});
+  assert.match(named, /<b>C2C snapshot<\/b><span class="vm-jid">pilot-srv12-c2c-snapshot-x<\/span>/);
+  const derived = context.vmJobName({source: "pilot-local", ws_label: "BMC: netstat", tag: "t1", name_derived: true});
+  assert.match(derived, /<b class="vm-derived" title="[^"]*--label[^"]*">BMC: netstat<\/b>/);
+  assert.doesNotMatch(context.vmJobName({source: "delegated", ws_label: "fw", tag: "d1"}), /vm-jid/);
+});

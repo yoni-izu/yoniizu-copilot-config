@@ -81,6 +81,13 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(jobs_view.pilot_id("job:a"), "pj:L:a")
         self.assertEqual(jobs_view.pilot_id("pj:B:srv12:c"), "pj:B:srv12:c")
 
+    def test_row_shows_the_functional_name_and_keeps_the_id(self):
+        row = jobs_view.to_row(rec("pj:L:pilot-srv12-20261126T120009Z-6b16", name="pilot sat details",
+                                   name_derived=True), NOW)
+        self.assertEqual((row["ws_label"], row["name_derived"]), ("pilot sat details", True))
+        self.assertEqual((row["tag"], row["job_id"]), ("pilot-srv12-20261126T120009Z-6b16",) * 2)
+        self.assertEqual(jobs_view.to_row(rec("pj:L:old"), NOW)["ws_label"], "old")    # no name: the id
+
     def test_refused_command_is_not_cancellable(self):
         r = rec("pj:L:f", stop_refusal="flashing: refuse")
         self.assertFalse(jobs_view.to_row(r, NOW)["cancellable"])
