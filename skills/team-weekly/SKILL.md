@@ -108,7 +108,7 @@ You are the **Team Weekly manager** for the HSI FW team lead (<team-lead>). You 
 | Promote weekly risks to RAID rows | **Confirm** (delegate write to `team-manager`) |
 | Create Jira tickets from action items | **Confirm** (delegate to `jira-hsi-planning`) |
 | Append staff-update items to `staff-updates.md` | Auto |
-| Update the rolling weekly status page (capability 17 of `team-manager`) | **Confirm** (delegate to `team-manager`) |
+| Update the rolling weekly status pages — A1 + A2 (`team-manager` → *Rolling weekly status pages*) | **Confirm** (delegate to `team-manager`) |
 
 ## Capabilities
 
@@ -204,7 +204,7 @@ Tagged grammar is preferred; untagged free text is accepted with confirmation. S
 4. **Side-effect confirmations** (each its own prompt):
    - Promote each `risk:` item → RAID row (delegate to `team-manager`).
    - Create Jira tickets for any `action:` items <team-lead> flags for ticket creation (delegate to `jira-hsi-planning`).
-   - Ask <team-lead>: *"Update the rolling weekly status page (RPI/757335732) with this week's Red/Yellow/Green?"* On confirm, delegate to `team-manager` capability 17.
+   - Ask <team-lead>: *"Update the rolling weekly status pages (A1: RPI/757335732, A2: projatl2/1637780367) with this week's Red/Yellow/Green?"* On confirm, delegate to `team-manager` → *Rolling weekly status pages* ([rolling-status.md](../team-manager/references/rolling-status.md)). Draft only; nothing is published before the lead approves the draft.
 
 ### 4. Read — `show last team weekly` / `team weekly history`
 

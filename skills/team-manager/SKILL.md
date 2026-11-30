@@ -144,6 +144,26 @@ Ambiguous multi-key cases must stay unconfirmed until explicitly resolved.
 - Record export provenance (source revision, page ID/version, audience).
 - Local database remains canonical even when a page is edited externally.
 
+## Rolling weekly status pages (A1 + A2)
+
+**Trigger:** "rolling status", "weekly status page", "red/yellow/green", "RAG for
+Oded", "update the A1/A2 status page".
+
+There are two pages, each judged against its own project's milestone:
+- A1 (page 757335732) is judged against AQUA_PRE_PROD.
+- A2 (page 1637780367) is judged against RTL freeze per block.
+
+Style rules come from Oded:
+- Write short, human sentences.
+- Every Red states what, why, and the impact.
+- Do not include Jira keys or links on the page.
+- Green is switchable and on by default.
+
+Evidence goes in a private appendix. **Never write to Confluence until the lead
+approves the specific draft.** Full procedure, inputs, page format, and the
+live-doc publishing path are in
+[rolling-status.md](references/rolling-status.md).
+
 ## Legacy compatibility
 
 `one-on-one` and `team-planner` remain as compatibility wrappers that route here.
