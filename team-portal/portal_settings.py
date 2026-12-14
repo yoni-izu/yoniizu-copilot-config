@@ -33,7 +33,7 @@ SYSTEMD_USER_DIR = Path(os.environ.get("PORTAL_SYSTEMD_USER_DIR",
 TIMER = "portal-maintenance.timer"
 DROPIN = SYSTEMD_USER_DIR / f"{TIMER}.d" / "schedule.conf"
 
-ROUTINE_STEPS = ("reviews", "prs", "bugs", "workspaces", "team", "ai")
+ROUTINE_STEPS = ("reviews", "prs", "bugs", "ref_sync", "workspaces", "team", "ai")
 # systemd OnCalendar weekday names, in display order (Sun-first work week).
 WEEK_DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 DEFAULTS: dict[str, Any] = {

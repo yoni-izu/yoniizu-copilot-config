@@ -31,7 +31,7 @@ Three tiles:
 
 - **Daily maintenance routine** (server-side, `GET`/`POST /api/settings`):
   - on/off, run time and run days (Sun–Sat checkboxes with Every day / Sun–Thu / Mon–Fri presets)
-  - per-step toggles for reviews, PRs, bugs, workspaces and team (a turned-off step shows as `off` and does not degrade the run)
+  - per-step toggles for reviews, PRs, bugs, reference sync (local read-only workspaces; default on), workspaces, team and the AI summary (a turned-off step shows as `off` and does not degrade the run)
   - auto-restart on failed health
   - snapshot retention (1–60 days)
   - action-queue retention (7–365 days)
@@ -506,7 +506,7 @@ burn-down, per-IP scoreboards) belong in the **Team** section's planning overvie
 | Panel | What it shows | Source |
 |-------|---------------|--------|
 | **Header** | Title plus an as-of line (last refresh time, live vs static) | client clock |
-| **Morning brief** | Full-width result of the latest daily maintenance run (`routine.py`, scheduled in Settings). The caption shows run time, status (ok/degraded/failed) and journal id, with a **stale** warning when the brief is older than 26 h. Step pills (health, queue, integrity, reviews, PRs, bugs, workspaces, team, housekeeping, pulse snapshot, AI summary, self-test) carry their summary as a tooltip. When the routine's `ai` step produced one, an escaped **✦ AI summary** paragraph sits above the sections. Sections are ordered bad → warn → ok, and each item jumps to its task, PR feature, bug, member or section via `goItem` | `state/morning-brief.json` (written only by the routine) |
+| **Morning brief** | Full-width result of the latest daily maintenance run (`routine.py`, scheduled in Settings). The caption shows run time, status (ok/degraded/failed) and journal id, with a **stale** warning when the brief is older than 26 h. Step pills (health, queue, integrity, reviews, PRs, bugs, reference sync, workspaces, team, housekeeping, pulse snapshot, AI summary, self-test) carry their summary as a tooltip. When the routine's `ai` step produced one, an escaped **✦ AI summary** paragraph sits above the sections. Sections are ordered bad → warn → ok, and each item jumps to its task, PR feature, bug, member or section via `goItem` | `state/morning-brief.json` (written only by the routine) |
 | **Freshness strip** | Sits between the brief and the pulse cards. One chip per source: bugs scan, PR scan, team activity scan, workspace check, machine activity, and the daily routine. Each chip shows *N ago*, and is marked **stale** (amber) when it is missing or older than 26 h. Clicking a chip opens that section | each section's payload |
 | **Live pulse** | One card per section (below), computed in the browser by `assets/pulse.js` from the payloads the sections already serve. Each card has a headline number, a tone (ok/warn/bad, coloured top border and dot) and a short stat list. The header opens the section; stats with a tooltip explain their rule | all section APIs |
 | **What changed since your last visit** | Full-width feed merging the dated trails the stores already keep (bug field-change log and newly mirrored bugs, pr-monitor feature notes, task notes) that are newer than a day watermark. Newest first, 10 shown with *+N more*. **✓ mark all seen** moves the watermark to today; **↺ last 7 days** resets it. Seen-state is browser-local | `bugs.db`, pr-monitor database, `tasks.db` |

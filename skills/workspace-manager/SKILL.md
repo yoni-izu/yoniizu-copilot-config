@@ -212,6 +212,10 @@ that intersect a local read-only workspace. The policy is not an OS sandbox
 and does not prevent arbitrary terminal commands or independently run remote tools.
 Agents must honor it for manual selection and execution as well.
 
+The Team Portal daily routine (`ref_sync` step, toggle in portal Settings) runs this
+managed Sync on every local read-only workspace each morning through the portal's
+`/api/ws-sync/<slot>`, so references track the latest manifest revision.
+
 ## CLI cheatsheet
 
 Run as: `python3 ~/.copilot/skills/workspace-manager/wm.py <subcommand> ...`

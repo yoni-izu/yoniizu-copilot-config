@@ -100,6 +100,7 @@ portal's HTTP API so the action queue, scan locks and owner validation apply.
 | reviews | `POST /api/review-scan {"scope":"all"}` + read-only `tm.py scan-reviews --json` (untracked requests are listed, never added) |
 | prs | `POST /api/pr-scan {"jira_sync":false}` — GitHub only, never transitions Jira |
 | bugs | `POST /api/bug-scan` (Jira read) |
+| ref_sync | For each **local** workspace with purpose Read-only: `POST /api/ws-sync/<slot>` (the guarded owner Sync, same as the button: local changes are stashed, `octl ws sync`, clean baseline verified). Stashes and failures are listed in the brief's "Reference workspaces" section and mark the step `warn`; remote read-only workspaces are not synced |
 | workspaces | `POST /api/ws-refresh` (local, read-only status) |
 | team | Per-member `activity-scan`, then activity summary over the configured window (default 24 h) |
 | housekeeping | Portal DB snapshots to `state/backups/daily/YYYY-MM-DD/` (keep N, default 14; other backups untouched), `POST /api/maintenance/queue-retention {"days":N}` (default 90; deletes only `done` and `cancelled` actions), journal `VACUUM`, static export |
@@ -191,7 +192,8 @@ rtk proxy node --check ~/.copilot/team-portal/assets/term.js
 AI tests (`tests/test_ai.py`, `tests/test_portal_ai.py`) use fake `copilot` scripts
 and a mocked `ai.run_copilot`; they never call the real CLI. Any routine test that
 calls `daily()` must stub `ai_brief` (or `routine.http`), otherwise it reaches the live
-portal and spends a real AI run.
+portal and spends a real AI run. Likewise stub `ref_sync`: unstubbed, it syncs the real
+read-only workspaces.
 
 Use package-qualified module names: plain `unittest discover` fails because
 `tests/test_review_drafts.py` collides with the same-named module in

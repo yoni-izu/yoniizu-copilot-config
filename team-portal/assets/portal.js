@@ -7276,7 +7276,7 @@ function restartActionPoll(){
 let SETTINGS=BOOT.settings||null;
 let settingsMsg={text:"",tone:""};
 const ROUTINE_STEP_LABELS={reviews:"Reviews",prs:"PRs (no Jira sync)",bugs:"Bugs",
-  workspaces:"Local workspaces",team:"Team activity",ai:"AI summary in the brief"};
+  ref_sync:"Sync read-only reference workspaces",workspaces:"Local workspaces",team:"Team activity",ai:"AI summary in the brief"};
 // Generic forms for the flat setting groups. [key, label, hint]; the type
 // comes from the default value (bool / int / list of machine names / text).
 const SETTING_GROUPS=[

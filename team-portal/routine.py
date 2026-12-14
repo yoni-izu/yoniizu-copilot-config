@@ -44,6 +44,8 @@ TM = PORTAL_ROOT.parent / "skills" / "task-manager" / "tm.py"
 BASE_URL = os.environ.get("PORTAL_URL", "http://127.0.0.1:8787")
 SERVICE = "task-dashboard.service"
 JOB_TIMEOUT = 1800
+# The owner allows a sync 2400 s; leave room for queueing behind other actions.
+REF_SYNC_TIMEOUT = 3000
 
 
 class StepWarning(Exception):
@@ -277,7 +279,55 @@ class Routine:
                                if new or changed else []))
         return summary
 
-    # 7. workspaces --------------------------------------------------------
+    # 7a. reference sync ---------------------------------------------------
+    def ref_sync(self) -> str:
+        """Sync every local Read-only workspace through the guarded owner Sync.
+
+        Same path as the Sync button: the owner stashes local changes, runs
+        ``octl ws sync`` and verifies a clean baseline. Remote read-only
+        workspaces are out of scope (they need their machine up).
+        """
+        roster = api("GET", "/api/workspaces", timeout=30).get("roster") or []
+        refs = [r for r in roster if r.get("purpose") == "read-only" and not r.get("target")]
+        if not refs:
+            self.section("ref_sync", "Reference workspaces", "ok",
+                         "No local read-only workspace to sync")
+            return "no local read-only workspace"
+        items, synced, failed, stashed = [], 0, 0, 0
+        for rec in refs:
+            name = rec.get("label") or rec["slot"]
+            link = {"k": "section", "id": "work"}
+            try:
+                status, data = http("POST", f"/api/ws-sync/{rec['slot']}", {}, timeout=30)
+                if status != 200:
+                    raise RuntimeError((data or {}).get("error") if isinstance(data, dict) else data)
+                job = wait_job(data["align_job"], timeout=REF_SYNC_TIMEOUT)
+            except (OSError, RuntimeError, KeyError, urllib.error.URLError) as error:
+                failed += 1
+                items.append({"text": f"{name}: sync not run: {error}"[:200], "link": link})
+                continue
+            if job.get("status") != "done":
+                failed += 1
+                items.append({"text": f"{name}: {job.get('message') or job.get('status')}"[:200],
+                              "link": link})
+                continue
+            synced += 1
+            saved = job.get("stashes") or []
+            if saved:
+                stashed += 1
+                where = ", ".join(f"{s.get('path')} ({s.get('oid', '')[:10]})" for s in saved)
+                items.append({"text": f"{name}: local changes stashed before sync: {where}"[:200],
+                              "link": link})
+        summary = (f"{synced} of {len(refs)} reference workspace(s) synced"
+                   + (f" \u00b7 {failed} failed" if failed else "")
+                   + (f" \u00b7 {stashed} stashed local changes" if stashed else ""))
+        tone = "bad" if failed else "warn" if stashed else "ok"
+        self.section("ref_sync", "Reference workspaces", tone, summary, items)
+        if failed or stashed:
+            raise StepWarning(summary)
+        return summary
+
+    # 7b. workspaces -------------------------------------------------------
     def workspaces(self) -> str:
         job = wait_job(api("POST", "/api/ws-refresh")["align_job"])
         rows = job.get("repos") or []
@@ -438,6 +488,7 @@ class Routine:
         for ident, label, fn in (("reviews", "Reviews", self.reviews),
                                  ("prs", "PRs", self.prs),
                                  ("bugs", "Bugs", self.bugs),
+                                 ("ref_sync", "Reference sync", self.ref_sync),
                                  ("workspaces", "Workspaces", self.workspaces),
                                  ("team", "Team activity", self.team),
                                  ("housekeeping", "Housekeeping", self.housekeeping)):

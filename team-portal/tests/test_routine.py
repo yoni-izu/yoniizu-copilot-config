@@ -85,7 +85,7 @@ class RoutineTests(unittest.TestCase):
             {"routine": {"steps": {"bugs": False, "team": False}}})
         r = routine.Routine(NOW, cfg)
         called = []
-        for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "workspaces",
+        for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "ref_sync", "workspaces",
                      "team", "housekeeping", "ai_brief", "selftest"):
             setattr(r, name, (lambda n: lambda: called.append(n) or "fine")(name))
         brief = r.daily()
@@ -121,7 +121,7 @@ class RoutineTests(unittest.TestCase):
     def test_ai_step_off_in_settings_never_calls_portal(self):
         cfg = routine.portal_settings.validate({"routine": {"steps": {"ai": False}}})
         r = routine.Routine(NOW, cfg)
-        for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "workspaces",
+        for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "ref_sync", "workspaces",
                      "team", "housekeeping", "pulse_snapshot", "selftest"):
             setattr(r, name, lambda: "fine")
         with patch.object(routine, "http", side_effect=AssertionError("called")):
@@ -286,6 +286,77 @@ class RoutineTests(unittest.TestCase):
         terminal = record.call_args_list[1]
         self.assertEqual(terminal.kwargs["parent"], 41)
         self.assertEqual(terminal.args[1], "failed")
+
+    def _ref_roster(self):
+        return {"roster": [
+            {"slot": "ref", "label": "Ref", "purpose": "read-only", "target": None},
+            {"slot": "ref2", "label": "Ref2", "purpose": "read-only", "target": ""},
+            {"slot": "WS-R-x", "label": "far", "purpose": "read-only", "target": "vm"},
+            {"slot": "one", "label": "one", "purpose": "general", "target": None},
+            {"slot": "rv", "label": "rv", "purpose": "review", "target": None}]}
+
+    def test_ref_sync_syncs_only_local_read_only_through_owner_sync(self):
+        posted = []
+
+        def http(method, path, body=None, **kw):
+            posted.append((method, path, body))
+            return 200, {"ok": True, "align_job": "j-" + path.rsplit("/", 1)[1]}
+        jobs = {"j-ref": {"status": "done", "warnings": ["octl sync may rebase"]},
+                "j-ref2": {"status": "done"}}
+        r = routine.Routine(NOW)
+        with patch.object(routine, "api", return_value=self._ref_roster()), \
+                patch.object(routine, "http", http), \
+                patch.object(routine, "wait_job", side_effect=lambda j, **k: jobs[j]) as wait:
+            summary = r.ref_sync()
+        self.assertEqual(posted, [("POST", "/api/ws-sync/ref", {}), ("POST", "/api/ws-sync/ref2", {})])
+        self.assertEqual(wait.call_args.kwargs["timeout"], routine.REF_SYNC_TIMEOUT)
+        self.assertEqual(summary, "2 of 2 reference workspace(s) synced")
+        self.assertEqual((r.sections[0]["id"], r.sections[0]["tone"]), ("ref_sync", "ok"))
+
+    def test_ref_sync_reports_stash_error_and_refusal_without_stopping(self):
+        responses = {"/api/ws-sync/ref": (200, {"align_job": "j1"}),
+                     "/api/ws-sync/ref2": (409, {"error": "workspace busy"})}
+        roster = self._ref_roster()
+        roster["roster"].append({"slot": "ref3", "label": "Ref3", "purpose": "read-only"})
+        responses["/api/ws-sync/ref3"] = (200, {"align_job": "j3"})
+        jobs = {"j1": {"status": "done", "stashes": [{"path": "fw/ip/mng", "oid": "abcdef0123456"}]},
+                "j3": {"status": "error", "message": "octl ws sync failed"}}
+        r = routine.Routine(NOW)
+        with patch.object(routine, "api", return_value=roster), \
+                patch.object(routine, "http", side_effect=lambda m, p, *a, **k: responses[p]), \
+                patch.object(routine, "wait_job", side_effect=lambda j, **k: jobs[j]):
+            with self.assertRaisesRegex(routine.StepWarning, "1 of 3 .* 2 failed .* 1 stashed"):
+                r.ref_sync()
+        section = r.sections[0]
+        self.assertEqual(section["tone"], "bad")
+        texts = [i["text"] for i in section["items"]]
+        self.assertIn("Ref: local changes stashed before sync: fw/ip/mng (abcdef0123)", texts)
+        self.assertIn("Ref2: sync not run: workspace busy", texts)
+        self.assertIn("Ref3: octl ws sync failed", texts)
+
+    def test_ref_sync_without_reference_workspaces_does_nothing(self):
+        r = routine.Routine(NOW)
+        with patch.object(routine, "api", return_value={"roster": []}), \
+                patch.object(routine, "http", side_effect=AssertionError("posted")):
+            self.assertEqual(r.ref_sync(), "no local read-only workspace")
+
+    def test_ref_sync_runs_before_workspaces_and_defaults_on_for_old_settings(self):
+        cfg = routine.portal_settings.validate({"routine": {"steps": {"team": False}}})
+        self.assertTrue(cfg["routine"]["steps"]["ref_sync"])
+        r = routine.Routine(NOW, cfg)
+        for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "ref_sync",
+                     "workspaces", "team", "housekeeping", "pulse_snapshot", "ai_brief", "selftest"):
+            setattr(r, name, lambda: "fine")
+        order = [s["id"] for s in r.daily()["steps"]]
+        self.assertEqual(order.index("ref_sync") + 1, order.index("workspaces"))
+        off = routine.portal_settings.validate({"routine": {"steps": {"ref_sync": False}}})
+        r = routine.Routine(NOW, off)
+        for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "workspaces",
+                     "team", "housekeeping", "pulse_snapshot", "ai_brief", "selftest"):
+            setattr(r, name, lambda: "fine")
+        r.ref_sync = Mock(side_effect=AssertionError("ran"))
+        status = {s["id"]: s["status"] for s in r.daily()["steps"]}
+        self.assertEqual(status["ref_sync"], "off")
 
     def test_housekeeping_calls_retention_endpoint(self):
         journal = self.state / "portal-maintenance.db"
