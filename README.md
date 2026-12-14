@@ -22,6 +22,7 @@ at a repo level under `.github/`.
 - `hw-arch` — Chip-wide hardware architecture and cross-IP questions.
 - `jira-hsi-planning` — HSI Jira planning assistant.
 - `manager-brief` — Weekly 1:1 brief for upward reporting.
+- `morpheus-usage` — Global integration for the official Morpheus firmware Q&A plugin.
 - `notebook` — Personal dev notebook (ideas, conventions).
 - `one-on-one` — 1:1 meeting lifecycle.
 - `pcie-ep-ip`, `ras-manageability` — Internal spec/RTL Q&A.
@@ -31,6 +32,37 @@ at a repo level under `.github/`.
 - `task-manager` — Structured work tracking backed by `~/tasks/tasks.db`.
 - `team-planner`, `team-weekly` — FW team planning and weekly meeting lifecycle.
 - `wip-workspace` — Workspace-level git operations via `wip_funcs.sh`.
+
+## Global firmware Q&A
+
+Install the official agent once for all local workspaces, with the `ai-toolkit`
+marketplace registered and `gh` authenticated:
+
+```bash
+rtk proxy copilot plugin install morpheus@ai-toolkit
+rtk proxy copilot plugin list
+```
+
+[Global instructions](copilot-instructions.md) route general firmware
+understanding to Morpheus. Detailed IP/project answers retain their specialist
+skills; editing, review, CI, builds and lab operations retain their existing
+owners. RTL questions still use Neo only.
+
+From a firmware workspace, select `morpheus` in VS Code or run:
+
+```bash
+rtk proxy copilot --agent morpheus:morpheus -p "Explain streaming boot"
+```
+
+Start a new session or reload VS Code if the agent has not appeared. Reader
+execution may need scoped command/path approval; non-interactive `-p` cannot ask for it.
+Use an interactive `rtk proxy copilot --agent morpheus:morpheus` session if denied.
+The plugin reads fetched firmware by default, not local edits; local-change questions
+need an explicit worktree source and device questions need their release line.
+Use workspace sources first and initialize mirrors only when needed.
+See [Morpheus usage](skills/morpheus-usage/SKILL.md) for discovery, source selection,
+evidence requirements and safe handoffs. Do not copy setup into each workspace
+or deploy it to remote machines as part of this local configuration.
 
 ## Private local data
 

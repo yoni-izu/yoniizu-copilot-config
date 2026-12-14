@@ -27,7 +27,8 @@
     "agents-md-management@ai-toolkit": true,
     "ms-teams-notifications@ai-toolkit": true,
     "hwarch-specs@ai-toolkit": true,
-    "swarch-specs@ai-toolkit": true
+    "swarch-specs@ai-toolkit": true,
+    "morpheus@ai-toolkit": true
   },
   "model": "auto",
   "autoTier": "balance"

@@ -29,6 +29,33 @@ links to those sources where possible. Keep credentials, personal records,
 machine-specific configuration and runtime state outside the repository. Do
 not add `neo-ask` unless its ownership is clarified. See `bin/README.md`.
 
+## Firmware understanding: Morpheus, with IP specialists
+
+For general PSoC firmware understanding/Q&A (boot, reset, runtime, interrupts,
+logs, interfaces, or code versus architecture specs), load
+`skills/morpheus-usage/SKILL.md`, then the official `morpheus` skill and its
+topic. Use the official `morpheus:morpheus` agent when explicitly selected or
+when substantial separate context warrants delegation; simple lookups use the
+skill's readers directly.
+
+Keep detailed IP architecture, vendor-documentation and programming-model
+answers with the existing `*-ip` skills, and project-specific expertise with
+the project skills. For mixed questions, Morpheus owns the firmware half and
+the IP/project expert owns the detailed specification half.
+
+Morpheus is read-only, not a replacement for the existing editing, review,
+CI, reproduction/bisection, build, lab, portal or domain-record workflows.
+Prefer the question's workspace sources; read-only reference workspaces such
+as `~/projects/iridium/ref/fw` are also valid FW sources (never modify them).
+Create mirrors only when needed.
+Its default source is fetched firmware, not local edits: explicitly select
+the worktree for local-change questions and the release line for device
+questions. Preserve citations, freshness warnings and missing-evidence reports.
+
+All RTL questions still go only through `~/bin/neo-ask` below, not Morpheus's
+alternative Neo helper. This routing applies globally across local workspaces;
+do not copy the plugin or these instructions into each firmware repository.
+
 ## RTL questions go to Neo, and only Neo
 
 Every RTL/HDL question, whether behaviour, signal, register implementation,
