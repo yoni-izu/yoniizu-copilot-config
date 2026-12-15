@@ -75,6 +75,9 @@ fi
 mkdir -p "$OUT" || exit 2
 SSHPASS=$(cat "$PWFILE")
 export SSHPASS
+# An editor/agent session exports SSH_ASKPASS(+_REQUIRE)/DISPLAY; ssh then asks
+# that helper instead of sshpass and every BMC login fails "Permission denied".
+unset SSH_ASKPASS SSH_ASKPASS_REQUIRE DISPLAY
 
 printf '# oam_exec %s  bmc=%s  oams=[%s]\n' "$(date -u +%FT%TZ)" "$BMC" "$OAMS" >"$OUT/_meta.txt"
 printf '# cmd: %s\n' "$@" >>"$OUT/_meta.txt"
