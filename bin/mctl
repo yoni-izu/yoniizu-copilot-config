@@ -72,6 +72,8 @@
 #   VM auto-start: active commands (sh, mirror, build, test, run, pull-*, release,
 #   wip, term, setup, provision, workspace <non-status>) start a stopped / lease-
 #   expired VM target and wait for ssh; build/test/run also renew a short lease.
+#   A Personal VM (octl type "personal") is always on and has no lease: it is
+#   auto-started when stopped, but never renewed and has no predicted stop.
 #   Passive commands never wake a VM: `jobs` reads only the local log, and
 #   jobs-probe/watch/sync/tail, ip, dest, *-status, cancel are what the portal
 #   polls - waking on them would keep an idle VM up (and billed) forever, and a
@@ -342,7 +344,8 @@ cmd_use() {
 # ---------------------------------------------------------------------------
 _vm_bound_id() { [[ "$T_HOST" == i-* ]] && echo "$T_HOST" || true; }
 
-# Every instance as TSV: id state private_ip owner_tag description lease_expires_at.
+# Every instance as TSV: id state private_ip owner_tag description lease_expires_at
+# kind(personal|leased). A Personal VM is always on and has no lease.
 _octl_vm_rows() {
   local raw; raw=$(octl vm list --output json --silent 2>/dev/null) || return 1
   python3 -c '
@@ -361,7 +364,9 @@ for inst in data.get("aws") or []:
     print("\t".join([inst.get("instance_id") or "-", (inst.get("state") or "unknown").lower(),
                      inst.get("private_ip") or "-", tags.get("owner") or "-",
                      (tags.get("description") or "-").replace("\t", " "),
-                     tags.get("lease_expires_at") or "-"]))
+                     tags.get("lease_expires_at") or "-",
+                     "personal" if inst.get("type") == "personal"
+                     or tags.get("CostCategory") == "personal-vm" else "leased"]))
 ' <<<"$raw"
 }
 
@@ -1196,18 +1201,29 @@ _power_event() {  # event id expires [note]
   printf '{"ts":%s,"event":"%s","instance":"%s","target":"%s","expires":%s,"note":"%s"}\n' \
     "$(date +%s)" "$1" "$2" "${T_NAME:-}" "${3:-0}" "${4:-}" >> "$MCTL_DIR/power.log"
 }
-# Instance row from octl: "state<TAB>ip<TAB>expires-epoch" (expires 0 if untagged).
+# Instance row from octl: "state<TAB>ip<TAB>expires-epoch<TAB>personal(0|1)"
+# (expires 0 if untagged).
 _octl_row() {
   local rows; rows=$(_octl_vm_rows) || return 1
-  awk -F'\t' -v id="$1" '$1==id{print $2"\t"$3"\t"$6; exit}' <<<"$rows" | {
-    IFS=$'\t' read -r st ip lease || exit 1
-    local exp=0; [[ -n "$lease" && "$lease" != - ]] && exp=$(date -u -d "$lease" +%s 2>/dev/null || echo 0)
-    printf '%s\t%s\t%s\n' "$st" "$ip" "$exp"
+  awk -F'\t' -v id="$1" '$1==id{print $2"\t"$3"\t"$6"\t"$7; exit}' <<<"$rows" | {
+    IFS=$'\t' read -r st ip lease kind || exit 1
+    local exp=0 personal=0
+    [[ -n "$lease" && "$lease" != - ]] && exp=$(date -u -d "$lease" +%s 2>/dev/null || echo 0)
+    [[ "$kind" == personal ]] && personal=1
+    printf '%s\t%s\t%s\t%s\n' "$st" "$ip" "$exp" "$personal"
   }
 }
+# A Personal VM is always on: octl gives it no lease and skips lease renewals,
+# so there is no stop to predict, nothing to renew and no deadline to watch.
+_is_personal() { [[ "$(_power_get "$1" personal)" == 1 ]]; }
 # Remember what octl just told us, so the next prediction needs no octl call.
-_power_observe() {  # id state expires
-  local id=$1 st=$2 exp=$3
+_power_observe() {  # id state expires [personal(0|1)]
+  local id=$1 st=$2 exp=$3 personal=${4:-}
+  if [[ -n "$personal" ]]; then _power_set "$id" "personal=$personal"; fi
+  if _is_personal "$id"; then
+    exp=0
+    if [[ -n "$(_power_get "$id" expires)" ]]; then _power_set "$id" "expires="; fi
+  fi
   if [[ "$st" == running ]]; then
     [[ -n "$(_power_get "$id" started)" && "$(_power_get "$id" state)" == running ]] \
       || _power_set "$id" "started=$(date +%s)" "by=observed"
@@ -1234,11 +1250,20 @@ _forget_ip_of() { awk -v h="$1" '($2=="vm" && ($4==h || $4=="-")){print $1}' "$T
 _instance_start() {
   local id=$1 by=$2 wait=${3:-1} lease_s; lease_s=$(_dur_s "$VM_LEASE")
   local w=(); (( wait )) && w=(-w)
-  log "starting $id (lease $VM_LEASE, $by)"
-  octl vm start "$id" --lease "$VM_LEASE" "${w[@]}" || return 1
-  local now; now=$(date +%s)
-  _power_set "$id" "started=$now" "expires=$((now + lease_s))" "lease=$lease_s" "by=$by" "state=running"
-  _power_event "$([[ $by == auto ]] && echo auto-start || echo start)" "$id" "$((now + lease_s))"
+  local now ev; ev=$([[ $by == auto ]] && echo auto-start || echo start)
+  if _is_personal "$id"; then
+    log "starting $id (Personal VM, no lease, $by)"
+    octl vm start "$id" "${w[@]}" || return 1
+    now=$(date +%s)
+    _power_set "$id" "started=$now" "expires=" "by=$by" "state=running"
+    _power_event "$ev" "$id" 0 "personal"
+  else
+    log "starting $id (lease $VM_LEASE, $by)"
+    octl vm start "$id" --lease "$VM_LEASE" "${w[@]}" || return 1
+    now=$(date +%s)
+    _power_set "$id" "started=$now" "expires=$((now + lease_s))" "lease=$lease_s" "by=$by" "state=running"
+    _power_event "$ev" "$id" "$((now + lease_s))"
+  fi
   _forget_ip_of "$id"; RESOLVED_IP=""
 }
 _instance_stop() {
@@ -1248,6 +1273,7 @@ _instance_stop() {
   _power_event stop "$id" "$(date +%s)"
 }
 _instance_renew() {  # id [why]
+  if _is_personal "$1"; then return 0; fi
   local id=$1 lease_s; lease_s=$(_dur_s "$VM_LEASE")
   log "renewing lease of $id → $VM_LEASE${2:+ ($2)}"
   octl vm lease renew "$id" --lease "$VM_LEASE" >/dev/null || return 1
@@ -1270,15 +1296,16 @@ ensure_vm_up() {
   local left; left=$(_lease_left "$id")
   local cache="$MCTL_DIR/$T_NAME.ip" ip=""
   [[ -s "$cache" ]] && ip=$(cat "$cache")
-  # Fast path: lease predicted alive with margin and ssh port open — no octl.
-  if [[ -n "$left" ]] && (( left > 120 )) && [[ -n "$ip" ]] \
+  # Fast path: lease predicted alive with margin (a Personal VM has none to
+  # run out) and ssh port open — no octl.
+  if [[ -n "$ip" ]] && { _is_personal "$id" || { [[ -n "$left" ]] && (( left > 120 )); }; } \
      && timeout 2 bash -c "exec 3<>/dev/tcp/$ip/22" 2>/dev/null; then
     return 0
   fi
-  local row st exp
+  local row st exp personal
   row=$(_octl_row "$id") || die "cannot read the state of $id from octl (SSO? try: octl login)"
-  IFS=$'\t' read -r st ip exp <<<"$row"
-  _power_observe "$id" "$st" "$exp"
+  IFS=$'\t' read -r st ip exp personal <<<"$row"
+  _power_observe "$id" "$st" "$exp" "$personal"
   case "$st" in
     running)
       # Still up but about to hit its lease: renew rather than lose the run.
@@ -1317,11 +1344,12 @@ ensure_vm_up() {
 lease_topup() {  # threshold(dur) [why]
   [[ "$T_KIND" == vm ]] || return 0
   local id; id=$(_vm_bound_id); [[ -n "$id" ]] || return 0
+  if _is_personal "$id"; then return 0; fi
   local th left; th=$(_dur_s "$1"); left=$(_lease_left "$id")
   if [[ -z "$left" ]]; then
-    local row st ip exp; row=$(_octl_row "$id") || { warn "cannot read lease of $id"; return 0; }
-    IFS=$'\t' read -r st ip exp <<<"$row"; _power_observe "$id" "$st" "$exp"
-    [[ "$st" == running ]] || return 0
+    local row st ip exp personal; row=$(_octl_row "$id") || { warn "cannot read lease of $id"; return 0; }
+    IFS=$'\t' read -r st ip exp personal <<<"$row"; _power_observe "$id" "$st" "$exp" "$personal"
+    [[ "$st" == running && "$personal" != 1 ]] || return 0
     left=$(_lease_left "$id"); [[ -n "$left" ]] || left=0
   fi
   # A lease granted moments ago (fresh start/renew) is not worth renewing again.
@@ -1334,14 +1362,19 @@ cmd_lease() {
   case "${1:-status}" in
     status|""|--refresh)
       local refresh=${2:-}; [[ "${1:-}" == --refresh ]] && refresh=--refresh
-      if [[ "$refresh" == --refresh || -z "$(_power_get "$id" expires)" ]]; then
-        local row st ip exp; row=$(_octl_row "$id") || die "octl vm list failed"
-        IFS=$'\t' read -r st ip exp <<<"$row"; _power_observe "$id" "$st" "$exp"
+      if [[ "$refresh" == --refresh ]] || { [[ -z "$(_power_get "$id" expires)" ]] && ! _is_personal "$id"; }; then
+        local row st ip exp personal; row=$(_octl_row "$id") || die "octl vm list failed"
+        IFS=$'\t' read -r st ip exp personal <<<"$row"; _power_observe "$id" "$st" "$exp" "$personal"
       fi
       local s e st2 by now; now=$(date +%s)
       s=$(_power_get "$id" started); e=$(_power_get "$id" expires); st2=$(_power_get "$id" state); by=$(_power_get "$id" by)
       printf 'target    %s (%s)\nstate     %s (as last seen)\n' "$T_NAME" "$id" "${st2:-unknown}"
       [[ -n "$s" ]] && printf 'started   %s (%s ago, %s)\n' "$(date -d "@$s" '+%F %H:%M')" "$(_hm $((now - s)))" "${by:-?}"
+      if _is_personal "$id"; then
+        printf 'lease     none (Personal VM: always on until you stop it)\npolicy    autostart %s\n' \
+          "$( [[ $AUTOSTART == 1 ]] && echo on || echo off)"
+        return 0
+      fi
       if [[ -n "$e" ]]; then
         if (( e > now )); then printf 'stops     %s (in %s, predicted)\n' "$(date -d "@$e" '+%F %H:%M')" "$(_hm $((e - now)))"
         else printf 'stopped   %s (%s ago, predicted)\n' "$(date -d "@$e" '+%F %H:%M')" "$(_hm $((now - e)))"; fi
@@ -1351,6 +1384,7 @@ cmd_lease() {
       ;;
     renew)
       shift
+      if _is_personal "$id"; then ok "$id is a Personal VM: always on, no lease to renew"; return 0; fi
       if [[ "${1:-}" == --if-below ]]; then lease_topup "${2:?--if-below needs a duration}" "keepalive"
       else _instance_renew "$id" manual || die "lease renew failed"; ok "lease of $id renewed ($VM_LEASE)"; fi
       ;;
@@ -1395,12 +1429,13 @@ cmd_vm() {
     list|ls)
       local rows; rows=$(_octl_vm_rows) || die "octl vm list failed"
       printf "%-21s %-9s %-15s %-12s %-17s %s\n" INSTANCE STATE IP TARGET LEASE-ENDS DESCRIPTION
-      while IFS=$'\t' read -r id st ip _owner desc lease; do
+      while IFS=$'\t' read -r id st ip _owner desc lease kind; do
         [[ -n "$id" ]] || continue
         local t; t=$(awk -v h="$id" '($2=="vm" && $4==h){printf "%s%s", sep, $1; sep=","}' "$TARGETS_FILE")
-        local le="-" exp=0
-        if [[ -n "$lease" && "$lease" != - ]]; then exp=$(date -u -d "$lease" +%s 2>/dev/null || echo 0); (( exp > 0 )) && le=$(date -d "@$exp" '+%m-%d %H:%M'); fi
-        _power_observe "$id" "$st" "$exp"
+        local le="-" exp=0 personal=0
+        if [[ "$kind" == personal ]]; then personal=1; le="none (personal)"
+        elif [[ -n "$lease" && "$lease" != - ]]; then exp=$(date -u -d "$lease" +%s 2>/dev/null || echo 0); (( exp > 0 )) && le=$(date -d "@$exp" '+%m-%d %H:%M'); fi
+        _power_observe "$id" "$st" "$exp" "$personal"
         printf "%-21s %-9s %-15s %-12s %-17s %s\n" "$id" "$st" "$ip" "${t:--}" "$le" "$desc"
       done <<<"$rows"
       ;;

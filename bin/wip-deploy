@@ -60,6 +60,8 @@ fi
 if [[ $WIRE_BASHRC -eq 1 ]]; then
 	ssh "$HOST" 'bash -s' <<'REMOTE'
 touch ~/.bashrc
+# The file may not end in a newline: appending then glues onto its last line.
+[ ! -s ~/.bashrc ] || [ -z "$(tail -c1 ~/.bashrc)" ] || printf '\n' >> ~/.bashrc
 grep -qxF 'export PATH="$HOME/bin:$PATH"' ~/.bashrc || echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
 line='[ -f ~/bin/completions/wip.bash ] && source ~/bin/completions/wip.bash'
 grep -qxF "$line" ~/.bashrc || echo "$line" >> ~/.bashrc

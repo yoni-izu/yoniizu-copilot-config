@@ -1251,6 +1251,9 @@ def machines(force: bool = False) -> dict:
             "lease": lease,
             "lease_left": int(left),
             "lease_left_h": _human_dur(left) if left > 0 else ("expired" if lease else ""),
+            # A Personal VM is always on: octl gives it no lease to run out.
+            "personal": inst.get("type") == "personal"
+                        or _tagval(tags, "CostCategory") == "personal-vm",
         })
     out = _annotate(out)
     out.sort(key=lambda m: (not m["main"], m["state"] != "running", m["name"]))
@@ -1314,12 +1317,16 @@ def power_view(m: dict, now: float | None = None) -> dict:
     The octl reading is cached, so a VM listed as running whose lease has
     since passed has almost certainly been stopped by the lease reaper --
     flag it as predicted-stopped rather than asserting a stale "running".
+    A Personal VM has no lease, so it never gets a predicted stop.
     """
     now = time.time() if now is None else now
     mem = power_memory(m.get("id") or "")
     started = int(mem.get("started") or 0) or None
     expires = int(mem.get("expires") or 0) or None
-    if not expires and m.get("lease"):
+    personal = bool(m.get("personal")) or mem.get("personal") == "1"
+    if personal:
+        expires = None
+    elif not expires and m.get("lease"):
         try:
             expires = int(datetime.strptime(m["lease"], "%Y-%m-%dT%H:%M:%SZ")
                           .replace(tzinfo=timezone.utc).timestamp())
@@ -2158,7 +2165,7 @@ def main(argv: list[str]) -> int:
             return 1
         for m in st["machines"]:
             print(f"{m['state']:10} {m['name']:28} {m['id']:21} {m['type']:14} "
-                  f"{m['ip'] or '-':16} lease {m['lease_left_h'] or '-':>9}  "
+                  f"{m['ip'] or '-':16} lease {('none' if m.get('personal') else m['lease_left_h']) or '-':>9}  "
                   f"{('-> ' + m['target']) if m['target'] else ''}"
                   f"{'  [MAIN]' if m.get('main') else ''}")
         return 0

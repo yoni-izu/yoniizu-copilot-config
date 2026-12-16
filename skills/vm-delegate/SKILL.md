@@ -227,6 +227,12 @@ remembers every start/renew/stop in `~/.mctl/power/<instance-id>`
   and comes back on the next active command.
 - The portal VM card shows *started … ago (auto|manual)*, the *predicted stop*,
   and flags a cached "running" whose lease has passed as probably stopped.
+- **Personal VMs have no lease.** A VM created with `octl vm create --personal`
+  (octl `type: personal`, tag `CostCategory=personal-vm`) is always on: octl
+  ignores `--lease` for it and skips its renewals. mctl remembers
+  `personal=1` for the instance, so it shows `lease none`, never predicts a
+  stop, never renews, and needs no `octl` call while ssh/22 answers. A stopped
+  Personal VM is still auto-started by active commands.
 
 ## Provisioning a machine
 

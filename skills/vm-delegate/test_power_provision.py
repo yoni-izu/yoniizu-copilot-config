@@ -66,6 +66,18 @@ class VdPowerTests(unittest.TestCase):
                           1_000_000.0 - 100)
         self.assertEqual(v["stop_ts"], 1_000_000)
 
+    def test_personal_vm_never_gets_a_predicted_stop(self):
+        now = 1_000_000.0
+        # a stale deadline left by an mctl that did not know about Personal VMs
+        (self.root / "power" / IID).write_text(f"started={int(now) - 600}\nexpires={int(now) - 60}\npersonal=1\n")
+        v = vd.power_view({"id": IID, "state": "running"}, now)
+        self.assertEqual((v["stop_ts"], v["stop_in_h"], v["predicted_stopped"]), (None, "", False))
+        self.assertTrue(v["started_ago_h"])
+        # octl's own reading is enough before mctl has observed the instance
+        v = vd.power_view({"id": "i-0000000000000000a", "state": "running", "personal": True,
+                           "lease": "1970-01-12T13:46:40Z"}, now + 100)
+        self.assertEqual((v["stop_ts"], v["predicted_stopped"]), (None, False))
+
     def test_power_events_newest_first_and_bounded(self):
         lines = [json.dumps({"ts": i, "event": "renew"}) for i in range(20)] + ["not json"]
         (self.root / "power.log").write_text("\n".join(lines) + "\n")
@@ -131,6 +143,15 @@ class MctlPowerProvisionTests(unittest.TestCase):
             {"name": "me-personal-instance", "instance_id": IID, "state": state, "private_ip": ip,
              "instance_type": "m7i.48xlarge", "tags": ["owner=me", lease_tag(lease_offset)]}]}))
 
+    def set_personal_vm(self, state, ip):
+        (self.root / "list.json").write_text(json.dumps({"aws": [
+            {"name": "me-personal-instance", "instance_id": IID, "state": state, "private_ip": ip,
+             "instance_type": "c8a.4xlarge", "type": "personal",
+             "tags": ["owner=me", "CostCategory=personal-vm"]}]}))
+
+    def power_mem(self):
+        return dict(l.split("=", 1) for l in (self.mdir / "power" / IID).read_text().splitlines() if "=" in l)
+
     def mctl(self, *args):
         return subprocess.run([str(MCTL), *args], env=self.env, capture_output=True, text=True, timeout=90)
 
@@ -190,6 +211,38 @@ class MctlPowerProvisionTests(unittest.TestCase):
         (self.mdir / "power" / IID).write_text(f"expires={int(time.time()) + 300}\nstate=running\n")
         self.assertEqual(self.mctl("-t", "vm", "lease", "renew", "--if-below", "10m").returncode, 0)
         self.assertEqual(self.octl_calls(), [f"OCTL vm lease renew {IID} --lease 30m"])
+
+    def test_personal_vm_has_no_lease_to_predict_or_renew(self):
+        self.set_personal_vm("running", "192.0.2.1")
+        r = self.mctl("-t", "vm", "lease")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Personal VM", r.stdout)
+        self.assertNotIn("predicted", r.stdout)
+        self.assertEqual((self.power_mem().get("personal"), self.power_mem().get("expires", "")), ("1", ""))
+        os.unlink(self.root / "list.json")          # remembered: no octl needed
+        self.assertEqual(self.mctl("-t", "vm", "lease").returncode, 0)
+        self.assertEqual(self.mctl("-t", "vm", "lease", "renew").returncode, 0)
+        self.assertEqual(self.mctl("-t", "vm", "lease", "renew", "--if-below", "10m").returncode, 0)
+        self.assertEqual(self.octl_calls(), [])
+
+    def test_stale_lease_memory_is_dropped_once_a_vm_is_seen_as_personal(self):
+        (self.mdir / "power").mkdir()
+        (self.mdir / "power" / IID).write_text(f"expires={int(time.time()) + 900}\nstate=running\n")
+        self.set_personal_vm("running", "192.0.2.1")
+        r = self.mctl("vm", "list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("none (personal)", r.stdout)
+        self.assertEqual(self.power_mem().get("expires", ""), "")
+        self.assertEqual(self.mctl("-t", "vm", "lease", "renew", "--if-below", "30m").returncode, 0)
+        self.assertEqual(self.octl_calls(), [])
+
+    def test_stopped_personal_vm_auto_starts_without_a_lease(self):
+        self.set_personal_vm("stopped", "192.0.2.1")
+        r = self.mctl("-t", "vm", "sh", "true", str(self.workspace()))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.octl_calls(), [f"OCTL vm start {IID} -w"])
+        mem = self.power_mem()
+        self.assertEqual((mem.get("by"), mem.get("expires", "")), ("auto", ""))
 
     # ---- provision -----------------------------------------------------
     def test_dry_run_expands_includes_dedupes_and_changes_nothing(self):
@@ -311,6 +364,32 @@ class ShippedRecipesTests(unittest.TestCase):
             text = f.read_text()
             self.assertIn("check()", text, n)
             self.assertIn("install()", text, n)
+
+    def recipe_sh(self, name, home, script):
+        return subprocess.run(["/bin/bash", "-c", f'. "$1"; {script}', "test", str(self.PROV / "recipes" / name)],
+                              env={"PATH": os.environ["PATH"], "HOME": str(home)}, capture_output=True, text=True)
+
+    def test_neo_recipe_exports_reach_login_shells_on_their_own_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".profile").write_text("export LC_CTYPE=C")          # no trailing newline
+            r = self.recipe_sh("neo.sh", home, '_add_line "$(_login_rc)" "export NEO_MIRRORS=/m/a1";'
+                                               ' _add_line "$(_login_rc)" "export NEO_MIRRORS=/m/a1"')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((home / ".profile").read_text(), "export LC_CTYPE=C\nexport NEO_MIRRORS=/m/a1\n")
+            # bash reads ~/.bash_profile instead of ~/.profile when it exists
+            (home / ".bash_profile").write_text("")
+            self.assertEqual(self.recipe_sh("neo.sh", home, "_login_rc").stdout.strip(), str(home / ".bash_profile"))
+
+    def test_copilot_recipe_recognises_a_logged_in_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".copilot").mkdir()
+            cfg = home / ".copilot" / "config.json"
+            self.assertIn("not logged in", self.recipe_sh("copilot.sh", home, "MCTL_DEST=h; todo").stdout)
+            for key in ("loggedInUsers", "logged_in_users"):
+                cfg.write_text('// comment\n{"%s": [{"host": "https://github.com", "login": "me"}]}\n' % key)
+                self.assertEqual(self.recipe_sh("copilot.sh", home, "MCTL_DEST=h; todo").stdout, "", key)
 
     def test_tmux_recipe_supports_system_managers_and_missing_privileges(self):
         recipe = self.PROV / "recipes/tmux.sh"
