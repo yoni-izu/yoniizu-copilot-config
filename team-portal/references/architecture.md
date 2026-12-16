@@ -2,7 +2,7 @@
 
 The portal is a client of domain APIs. It must not open domain databases,
 allocate domain IDs, parse old JSON/Markdown stores, or reimplement domain rules.
-SQLite lives on the controller's local filesystem; do not put WAL databases on
+SQLite lives on the controller's local filesystem (the personal VM since 2026-12-17); do not put WAL databases on
 NFS or share them between machines without a supported database service.
 
 | Domain | Owner/API | Canonical database |

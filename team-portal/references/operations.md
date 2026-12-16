@@ -1,5 +1,23 @@
 # Portal operations
 
+## Hosting (since 2026-12-17)
+
+The portal runs on the **personal EC2 VM** (mctl target `vm`, instance
+i-070931bc12a6f30df, login `yoni.izutskiver`, timezone Asia/Jerusalem), not on
+WSL. The VM has no lease and user lingering is enabled, so the user units run
+with no laptop or SSH session attached. View it through an SSH port forward
+(VS Code Remote-SSH forwards 8787 automatically, or `ssh -L 8787:127.0.0.1:8787
+"$(mctl -t vm dest)"`) at `http://localhost:8787`; keep the server bound to
+localhost. The WSL installation is a frozen legacy copy: its units are masked,
+its databases read-only, and `~/.copilot-private/team-portal/state/MOVED-TO-VM.txt`
+there says so. The cut-over was done with `deploy/cutover-push.sh` (WSL side);
+do not run it again against the live VM. WSL-only features (Windows Terminal
+launcher, Windows toast, PowerShell-based events) are inert on the VM. The
+`/home/yoniizu -> /home/yoni.izutskiver` symlink keeps WSL-era absolute paths in
+the stores resolvable; the workspace registry still names WSL checkouts until
+the user prunes them. `mctl -t vm` from the VM itself works through the VM's
+own key in `authorized_keys`.
+
 ## Entry points
 
 Install the server-control command once (do not overwrite an existing command):

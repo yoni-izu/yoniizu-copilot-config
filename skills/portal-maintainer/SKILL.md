@@ -28,6 +28,9 @@ supporting files to the skill directory.
 
 Portal source is tracked in the configuration repo; private runtime state is
 stored under `~/.copilot-private/team-portal/state/`.
+The portal is hosted on the personal EC2 VM (mctl target `vm`); maintain it
+there, see the Hosting section of [Operations](../../team-portal/references/operations.md).
+The WSL copy is frozen and must not be served.
 Shared domain code, databases and `~/.copilot/lib/domain_db.py` stay outside this
 folder with their owners. The systemd user directory contains only the unit registration
 symlinks to `team-portal/deploy/`, plus the portal-generated
