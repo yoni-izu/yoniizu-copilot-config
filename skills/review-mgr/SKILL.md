@@ -90,9 +90,9 @@ any destructive operation.
 Find new review requests and let the user tick which to add.
 
 1. Run `tm.py scan-reviews --json` (HSI IPs: D2D/PCIe/SE) by default. Because you sit in a wide reviewers group, GitHub flags many PRs that are noise to you — so widen deliberately: `--fw` for the broader FW team allowlist, or `--all` for every repo GitHub flags. The CLI already excludes self-authored PRs, `ip.infra.sw.manifests`, and `MODINFSDKSW-*`, and annotates each candidate as new/tracked plus a Jira `group`.
-2. Present the candidates as a **multi-select checkbox list** (use the ask-questions tool, `multiSelect: true`). For each candidate show: `repo#num — title (author)`. Already-tracked PRs (`tracked: T-NNN`) must be shown but clearly annotated and **left unticked by default**; new ones are the focus.
+2. Present the candidates as a **multi-select checkbox list** (use the `ask_user` tool with a multi-select field). For each candidate show: `repo#num — title (author)`. Already-tracked PRs (`tracked: T-NNN`) must be shown but clearly annotated and **left unticked by default**; new ones are the focus.
 3. **Surface Jira groups as a suggestion, not a mandate.** When several ticked PRs share a `group` (Jira key), point it out and ask, per group, whether to add them as **one multi-PR review task** or as **separate tasks**. Standalone PRs (no group) become their own task.
-4. **Enforce one PR per repo per task.** Before creating any multi-PR task, verify that no two PRs in the group target the same repo. If they do, **split them into separate tasks** — one task per conflicting repo. Reason: `review-start` checks out one branch per repo; two PRs in the same repo means one can never be checked out, making local review impossible and causing confusion about which code is live.
+4. **Enforce one PR per repo per task.** Before creating any multi-PR task, verify that no two PRs in the group target the same repo. If they do, **split them into separate tasks** — one task per conflicting repo. Reason: `start` checks out one branch per repo; two PRs in the same repo means one can never be checked out, making local review impossible and causing confusion about which code is live.
 5. For each chosen group/PR, call `tm.py add-review <url> [<url>...]` — pass all URLs of a group in one call to create a single multi-PR task; pass single URLs for standalone tasks. Let `add-review` fetch details and estimate complexity. Skip anything already tracked.
 6. Report what was added (task ids + PR counts) and what was skipped (already tracked).
 
@@ -128,23 +128,24 @@ Check the workspace's repos out to a review task's branches so you can review lo
 4. Keep all other repos on the **workspace revision**, resolved from its manifest/metadata, honoring per-repo overrides and pinned tags/SHAs. Never substitute `main` just because it is the repository default branch. Use `wip` for multi-repo operations; skip dirty repos and report them outside dedicated review workspaces.
 4b. **Snapshot the alignment (non-dedicated workspaces only).** Verify PR repos are on their PR branches and every other repo matches the workspace revision. Then record and save it: `cd <wip_root> && wip scan && wip save review-<task-id>` (see [wip-workspace](../wip-workspace/SKILL.md)). `done` removes the snapshot. Dedicated review workspaces require no branch-state snapshot.
 5. **Record workspace occupancy.** Detect the workspace you are aligning (the `~/projects/<project>/<ws>` slot the repos live in). Before occupying it, check it is not already held by a *different* holder — a task **or** an ad-hoc hold (`tm.py workspaces`, backed by the [workspace-manager](../workspace-manager/SKILL.md) store). If free, claim it with `tm.py assign <id> <ws>` — this records the slot in `wm.py` and promotes `todo`→`in-progress`. If it is already held, don't clobber it: report the conflict and let the user decide (`--force` displaces the holder).
-6. Update the task: each selected PR entry `review_status: in-progress` if `pending`; append a note. Use `tm.py review-update <id> in-progress` or edit the store. (`assign` in step 5 already handled the task `status`.)
+6. Update the task: each selected PR entry `review_status: in-progress` if `pending`; append a note. Use `tm.py review-update <id> in-progress`. (`assign` in step 5 already handled the task `status`.)
 7. Report: which repos switched to review branches, their resolved tracking upstreams and PR-detection result (or explicitly unverified), which use the workspace revision (name it), which were skipped (and why), and which workspace slot is now occupied.
 
 > **`--manual` stops here.** In no-AI mode, do **not** proceed to steps 8–9 — the workspace
 > is now aligned for the user's own manual review. Report the checkout summary and stop.
 
-8. **Check for existing HSI teammate reviews.** For a source-free-classified
-   software PR whose free-text comments are also safe to fetch, use the
-   `gh-address-comments` helper with explicit base repo and PR number. It checks
-   all thread paths before fetching individual bodies and does not request diff
-   hunks. Do not use the raw REST review-comments endpoint: its responses
-   include diff hunks even when `--jq` filters them afterward. Summarize review
-   state and unresolved feedback for the `pr-review` handoff; do not post.
-   For RTL, unknown paths, or uncertain comment content, ask Neo
-   (`neo-ask`) or report that the prerequisite is unavailable.
+8. **Check for existing HSI teammate reviews.** Run
+   `python3 ~/.copilot/skills/pr-review/scripts/review_threads.py <PR URL>` for
+   each PR. It classifies the PR from source-free metadata and prints thread
+   text only for a software PR whose every thread path is software, without
+   requesting diff hunks. Do not use the raw REST review-comments endpoint: its
+   responses include diff hunks even when `--jq` filters them afterward.
+   Summarize review state and unresolved feedback for the `pr-review` handoff;
+   do not post. Exit status 3 means the threads were not checked (RTL, renamed
+   files or incomplete metadata): ask Neo (`neo-ask`) or report that the
+   prerequisite is unavailable. Never treat it as "no reviews".
 9. **Auto-invoke `pr-review local`** — starting a review always runs the review, never just aligns the workspace. Hand off to the **`pr-review`** skill in local workspace mode against the just-checked-out branches, passing along the teammate-review summary from step 8. Do **not** stop after the checkout; the checkout exists to be reviewed.
-   - **Fresh vs. re-review is decided automatically** (never ask, never wait for a keyword). For each PR entry, look for a prior baseline in this order: (a) a `reviewed @ <repo>:<sha>` note in the task (recorded by `done`); (b) that PR's reviewed head in the most recent task report attached to the task (its `--head` registration; older tasks may only have legacy per-PR drafts under `~/.copilot-private/skills/pr-review/drafts/`); (c) the `commit.oid` of your last submitted GitHub review. If **no** baseline exists → **fresh review** (full local diff against the merge-base). If a baseline exists and the current head differs → **re-review** (diff `baseline..new-head`, triage only what changed). If a baseline exists and the head is identical → tell the user there are no new changes since the last review and skip the heavy pass (offer a re-read only if asked).
+   - **Fresh vs. re-review is decided automatically** (never ask, never wait for a keyword). For each PR entry, resolve the prior baseline with the one rule in `pr-review` ([Re-Review](../pr-review/SKILL.md#re-review-force-push--rebase) step 1): the later-recorded of that PR's head in the most recent task report and the `reviewed @ <repo>:<sha>` task note (recorded by `done`), else the `commit.oid` of your last submitted GitHub review. If **no** baseline exists → **fresh review** (full local diff against the merge-base). If a baseline exists and the current head differs → **re-review** (diff `baseline..new-head`, triage only what changed). If a baseline exists and the head is identical → tell the user there are no new changes since the last review and skip the heavy pass (offer a re-read only if asked).
    - Multi-PR tasks: make the fresh/re-review decision per PR entry independently.
    - This stays drafts-only — `pr-review local` never posts to GitHub without explicit approval (its Hard Rules still apply).
    - **Persist and attach one task report before reporting success.** Pass the
@@ -158,51 +159,7 @@ Check the workspace's repos out to a review task's branches so you can review lo
 
 ### PR upstream and VS Code review detection
 
-**Pitfall:** a script/skill can check out the exact PR branch and commit without setting its
-upstream. Without a saved PR association, the GitHub Pull Requests extension uses branch
-tracking information to discover the PR; the review view can therefore be missing even
-though the GitHub icon is visible. Rechecking out through the extension is not required.
-
-1. **Resolve identity from live PR metadata**, not a branch-name guess. Use
-   `gh pr view <N> --repo <base-owner>/<base-repo> --json headRefName,headRefOid,headRepository,headRepositoryOwner,baseRefName,state`
-   (or REST `head.repo` / `head.ref` when clone URLs are needed). Match configured remote
-   fetch URLs to the PR's **head repository**, normalizing SSH/HTTPS forms. The intended
-   upstream is `<head-remote>/<headRefName>`: the author's source branch, **not** the PR
-   base branch, `main`, or the workspace revision. Explain the selected remote/ref and why.
-2. **Handle same-repo and fork PRs deliberately.** `origin/<headRefName>` is correct only
-   when `origin` points to that head repository. For a fork PR, use a verified remote for
-   the author's fork; if none exists, explain and obtain approval before adding one from
-   the PR's clone URL. A same-named branch on the base repository is not equivalent.
-   If multiple remotes match, prefer an already-correct tracking remote; otherwise resolve
-   the choice explicitly. Do not silently replace a conflicting existing upstream.
-3. **Verify the actual remote branch and local ref.** Confirm
-   `refs/heads/<headRefName>` exists on the selected head remote, then fetch explicitly:
-   `git -C <path> fetch <head-remote> refs/heads/<headRefName>:refs/remotes/<head-remote>/<headRefName>`.
-   Compare the fetched tip and local HEAD with `headRefOid`; report stale/diverged
-   checkouts rather than pulling, resetting, or moving HEAD merely to repair detection.
-   In a dedicated review workspace, first align to the latest verified PR head
-   under the disposable-workspace rule, then verify tracking and detection.
-   Fetching `pull/<N>/head` into a local branch alone does **not** create proper upstream
-   tracking. If the head branch/repository was deleted, renamed, or is inaccessible,
-   re-read metadata and report the limitation; do not invent a tracking ref or set the
-   upstream to the base branch. PR-ref fallback can supply review content, but automatic
-   recognition remains unverified; use the extension's explicit PR workflow if needed.
-4. **Set and verify tracking**, once the mapping is established:
-   `git -C <path> branch --set-upstream-to=<head-remote>/<headRefName> <local-branch>`.
-   Verify with `git -C <path> rev-parse --abbrev-ref --symbolic-full-name '<local-branch>@{upstream}'`
-   and inspect `branch.<local-branch>.remote` / `.merge`. This changes the default target
-   of future plain pull/push commands: explain that effect and respect approval gates.
-   Do not hand-write the extension's private PR-association metadata as a shortcut.
-5. **Verify detection separately from checkout.** In the affected VS Code window, check
-   the GitHub Pull Request output log for association with the intended PR; refresh Git
-   state or reload that window if necessary. Do not claim recognition or visible UI
-   success based only on Git configuration. Ordinary external checkouts need not
-   auto-focus the review layout; use **Go to Review** once recognition succeeds.
-   If the window/logs cannot be checked, explicitly report recognition as unverified.
-
-Apply this to PR repos only, and revalidate after snapshot restoration: a composite branch
-snapshot is not proof of valid tracking metadata. Keep all other repos on the workspace
-revision and continue to use `wip` for multi-repo operations, never raw Git shell loops.
+A branch checked out at the exact PR commit can still go unrecognized by the GitHub Pull Requests extension when its upstream tracking is missing. After every checkout or snapshot restore of a PR repo (step 3b, including `--manual` and `pre-review`), read [references/pr-upstream-detection.md](./references/pr-upstream-detection.md) and apply it: resolve the upstream from live PR metadata (the author's head branch, never the PR base, `main` or the workspace revision), handle fork PRs deliberately, fetch and verify the remote ref, set and verify tracking, and verify detection separately from checkout. Report recognition as unverified when the window or its logs cannot be checked. Apply it to PR repos only.
 
 ### `pre-review` — batch auto-draft every new review task ("review new PRs")
 
@@ -246,16 +203,11 @@ Combined `stop` + status update.
    - Outcome `in-progress` (just stopping) → keep `in-progress`, release `workspace` (`tm.py release <id>`).
 4. Always: `updated = today`, append a note describing the outcome.
 5. Easiest path: `tm.py review-update <id> <review_status>` (handles the status derivation and auto-clears `workspace`/`workspace_since` for the `done`/`blocked`/`todo` outcomes). For the "still in-progress, just stopping" case, follow with `tm.py release <id>` to free the slot.
-6. **Memoir update** — append lessons to `pr-review`'s memoir at `~/.copilot-private/skills/pr-review/memoir.md`:
-   - Read it first to avoid duplicates and respect existing section names.
-   - Consolidate: fold each lesson under the right theme heading and merge duplicates — no per-review log section.
-   - Capture findings (posted and dropped), new patterns/anti-patterns, drop reasoning, process insights.
-   - **Strip specifics** — no PR numbers, commit hashes, branch names, line numbers, task ids, or author names.
-   - If a new recurring "What I Always Check" item emerged, add it to that section too.
+6. **Memoir update** — hand off to `pr-review` [Step 7](../pr-review/SKILL.md#step-7--update-the-memoir), the single owner of the memoir. Do not write the KB from here, and skip the handoff if Step 7 already ran for this pass.
 
 ### `blocked-scan` — has the ball come back to me?
 
-For `blocked` review tasks, check whether the author acted. **Delegate the mechanical polling to `tm.py blocked-scan`** — do not fan out `github-pull-request_issue_fetch` calls (that dumps ~10–20 KB of file diffs per PR into context for state you don't need).
+For `blocked` review tasks, check whether the author acted. **Delegate the mechanical polling to `tm.py blocked-scan`** — do not fetch each PR individually (that dumps ~10–20 KB of file diffs per PR into context for state you don't need).
 
 1. Run `python3 ~/.copilot/skills/task-manager/tm.py blocked-scan --update` (or `--json` if you want to post-process). The CLI:
    - Uses source-free GraphQL state and commit metadata. Commit headlines are
@@ -281,8 +233,14 @@ For `blocked` review tasks, check whether the author acted. **Delegate the mecha
    ```
    Indicators: ⚠️ new commits, 💬 replies only, ✅ no changes, 🔀 merged, ❌ closed.
 
-Only fall back to `github-pull-request_issue_fetch` for a specific **non-RTL**
+Only fetch an individual PR's diff (`gh pr diff`) for a specific **non-RTL**
 PR when its actual file diff is needed — never for the sweep or an RTL PR.
+
+### `add`, `list`, `status`, `check`, `msg` — queue bookkeeping
+
+These map straight onto the CLI: `add` → `tm.py add-review <url>...` (apply the
+one-PR-per-repo rule first), `list` and `status` → `tm.py list-reviews`,
+`check` → `tm.py review-check`, `msg` → `tm.py review-msg <id>`.
 
 ## Rules
 
@@ -292,7 +250,7 @@ PR when its actual file diff is needed — never for the sweep or an RTL PR.
 4. **Dedicated review workspaces are disposable.** Apply the rule above: latest task PR heads take priority over local branch state, with no stash, backup or snapshot required. Outside explicitly dedicated review workspaces, no destructive resets; skip and report dirty repos.
 5. **Done gating:** a review task is `done` only when every PR is **merged**. Approval alone keeps the task `in-progress` (awaiting merge). Submitting comments/changes-requested → `blocked`.
 6. **No purge — track until merged:** the task-manager keeps a review task until every PR merges; fully-merged tasks persist as a `done`/`merged` record (surfaced in the dashboard code-review section) rather than being deleted. `review-update` / `review-check` re-derive status without purging.
-7. **One PR per repo per task.** A multi-PR review task must never contain two PRs targeting the same repo. `review-start` can only check out one branch per repo — a second PR in the same repo is unreachable locally, causes confusion about which code is under review, and forces the reviewer to context-switch branches mid-review. When adding PRs (via `scan` or `add-review`), split any same-repo collisions into separate tasks. When inheriting a task that already violates this, split it before `start`.
+7. **One PR per repo per task.** A multi-PR review task must never contain two PRs targeting the same repo. `start` can only check out one branch per repo — a second PR in the same repo is unreachable locally, causes confusion about which code is under review, and forces the reviewer to context-switch branches mid-review. When adding PRs (via `scan` or `add-review`), split any same-repo collisions into separate tasks. When inheriting a task that already violates this, split it before `start`.
 8. **Repo allowlists** live in [references/hsi-repos.txt](./references/hsi-repos.txt) (HSI IPs: D2D/PCIe/SE) and [references/fw-repos.txt](./references/fw-repos.txt) (broader FW team); keep them current as repos are added/retired.
 9. **`pre-review` is drafts-only.** The batch auto-draft pass produces local `pr-review` drafts and never writes to GitHub or transitions review status. It marks each processed task with the `initial auto review draft done` note so subsequent runs skip it; that note is the sole "already looked at" signal.
 10. **Consider teammate reviews.** For non-RTL PRs, read existing reviews and inline threads before drafting on any `start`/resume/`pre-review` pass. For RTL, ask Neo (`neo-ask`) to assess them; never fetch their bodies or diff hunks to WSL. This is read-only; never post in response to a teammate's review without explicit approval.
