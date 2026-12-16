@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# ai-run — run a Claude Code prompt or session detached inside tmux on THIS
+# machine, so the work survives laptop shutdown, SSH drops and VS Code
+# disconnects. Every run keeps its state in ~/.ai-run/<name>/ (prompt, command,
+# logs, exit code, report) and can be inspected, answered, stopped or resumed
+# from any later shell.
+#
+#   ai-run start  [-n NAME] [-C DIR] [-m MODE] [-i|--interactive] [--model M]
+#                 [--allow 'Bash,Read,...'] [--raw] [--keep-env]
+#                 [--resume ID|--continue] [-f FILE | PROMPT | -]   start a detached run
+#   ai-run list                                   every run and its state
+#   ai-run status NAME                            state, rc, paths, last output
+#   ai-run log    NAME [N]                        clean assistant text from the transcript
+#   ai-run tail   NAME [N]                        follow the raw output/terminal log
+#   ai-run report NAME                            print <run>/report.md
+#   ai-run attach NAME                            attach to the live tmux (Ctrl-b d to leave)
+#   ai-run send   NAME TEXT                       type TEXT + Enter into a live -i session
+#   ai-run talk   NAME                            open the run's session interactively, here
+#   ai-run stop   NAME                            interrupt and kill the run
+#   ai-run resume NAME [PROMPT]                   continue a finished/stopped run's session
+#   ai-run rm     NAME                            delete a finished run's record
+#   ai-run doctor                                 check claude, login, tmux, env
+#   ai-run -t TARGET <cmd …>                      same, on an mctl target (needs ai-run there)
+#
+# Default is HEADLESS (`claude -p`): no dialogs, exits when done, rc recorded.
+# -i runs the interactive TUI instead; it stays attachable and idle after the
+# task so you can keep talking to it (needs a one-time `claude` onboarding).
+# MODE (-m): dontAsk (default: pre-allowed tools run, anything else is denied,
+# never hangs) | acceptEdits | auto | bypassPermissions | plan | manual.
+# The VS Code agent's proxy env (ANTHROPIC_BASE_URL/AUTH_TOKEN, CLAUDE_*) is
+# scrubbed so runs do not die with it; --keep-env keeps the caller's env.
+# Env: AI_RUN_HOME (~/.ai-run) AI_RUN_MODE AI_RUN_MODEL AI_RUN_ALLOW AI_RUN_CLAUDE
+set -euo pipefail
+
+AI_RUN_HOME=${AI_RUN_HOME:-$HOME/.ai-run}
+CLAUDE=${AI_RUN_CLAUDE:-}
+PREFIX=ai-
+DEFAULT_ALLOW=${AI_RUN_ALLOW:-"Bash,Read,Edit,MultiEdit,Write,NotebookEdit,Glob,Grep,Agent,Skill,TodoWrite,WebFetch,WebSearch"}
+# Variables injected by a hosting Claude/VS Code agent session. They point at a
+# per-session local proxy that vanishes with that session.
+SCRUB_VARS='ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_EXECPATH CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD CLAUDE_AGENT_SDK_VERSION CLAUDE_PID CLAUDE_EFFORT AI_AGENT'
+
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+die() { echo "ai-run: $*" >&2; exit 1; }
+
+find_claude() {
+  if [ -n "$CLAUDE" ]; then { [ -x "$CLAUDE" ] || command -v "$CLAUDE" >/dev/null 2>&1; } && return 0; fi
+  local c
+  for c in "$HOME/.local/bin/claude" "$(command -v claude 2>/dev/null || true)"; do
+    [ -n "$c" ] && [ -x "$c" ] && { CLAUDE=$c; return 0; }
+  done
+  die "claude CLI not found (install: curl -fsSL https://claude.ai/install.sh | bash)"
+}
+
+# Run CMD in a clean login environment (what a detached run will see), or in
+# the caller's env when KEEP_ENV=1.
+clean_env() {
+  if [ "${KEEP_ENV:-0}" = 1 ]; then "$@"; return; fi
+  env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" \
+    SHELL="${SHELL:-/bin/bash}" TERM="${TERM:-xterm-256color}" LANG="${LANG:-C.UTF-8}" \
+    PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+}
+logged_in() { clean_env "$CLAUDE" auth status 2>/dev/null | grep -q '"loggedIn": *true'; }
+
+# ---------- remote dispatch (-t TARGET) ----------
+if [ "${1:-}" = "-t" ] || [ "${1:-}" = "--target" ]; then
+  [ $# -ge 3 ] || usage 1
+  target=$2; shift 2
+  command -v mctl >/dev/null 2>&1 || die "-t needs mctl on PATH"
+  case $1 in start|resume) mctl -t "$target" wake >/dev/null 2>&1 || true ;; esac
+  dest=$(mctl -t "$target" dest) || die "cannot resolve target $target"
+  q=""; for a in "$@"; do q+=" $(printf '%q' "$a")"; done
+  tty_flag=(); case $1 in attach|tail|talk) tty_flag=(-t) ;; esac
+  exec ssh -A "${tty_flag[@]}" "$dest" "bash -lc $(printf '%q' "ai-run$q")"
+fi
+
+# ---------- helpers ----------
+sanitize() { printf '%s' "$1" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-\{2,\}/-/g; s/^-//; s/-$//'; }
+rundir() { printf '%s/%s' "$AI_RUN_HOME" "$1"; }
+sess() { printf '%s%s' "$PREFIX" "$1"; }
+tgt() { printf '%s%s:' "$PREFIX" "$1"; }   # tmux target form that resolves to the pane
+alive() { tmux has-session -t "=$(sess "$1")" 2>/dev/null; }
+need_run() { [ -n "${1:-}" ] || usage 1; [ -d "$(rundir "$1")" ] || die "no such run: $1 (see: ai-run list)"; }
+meta() { sed -n "s/^$2=//p" "$(rundir "$1")/meta.env" 2>/dev/null | head -1; }
+state_of() {
+  local d; d=$(rundir "$1")
+  if alive "$1"; then
+    if [ -s "$d/report.md" ]; then echo "finished-idle"; else echo "running"; fi
+  elif [ -f "$d/rc" ]; then
+    local rc; rc=$(cat "$d/rc")
+    case $rc in 0) echo "done" ;; 130) echo "stopped" ;; *) echo "failed rc=$rc" ;; esac
+  else
+    echo "dead"   # tmux gone without an rc: reboot or killed externally
+  fi
+}
+strip_ansi() { sed -u 's/\x1b\[[0-9;?]*[ -/]*[@-~]//g; s/\x1b[()][A-Za-z0-9]//g; s/\r$//'; }
+transcript_of() {
+  local id; id=$(meta "$1" session_id); [ -n "$id" ] || return 1
+  ls -t "$HOME"/.claude/projects/*/"$id".jsonl 2>/dev/null | head -1
+}
+new_uuid() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid
+  else python3 -c 'import uuid;print(uuid.uuid4())'; fi
+}
+onboarded() { grep -q '"hasCompletedOnboarding": *true' "$HOME/.claude.json" 2>/dev/null; }
+pretrust_dir() { # mark DIR as trusted so the interactive TUI does not stop at the trust dialog
+  python3 -I - "$1" <<'PY' 2>/dev/null || true
+import json, os, sys
+p = os.path.expanduser("~/.claude.json"); d = sys.argv[1]
+try: cfg = json.load(open(p))
+except Exception: cfg = {}
+proj = cfg.setdefault("projects", {}).setdefault(d, {})
+if not proj.get("hasTrustDialogAccepted"):
+    proj["hasTrustDialogAccepted"] = True
+    tmp = p + ".ai-run.tmp"; json.dump(cfg, open(tmp, "w"), indent=2); os.replace(tmp, p)
+PY
+}
+scrub_tmux_server() { # drop the proxy vars from an already running tmux server
+  tmux ls >/dev/null 2>&1 || return 0
+  local v; for v in $SCRUB_VARS; do tmux set-environment -g -u "$v" 2>/dev/null || true; done
+}
+
+preamble() { # preamble NAME DIR
+  cat <<EOF
+[ai-run] You are running UNATTENDED inside a detached tmux session named "$1" on $(hostname), working directory $2. Nobody is watching and nobody will answer questions or approve prompts while you work; tools outside the allowlist are denied automatically.
+- Make routine decisions yourself and state the assumptions you made.
+- Never stop to ask; if something is truly blocked, write what you need to $(rundir "$1")/BLOCKED.md and finish everything else.
+- Do not wait on external events indefinitely; bound every poll and report what you could not verify.
+- As the very LAST step, write a complete standalone report to $(rundir "$1")/report.md: what was asked, what was done (files, commits, commands), verification results with real output, what remains and why. Only after the report is written say you are done.
+
+TASK:
+EOF
+}
+
+# ---------- start / resume ----------
+cmd_start() {
+  local name="" dir="$PWD" mode="${AI_RUN_MODE:-dontAsk}" interactive=0 model="${AI_RUN_MODEL:-}" allow="$DEFAULT_ALLOW"
+  local raw=0 resume="" cont=0 file="" prompt=""
+  KEEP_ENV=${KEEP_ENV:-0}
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -n|--name) name=$2; shift 2 ;;
+      -C|--dir) dir=$2; shift 2 ;;
+      -m|--mode) mode=$2; shift 2 ;;
+      -i|--interactive) interactive=1; shift ;;
+      -p|--headless) interactive=0; shift ;;
+      --model) model=$2; shift 2 ;;
+      --allow) allow=$2; shift 2 ;;
+      --raw) raw=1; shift ;;
+      --keep-env) KEEP_ENV=1; shift ;;
+      --resume) resume=$2; shift 2 ;;
+      --continue) cont=1; shift ;;
+      -f|--file) file=$2; shift 2 ;;
+      -h|--help) usage 0 ;;
+      -) prompt=$(cat); shift ;;
+      --) shift; prompt=$*; break ;;
+      -*) die "unknown option $1" ;;
+      *) prompt=$*; break ;;
+    esac
+  done
+  [ -n "$file" ] && { [ -r "$file" ] || die "cannot read $file"; prompt=$(cat "$file"); }
+  [ -n "$prompt" ] || die "no prompt given (PROMPT, -f FILE or - for stdin)"
+  case $mode in auto|acceptEdits|dontAsk|bypassPermissions|plan|manual) ;; *) die "bad mode $mode" ;; esac
+  dir=$(cd "$dir" 2>/dev/null && pwd -P) || die "no such directory"
+  command -v tmux >/dev/null 2>&1 || die "tmux is required"
+  find_claude
+  logged_in || die "claude is not logged in for detached use. Run once: $CLAUDE auth login  (or --keep-env to inherit this shell's gateway env — it dies with the shell's session)"
+  if [ "$interactive" = 1 ]; then
+    onboarded || die "interactive mode needs the one-time TUI onboarding: run '$CLAUDE' once in a terminal, finish the wizard, exit"
+    pretrust_dir "$dir"
+  fi
+
+  [ -n "$name" ] || name="$(date +%d%m%Y_%H%M%S)-$(basename "$dir")"
+  name=$(sanitize "$name"); [ -n "$name" ] || die "empty run name"
+  local d; d=$(rundir "$name")
+  [ ! -e "$d" ] || die "run '$name' already exists (ai-run resume $name | ai-run rm $name | pick -n)"
+  ! alive "$name" || die "tmux session $(sess "$name") already exists"
+  mkdir -p "$d"
+
+  local sid; if [ -n "$resume" ]; then sid=$resume; else sid=$(new_uuid); fi
+  { [ "$raw" = 1 ] || preamble "$name" "$dir"; printf '%s\n' "$prompt"; } > "$d/prompt.md"
+
+  local -a args=(--permission-mode "$mode" --name "$name" --add-dir "$d")
+  [ -n "$model" ] && args+=(--model "$model")
+  [ -n "$allow" ] && args+=(--allowedTools "$allow")
+  if [ -n "$resume" ]; then args+=(--resume "$sid")
+  elif [ "$cont" = 1 ]; then args+=(--continue)
+  else args+=(--session-id "$sid"); fi
+  case $mode in bypassPermissions) args+=(--dangerously-skip-permissions) ;; esac
+
+  local q=""; for a in "${args[@]}"; do q+=" $(printf '%q' "$a")"; done
+  cat > "$d/run.sh" <<EOF
+#!/usr/bin/env bash
+# generated by ai-run; re-runnable by hand (bash -l $d/run.sh)
+cd $(printf '%q' "$dir") || exit 97
+if [ "\${AI_RUN_KEEP_ENV:-0}" != 1 ] && [ -n "\${CLAUDECODE:-}" ]; then unset $SCRUB_VARS; fi
+export AI_RUN_NAME=$(printf '%q' "$name") AI_RUN_DIR=$(printf '%q' "$d")
+printf 'started=%s\n' "\$(date -Is)" >> $(printf '%q' "$d/meta.env")
+EOF
+  if [ "$interactive" = 1 ]; then
+    cat >> "$d/run.sh" <<EOF
+$(printf '%q' "$CLAUDE")$q -- "\$(cat $(printf '%q' "$d/prompt.md"))"
+rc=\$?
+EOF
+  else
+    cat >> "$d/run.sh" <<EOF
+$(printf '%q' "$CLAUDE") -p "\$(cat $(printf '%q' "$d/prompt.md"))"$q --output-format text 2>&1 | tee -a $(printf '%q' "$d/output.log")
+rc=\${PIPESTATUS[0]}
+EOF
+  fi
+  cat >> "$d/run.sh" <<EOF
+echo "\$rc" > $(printf '%q' "$d/rc")
+printf 'ended=%s\n' "\$(date -Is)" >> $(printf '%q' "$d/meta.env")
+echo "[ai-run] $name exited rc=\$rc"
+exit "\$rc"
+EOF
+  chmod +x "$d/run.sh"
+  {
+    echo "name=$name"; echo "dir=$dir"; echo "mode=$mode"; echo "interactive=$interactive"
+    echo "session_id=$sid"; echo "model=$model"; echo "host=$(hostname)"; echo "claude=$CLAUDE"
+    echo "keep_env=$KEEP_ENV"
+  } > "$d/meta.env"
+
+  [ "$KEEP_ENV" = 1 ] || scrub_tmux_server
+  local -a launch=(tmux new-session -d -s "$(sess "$name")" -c "$dir" -x 200 -y 50 "AI_RUN_KEEP_ENV=$KEEP_ENV bash -l $(printf '%q' "$d/run.sh")")
+  clean_env "${launch[@]}"
+  tmux pipe-pane -t "$(tgt "$name")" -o "cat >> $(printf '%q' "$d/tty.log")" 2>/dev/null || true
+  echo "started $name  (tmux: $(sess "$name"), mode=$mode, $([ "$interactive" = 1 ] && echo interactive || echo headless))"
+  echo "  dir:     $dir"
+  echo "  session: $sid"
+  echo "  state:   $d"
+  echo "  watch:   ai-run status $name | ai-run log $name | ai-run attach $name"
+}
+
+cmd_resume() {
+  need_run "$1"; local name=$1; shift
+  ! alive "$name" || die "$name is still running (ai-run attach $name / ai-run send $name TEXT)"
+  local sid dir mode interactive model keep
+  sid=$(meta "$name" session_id); dir=$(meta "$name" dir); mode=$(meta "$name" mode)
+  interactive=$(meta "$name" interactive); model=$(meta "$name" model); keep=$(meta "$name" keep_env)
+  [ -n "$sid" ] || die "no session id recorded for $name"
+  local prompt=${*:-"Continue the task where you left off. Re-read $(rundir "$name")/report.md and BLOCKED.md if present, finish what remains, then rewrite report.md."}
+  local new="${name%%_r[0-9][0-9][0-9][0-9][0-9][0-9]}_r$(date +%H%M%S)"
+  local -a extra=()
+  [ "$interactive" = 1 ] && extra+=(-i); [ -n "$model" ] && extra+=(--model "$model"); [ "$keep" = 1 ] && extra+=(--keep-env)
+  cmd_start -n "$new" -C "$dir" -m "$mode" --raw --resume "$sid" "${extra[@]}" -- "$prompt"
+  echo "  resumed from: $name"
+}
+
+cmd_talk() { # open the run's session interactively in THIS terminal
+  need_run "$1"; local n=$1 sid dir
+  ! alive "$n" || die "$n is still running; use: ai-run attach $n"
+  sid=$(meta "$n" session_id); dir=$(meta "$n" dir); find_claude
+  onboarded || echo "note: first interactive start runs the onboarding wizard" >&2
+  cd "$dir" || die "cannot cd $dir"
+  KEEP_ENV=$(meta "$n" keep_env) clean_env "$CLAUDE" --resume "$sid" --add-dir "$(rundir "$n")"
+}
+
+# ---------- inspection ----------
+cmd_list() {
+  [ -d "$AI_RUN_HOME" ] || { echo "no runs yet"; return 0; }
+  printf '%-36s %-14s %-20s %s\n' NAME STATE STARTED DIR
+  local d n
+  for d in "$AI_RUN_HOME"/*/; do
+    [ -d "$d" ] || continue; n=$(basename "$d")
+    printf '%-36s %-14s %-20s %s\n' "${n:0:36}" "$(state_of "$n")" "$(meta "$n" started | cut -c1-19)" "$(meta "$n" dir)"
+  done
+}
+
+cmd_status() {
+  need_run "$1"; local n=$1 d; d=$(rundir "$1")
+  echo "name:      $n"
+  echo "state:     $(state_of "$n")"
+  echo "tmux:      $(sess "$n") ($(alive "$n" && echo alive || echo gone))"
+  echo "started:   $(meta "$n" started)   ended: $(meta "$n" ended)"
+  echo "dir:       $(meta "$n" dir)"
+  echo "mode:      $(meta "$n" mode)   interactive: $(meta "$n" interactive)   model: $(meta "$n" model)   keep_env: $(meta "$n" keep_env)"
+  echo "session:   $(meta "$n" session_id)"
+  echo "state dir: $d"
+  [ -s "$d/BLOCKED.md" ] && echo "BLOCKED:   yes -> $d/BLOCKED.md"
+  [ -s "$d/report.md" ] && echo "report:    $d/report.md ($(wc -l < "$d/report.md") lines)"
+  echo "--- last output ---"
+  cmd_log "$n" 1 2>/dev/null | tail -n 15 || true
+}
+
+cmd_log() { # clean assistant text from the transcript (last N messages, default 5)
+  need_run "$1"; local n=$1 N=${2:-5} t
+  t=$(transcript_of "$n") || t=""
+  if [ -z "$t" ]; then
+    local d; d=$(rundir "$n")
+    if [ -s "$d/output.log" ]; then tail -n 60 "$d/output.log"
+    elif [ -s "$d/tty.log" ]; then strip_ansi < "$d/tty.log" | grep -v '^\s*$' | tail -n 40
+    else echo "(no transcript yet)"; fi
+    return 0
+  fi
+  python3 -I - "$t" "$N" <<'PY'
+import json, sys
+path, n = sys.argv[1], int(sys.argv[2])
+out = []
+for line in open(path, encoding="utf-8", errors="replace"):
+    try: e = json.loads(line)
+    except Exception: continue
+    if e.get("type") != "assistant": continue
+    for c in (e.get("message") or {}).get("content") or []:
+        if not isinstance(c, dict): continue
+        if c.get("type") == "text" and c.get("text", "").strip():
+            out.append((e.get("timestamp", ""), c["text"].strip()))
+        elif c.get("type") == "tool_use":
+            out.append((e.get("timestamp", ""), f"[tool] {c.get('name')}: {json.dumps(c.get('input'))[:200]}"))
+for ts, text in out[-n:]:
+    print(f"--- {ts}\n{text}")
+PY
+}
+
+cmd_tail() {
+  need_run "$1"; local n=$1 N=${2:-40} d; d=$(rundir "$1")
+  local f="$d/output.log"; [ "$(meta "$n" interactive)" = 1 ] && f="$d/tty.log"
+  [ -f "$f" ] || die "no log yet at $f"
+  if alive "$n"; then tail -n "$N" -f "$f" | strip_ansi; else tail -n "$N" "$f" | strip_ansi; fi
+}
+
+cmd_report() { need_run "$1"; local d; d=$(rundir "$1"); if [ -s "$d/report.md" ]; then cat "$d/report.md"; else echo "no report yet (state: $(state_of "$1"))"; return 1; fi; }
+
+cmd_attach() { need_run "$1"; alive "$1" || die "$1 is not running (state: $(state_of "$1"))"; exec tmux attach -t "$(tgt "$1")"; }
+
+cmd_send() {
+  need_run "$1"; local n=$1; shift; [ $# -ge 1 ] || usage 1
+  alive "$n" || die "$n is not running"
+  [ "$(meta "$n" interactive)" = 1 ] || die "$n is headless; it does not read input (ai-run resume/talk $n after it ends)"
+  tmux send-keys -t "$(tgt "$n")" -l -- "$*"; sleep 0.3; tmux send-keys -t "$(tgt "$n")" Enter
+  echo "sent to $n"
+}
+
+cmd_stop() {
+  need_run "$1"; local n=$1 d; d=$(rundir "$1")
+  alive "$n" || { echo "$n is not running (state: $(state_of "$n"))"; return 0; }
+  tmux send-keys -t "$(tgt "$n")" C-c; sleep 1; tmux send-keys -t "$(tgt "$n")" C-c 2>/dev/null || true; sleep 2
+  ! alive "$n" || tmux kill-session -t "=$(sess "$n")" || true
+  echo 130 > "$d/rc"   # user-stopped, whatever claude's own exit code was
+  grep -q '^ended=' "$d/meta.env" || printf 'ended=%s\n' "$(date -Is)" >> "$d/meta.env"
+  echo "stopped $n (session $(meta "$n" session_id) can be resumed: ai-run resume $n)"
+}
+
+cmd_rm() { need_run "$1"; ! alive "$1" || die "$1 is running; stop it first"; rm -rf "$(rundir "$1")"; echo "removed $1"; }
+
+cmd_doctor() {
+  local ok=0
+  find_claude && echo "claude:   $CLAUDE ($("$CLAUDE" --version 2>/dev/null | head -1))"
+  if logged_in; then echo "login:    ok (standalone)"; else echo "login:    MISSING -> run: $CLAUDE auth login"; ok=1; fi
+  if onboarded; then echo "onboard:  done (interactive -i available)"; else echo "onboard:  not done (-i unavailable until you run '$CLAUDE' once in a terminal)"; fi
+  if command -v tmux >/dev/null 2>&1; then echo "tmux:     $(tmux -V)"; else echo "tmux:     MISSING"; ok=1; fi
+  if [ -n "${ANTHROPIC_BASE_URL:-}" ] || [ -n "${CLAUDECODE:-}" ]; then
+    echo "env:      this shell carries an agent-session proxy env (ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-}); ai-run scrubs it unless --keep-env"
+  else echo "env:      clean"; fi
+  echo "runs:     $AI_RUN_HOME ($(ls -1 "$AI_RUN_HOME" 2>/dev/null | wc -l) recorded)"
+  return $ok
+}
+
+# ---------- main ----------
+[ $# -ge 1 ] || usage 1
+cmd=$1; shift
+case $cmd in
+  start) cmd_start "$@" ;;
+  resume) cmd_resume "$@" ;;
+  talk) cmd_talk "$@" ;;
+  list|ls) cmd_list ;;
+  status|st) cmd_status "$@" ;;
+  log) cmd_log "$@" ;;
+  tail) cmd_tail "$@" ;;
+  report) cmd_report "$@" ;;
+  attach|a) cmd_attach "$@" ;;
+  send) cmd_send "$@" ;;
+  stop|kill) cmd_stop "$@" ;;
+  rm) cmd_rm "$@" ;;
+  doctor) cmd_doctor ;;
+  -h|--help|help) usage 0 ;;
+  *) die "unknown command $cmd (ai-run help)" ;;
+esac

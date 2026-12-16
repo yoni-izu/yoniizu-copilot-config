@@ -14,6 +14,7 @@ is unclear.
 | `lsctl`, `bmcjob` | Local lab console; `bmcjob` is retired: `run` is refused (use `job run --kind bmc -T <t> --label '<what>' -- mctl -t <t> bmc '<cmd>'`), the rest only drains old BMC jobs |
 | `sat` | Read-only client for SAT inventory, allocation, workflow and power status APIs |
 | `fw-deploy` | Launcher for `skills/fw-deploy/scripts/fw_deploy.py` |
+| `ai-run` | Detached Claude Code prompts/sessions in tmux (`~/.ai-run/<name>/`); survives laptop/SSH/VS Code disconnects; skill `skills/ai-run` |
 
 The local `bmcjob` client is different from the BMC-side script in
 `skills/machine-pilot/scripts/bmcjob`. Both are retired: BMC work now runs

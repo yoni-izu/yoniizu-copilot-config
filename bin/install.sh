@@ -17,6 +17,7 @@ FILES=(
 	"bin/job:job"
 	"bin/fw-deploy:fw-deploy"
 	"bin/sat:sat"
+	"bin/ai-run:ai-run"
 	"bin/cli-local-config.sh:cli-local-config.sh"
 	"bin/completions/wip.bash:completions/wip.bash"
 )
