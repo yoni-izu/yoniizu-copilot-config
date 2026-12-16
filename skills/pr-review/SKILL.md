@@ -13,7 +13,7 @@ argument-hint: "PR URL or owner/repo#number, OR 'local' to review checked-out wo
 
 Conduct a high-signal code review of a GitHub PR grounded in three things, in priority order:
 
-1. **The review memoir** — `~/.copilot-private/skills/pr-review/memoir.md`: the reviewer's accumulated philosophy, always-checks, recurring patterns, approved designs, anti-patterns, and theme-grouped lessons. Read it only if known to be free of embedded RTL excerpts; otherwise use an owner-sanitized version. Do not copy this private record to the VM.
+1. **The review memoir** — kept as an indexed KB under `~/.copilot-private/skills/pr-review/kb/`: the reviewer's accumulated philosophy, always-checks, recurring patterns, approved designs, anti-patterns, and theme-grouped lessons. Load it through `kb.py brief` (Step 0), never by reading the files whole; see [Review KB](#review-kb). `kb.py` screens it for RTL excerpts on every build. Do not copy this private record to the VM.
 2. **The reviewer's style** — correctness first, actionable comments, pick battles (3 blockers > 15 nits), respect the author's design, verify every claim against the actual code path.
 3. **Your own objective reasoning** — independent technical judgment. The memoir guides; it doesn't replace fresh analysis of *this* PR.
 
@@ -45,7 +45,7 @@ Conduct a high-signal code review of a GitHub PR grounded in three things, in pr
 
 For non-RTL content, prefer the `gh` CLI in a terminal (`gh pr view`, `gh pr diff`,
 `gh pr view --json commits,files,reviews`, `gh api graphql` for pending drafts).
-Fall back to `github-pull-request_*` MCP tools when appropriate. For RTL, only
+Fall back to the GitHub MCP tools when `gh` is unavailable. For RTL, only
 source-free metadata may be fetched locally; Neo (`neo-ask`) handles content.
 
 ## Workflow
@@ -54,10 +54,23 @@ The steps below run locally only for positively classified non-RTL PRs and
 siblings whose free-text content is known safe. RTL or unknown content goes
 to Neo (`neo-ask`) only; do not treat an unknown result as software.
 
-### Step 0 — Consult the memoir
-Consult `~/.copilot-private/skills/pr-review/memoir.md` only under the
-excerpt-free condition above. Note which "Always Check" items, anti-patterns,
-and lessons are likely to apply to this PR's domain.
+### Step 0 — Load the KB brief
+Never read the whole KB. As soon as Step 1 has the changed paths and the diff,
+save them to temporary files and run:
+
+```bash
+python3 ~/.copilot/skills/pr-review/scripts/kb.py brief \
+  --paths-file <changed-paths.txt> --diff <pr.diff> --repo <owner>/<repo> [--phase drafting,code-move]
+```
+
+The brief holds the core philosophy, the full text of the entries whose
+identifiers appear in the diff, and the titles of every other applicable entry.
+Read any title that looks relevant with `kb.py show <ID>...`. Phases: `drafting`
+(default); add `code-move` for a move/refactor PR; use `re-review` for a
+re-review pass and `posting` right before Step 6. Run it once per PR of a
+multi-PR task. For an RTL PR there is no local diff: pass the changed paths only.
+If `kb.py` exits with an error, report it and go on without the KB rather than
+reading its files directly; a lint error can mean an RTL excerpt got in.
 
 ### Step 1 — Fetch and understand the PR
 
@@ -66,7 +79,7 @@ and lessons are likely to apply to this PR's domain.
 2. Pull metadata: title, description, author, base branch, state, mergeable, CI status.
 3. **Get the canonical commit list** with `gh pr view <N> --json commits` — do NOT rely on `git log origin/main..HEAD` (may include sibling PRs' commits).
 4. **Snapshot the final diff** with `gh pr diff <N>` and treat that snapshot as the source of truth for all findings. Re-pull right before posting (squash/force-push/revert during the review window erases code findings target).
-5. Read the changed files for context — not just the hunks. For pure code-move/refactor PRs, hash-compare blobs instead of reading (see memoir "Code-Move & Multi-Repo Refactors").
+5. Read the changed files for context — not just the hunks. For pure code-move/refactor PRs, hash-compare blobs instead of reading (run the Step 0 brief with `--phase code-move`).
 
 **Local workspace mode:** see [Local Workspace Mode](#local-workspace-mode) below for diff acquisition, then continue with Step 2 unchanged.
 
@@ -76,11 +89,14 @@ and lessons are likely to apply to this PR's domain.
 
 1. **Author's own pending drafts:** fetch via GraphQL `pullRequest.reviews(states: PENDING)` (or `gh api graphql`). Many findings may already be drafted in the author's words — focus on the gaps.
 2. **All prior review comments and threads** (yours, other reviewers', and bots
-   like Copilot/CI): for a classified software PR whose free-text comments are
-   known safe, use `gh-address-comments` with explicit base repo and PR number.
-   It checks all thread paths before fetching individual bodies and does not
-   request diff hunks. For RTL, unknown thread paths, or uncertain free-text
-   content, ask Neo (`neo-ask`) and relay paraphrased facts.
+   like Copilot/CI): run
+   `python3 ~/.copilot/skills/pr-review/scripts/review_threads.py <PR URL>`
+   (`--json` for structured output). It classifies the PR from source-free
+   metadata and prints thread text only when every changed file and every
+   thread path is software; it never requests diff hunks. Exit status 3 means
+   the threads were **not checked** (RTL, renamed files or incomplete
+   metadata). That is not "no threads": ask Neo (`neo-ask`) and relay
+   paraphrased facts, or report the prerequisite.
    Never use the raw REST review-comments endpoint, which returns diff hunks
    before any local `--jq` filtering.
 3. **For each existing comment/thread, determine whether the author attended to it.** This is mandatory, not optional:
@@ -92,7 +108,7 @@ and lessons are likely to apply to this PR's domain.
 4. **Existing pending review by the user:** inspect it; never clobber it.
 
 ### Step 3 — Analyze and form findings
-Apply the memoir's checklists plus independent reasoning. For each candidate finding:
+Apply the KB brief plus independent reasoning; `kb.py find <symbol>` looks up what the KB says about an identifier or pattern met in the diff. For each candidate finding:
 - Verify the claim against the actual code path — don't flag on suspicion.
 - Pull the vendor manual for unfamiliar HW/register code: invoke the relevant IP skill (`pcie-ep-ip`, `su-ip`, `d2d-ip`, `ras-manageability`, etc.). Reading the register-field semantics first can flip the conclusion.
 - Classify each finding: **blocker** / **suggestion** / **nit** / **question** / **praise**.
@@ -141,14 +157,87 @@ This is a summary of the *changes*, separate from and preceding the findings —
 On explicit approval, post the approved comments and (if instructed) the verdict via `gh`/MCP. Back up the submitted set under `~/.copilot-private/skills/pr-review/drafts/` (e.g. `T-NNN-submitted-<timestamp>.md`, one file per task with a section per PR submitted).
 
 ### Step 7 — Update the memoir
-After the review, fold genuinely new, reusable lessons into `~/.copilot-private/skills/pr-review/memoir.md`. **Consolidate intelligently:** group each lesson under the right existing theme, merge true duplicates, and keep entries tight and principle-first (drop review-specific provenance). Do not append a per-review log section.
+After the review, fold genuinely new, reusable lessons into the KB. This is the
+only place the memoir is updated; `review-mgr done` hands off to it.
+
+1. For each lesson, `kb.py find` the existing entries on the subject first.
+2. If an entry already covers it, sharpen or extend that entry in its topic file
+   in place. Otherwise add one:
+   `kb.py add --topic <topic> --section Lessons --title "<the rule, stated>"`
+   with the entry text on stdin (`--section "Always check"` for a new recurring check).
+3. Keep entries tight and principle-first: a title that states the rule, then
+   the reason and how to check it. Capture posted and dropped findings, drop
+   reasoning and process insights. No PR numbers, SHAs, branch names, line
+   numbers, task ids, dates or author names.
+4. Run `kb.py build` after any hand edit. It lints (including the RTL screen)
+   and regenerates `INDEX.md`; fix what it reports as an error.
+
+Never append a per-review log, and never write into `kb/team/`: that folder is
+generated from colleague reviews.
+
+## Review KB
+
+The memoir lives under `~/.copilot-private/skills/pr-review/kb/`. It is private:
+never copy it into this repository or to the VM.
+
+| Path | Holds |
+|---|---|
+| `core.md` | Review philosophy. Always part of the brief. |
+| `topics/<topic>.md` | My own lessons, one file per theme, with "Always check" and "Lessons" sections. |
+| `team/<topic>.md` | Precedents distilled from colleague reviews. Generated; leads to verify against the code, never rules, never edited by hand. |
+| `INDEX.md` | Generated list of every entry, for browsing. A review loads the brief, not this file. |
+
+Every entry has a stable id (`HW-012`), a title that states the rule, and its
+text. `~/.copilot/skills/pr-review/scripts/kb.py` is how a review reads and
+writes the KB:
+
+| Command | Use |
+|---|---|
+| `brief --paths-file F --diff D --repo R [--phase P]` | Step 0: core, phase topics, entries matched to the diff, titles of the rest. |
+| `show <ID>...` | Read entries in full. |
+| `find <term>...` | Search ids, titles, identifiers and text (`--full` prints the matches). |
+| `add --topic T --section S --title "..."` | Step 7: append an entry (text on stdin) and rebuild. |
+| `build` / `lint` / `stats` | Regenerate the index; check for RTL excerpts, leftover provenance, long and near-duplicate entries; sizes. |
+
+`memoir.md` beside the KB is the pre-split original, kept as a backup. Do not
+read or update it.
+
+## Learning from colleague reviews
+
+`~/.copilot/skills/pr-review/scripts/review_learn.py` reads settled review
+threads from the FW repos (`review-mgr/references/fw-repos.txt`), distills them
+into **team precedents** under `kb/team/`, and measures my drafts against what
+colleagues caught. Its store is private: `~/.copilot-private/skills/pr-review/learn.db`.
+
+| Command | Does |
+|---|---|
+| `daily` | The unattended pass: `harvest`, `calibrate`, `distill`. |
+| `harvest [--days N]` | Reads the threads of merged and closed PRs through the same RTL gate as `review_threads.py`. No model. A PR with an HDL file or a renamed file is recorded as skipped, never read. |
+| `calibrate` | Scores my drafts against the colleague findings that led to a code change on the same PRs; `stats` prints the recall. |
+| `distill [--max-batches N]` | A headless model run with no tools turns undistilled threads into precedents; about one premium request per batch of roughly 70 threads. |
+| `precedents list [--all]` / `show` / `reject` / `pin` / `restore <ID>` | Inspect and prune. A rejected precedent is remembered and never comes back. |
+| `stats` | What the store holds, the distill backlog and the recall. |
+
+Rules for using precedents in a review:
+
+- A precedent is a lead. Verify it against this PR's code like any other claim
+  before it becomes a finding, and phrase the finding as my own
+  ([Comment Phrasing](#comment-phrasing)).
+- Never copy a precedent into `kb/topics/`. If it proved right in a review I
+  ran, Step 7 records the lesson in my words.
+- When the user calls a precedent wrong or noise, run `precedents reject <ID>`.
+- A precedent is shown only with two or more distinct reviewers behind it, a
+  calibration miss, or a pin. The brief lists only those from the repositories
+  under review.
+- Reviewer names stay in the store. Never put them in a draft, the KB or a
+  report, and never rank colleagues.
 
 ## Local Workspace Mode
 
 Review PRs from repos already checked out to author branches in the local workspace (typically left by `review-mgr start`). This replaces only the diff-acquisition part of Step 1; everything else (read existing review state, analyze, draft, present, submit, memoir) is unchanged.
 
 ### Decide fresh vs. re-review automatically (do this first, every time)
-Local mode always begins by determining, **per repo/PR and without asking the user**, whether this is a first look or a re-review — invocation with an explicit `re-review` keyword is only a hint, not a precondition. For each review repo, resolve the last-reviewed baseline SHA in the priority order given in [Re-Review](#re-review-force-push--rebase) step 1 (task-note `reviewed @ <repo>:<sha>` → latest matching draft's `Head SHA reviewed` → last submitted review's `commit.oid`). Then:
+Local mode always begins by determining, **per repo/PR and without asking the user**, whether this is a first look or a re-review — invocation with an explicit `re-review` keyword is only a hint, not a precondition. For each review repo, resolve the last-reviewed baseline SHA with the one rule in [Re-Review](#re-review-force-push--rebase) step 1. Then:
 - **No baseline found** → **fresh review**: diff the full working branch against the merge-base (below).
 - **Baseline found, current head differs** → **re-review**: follow the [Re-Review](#re-review-force-push--rebase) flow (diff `baseline..new-head`, triage only what changed, carry forward still-open prior findings).
 - **Baseline found, head identical** → no new code since the last pass: report that and stop (don't redraft), unless the user explicitly asks for a re-read.
@@ -192,11 +281,11 @@ For each review repo:
 ### Continue with the standard flow
 - Step 2 (existing review state) and Step 6 (submission) still hit **GitHub** — the author's pending drafts, other reviewers' threads, and posted comments live there. Use the `owner`/`repo`/`pr_number` from the store/`gh` to target the right PR.
 - Draft one task report under `~/.copilot-private/skills/pr-review/drafts/` as usual; record the local head SHA reviewed per PR (in each PR section and as a `--head` at registration).
-- When done, prefer `review-mgr done <id> <outcome>` so the review task status and the memoir update flow through the review-queue lifecycle. **Record the reviewed head SHA(s) in the task notes** (e.g. `reviewed @ <repo>:<sha>`), so the next re-review can diff `that-sha .. new-head` without re-deriving the baseline. This is the authoritative re-review baseline when no prior draft exists.
+- When done, prefer `review-mgr done <id> <outcome>` so the review task status flows through the review-queue lifecycle; the memoir update stays Step 7 here. **Record the reviewed head SHA(s) in the task notes** (e.g. `reviewed @ <repo>:<sha>`), so the next re-review can diff `that-sha .. new-head` without re-deriving the baseline. That note is one of the two baseline records the Re-Review rule reads.
 
 ## Re-Review (force-push / rebase)
 When invoked with `re-review` or when the PR changed since the last pass:
-1. **Find the last actually-reviewed SHA** — the head from the *previous review pass*, not the head you just recomputed this session. Resolve it in priority order: (a) this PR's head in the most recent prior task report (its `--head` registration, shown in the portal draft metadata, or the PR section's `Head SHA reviewed` line; for older tasks, the legacy per-PR draft) under `~/.copilot-private/skills/pr-review/drafts/`; (b) the `reviewed @ <sha>` recorded in the task-manager task notes (see `review-done`); (c) the `commit.oid` GitHub attaches to your last submitted review (`gh pr view <N> --json reviews` / GraphQL `reviews.nodes.commit.oid`). **Never diff a SHA against itself** — if old and new heads match, retrieve the older one from (a)/(b)/(c) before concluding "no new code".
+1. **Find the last actually-reviewed SHA** — the head from the *previous review pass*, not the head you just recomputed this session. This is the one baseline rule; Local Workspace Mode and `review-mgr` both defer to it. Two records can hold it: (a) this PR's head in the most recent prior task report (its `--head` registration, shown in the portal draft metadata, or the PR section's `Head SHA reviewed` line; for older tasks, the legacy per-PR draft) under `~/.copilot-private/skills/pr-review/drafts/`; (b) the `reviewed @ <repo>:<sha>` note in the task-manager task (written by `review-mgr done`). Use whichever of the two was recorded later; if they cannot be ordered, the report wins. Only when neither exists, fall back to (c) the `commit.oid` GitHub attaches to your last submitted review (`gh pr view <N> --json reviews` / GraphQL `reviews.nodes.commit.oid`). **Never diff a SHA against itself** — if old and new heads match, retrieve the older one from (a)/(b)/(c) before concluding "no new code".
 2. **Fetch the old SHA even if it was force-pushed away** (`git fetch origin <old-sha>`; rebases orphan it but it stays fetchable by hash). Then `git diff <old-sha>..<new-sha>` (or `gh pr diff`) and triage per file: scrutinize comment-addressing fixes; glance-and-pass unrelated rebase artifacts (path repaths, CI config, base advances). Don't re-review unchanged files.
 3. **Confirm "no new code" by diff, never by head-equality alone.** A rebase changes the head SHA even when your session's recomputed head already matches the PR head; the real question is `old-reviewed-SHA .. current-head`. New files (e.g. a driver split) hide here — list `git diff --name-status <old>..<new>` before claiming nothing changed.
 4. Check for silent changes and JIRA ticket renumbering in commit messages (can signal scope change).
@@ -204,40 +293,7 @@ When invoked with `re-review` or when the PR changed since the last pass:
 
 ## Walkthrough
 
-An optional interactive pass that refines a drafted review **one finding at a time** before anything is presented for submission. Trigger it when the user says "walkthrough", "walk me through the findings", "go finding by finding", or after a local review is drafted and the user wants to adjust, question, polish, reclassify, or reject findings. It sits between Step 4 (draft) and Step 5 (present) and is the natural next step once a local review is done. It is **purely local refinement of the draft** — it never touches GitHub, and all Hard Rules still hold.
-
-### Entering the walkthrough
-1. **Locate the draft.** Use the most recent task report under `~/.copilot-private/skills/pr-review/drafts/` (`T-NNN-<slug>-<timestamp>.md`; older tasks may still have per-PR `pr-<N>-<repo>-<timestamp>.md` files). If no draft exists yet, run Steps 0–4 first, then enter the walkthrough. For a multi-repo set, confirm the order and walk one PR section at a time within the same report.
-2. **State the lay of the land.** Up front, announce the totals and order, e.g. "12 findings — 3 blockers, 5 suggestions, 3 nits, 1 question. Walking blockers first." Default order is by severity (blockers → suggestions → nits → questions/praise); honor a different order if asked. Carry-forward prior-comment items (from Step 2) are part of the walk.
-
-### Per-finding loop
-For each finding, present a compact card and then **wait for the user's decision — never auto-advance past a finding without an explicit choice.**
-
-**Card (keep it to what fits on screen):**
-- `[<n>/<total>] [<SEVERITY>] <file>:<line>`
-- the comment body as currently drafted
-- the one-line *why* / code anchor
-- offer to expand on request: the surrounding diff hunk or the full function
-
-**Actions offered each time (the user may combine these or free-type):**
-- **keep** — accept as-is; advance.
-- **polish / edit** — rewrite the body per [Comment Phrasing](#comment-phrasing) (tighter, more actionable, better tone). Show the revised text and confirm before saving.
-- **reclassify** — change severity (e.g. blocker→suggestion, suggestion→nit, nit→drop).
-- **question** — answer it by going back to the *actual code path*: the diff snapshot, the full file, second-consumer greps, or the vendor manual via the relevant IP skill (`pcie-ep-ip`, `su-ip`, `d2d-ip`, `ras-manageability`, …). Re-present the (possibly unchanged) card afterward. Answering a question never silently mutates the finding — any change is a separate, explicit edit.
-- **reject / drop** — remove it from Findings and move it to **Dropped / considered** with the user's reason (preserve the reasoning; it feeds the memoir).
-- **defer / split** — keep but mark it pre-existing / "post later", or split one finding into two.
-- **skip** — park it and revisit at the end.
-
-### Persist as you go
-**Write each decision back to the draft file immediately — do not batch.** Edit, reclassify, move-to-dropped, or delete in place so a mid-walkthrough interruption loses nothing. Keep the Findings and Dropped/considered sections consistent after every change.
-For a task-linked draft, rerun `tm.py review-draft` with the same file and the
-same `--head` list after saving each refinement. It updates the attachment timestamp
-without duplicating it; the portal viewer reads the saved file, not a stale copy.
-
-### Closing the walkthrough
-1. Resolve any **skipped** findings.
-2. **Recompute the recommended verdict** from the survivors (no blockers left → likely approve; an open blocker → request-changes) and refresh the executive summary and counts.
-3. Hand off to **Step 5 (present)** with the refined draft, then **Step 6 (submit)** only what the user approves. The walkthrough refines findings; it does not approve or submit on its own.
+An optional interactive pass that refines a drafted review **one finding at a time**, between Step 4 (draft) and Step 5 (present). When the user says "walkthrough", "walk me through the findings" or "go finding by finding", or wants to adjust, question, polish, reclassify or reject findings after a draft, read [references/walkthrough.md](./references/walkthrough.md) and follow it. It is purely local refinement of the draft: it never touches GitHub, and all Hard Rules still hold.
 
 ## Comment Phrasing
 
@@ -252,55 +308,4 @@ How every comment body should read — the reviewer's voice. Applies when drafti
 
 ## Draft Template
 
-One report per review task (or per untracked review). It starts with a task-level
-summary and index, followed by one section per PR. GitHub submission stays per PR,
-so each PR section has its own verdict, prior comments and findings. A single-PR
-review uses the same layout with one PR section.
-
-```markdown
-# Review report: T-NNN — <task title>
-- Drafted: <timestamp>
-- Pass: <first look | re-review of <old-sha>..<new-sha> per PR>
-
-## Executive summary
-<2-4 sentences: what the change set does and why, in plain language for a reader who hasn't seen the diffs>
-- **Scope:** <main areas / modules / repos touched; how the PRs depend on each other (DEPENDS_ON)>
-- **Notable changes:** <the few changes that matter most — new behavior, interface/ABI changes, risk areas>
-- **Verdict at a glance:** <overall recommendation + the single biggest reason>
-
-| PR | Head SHA reviewed | Verdict | Blockers | Findings |
-|---|---|---|---|---|
-| [<repo>#<N>](<url>) | <sha> | <approve / comment / request-changes / unchanged> | <n> | <n> |
-
-## Cross-PR findings
-- <issues that span PRs: interface mismatches, ordering/merge dependencies, duplicated logic> (omit if none)
-
----
-
-## <repo>#<N> — <PR title>
-- PR: <url>
-- Head SHA reviewed: <sha>
-
-### Recommended verdict: <approve | comment | request-changes>
-<one-line justification>
-
-### Prior comments (existing threads)
-- [<Addressed | Partially | Unaddressed | Won't-fix | Stale>] <file>:<line> — <commenter>: <one-line gist> — <how the author attended to it / what's still missing / follow-up to add>
-
-### Findings
-#### [BLOCKER] <file>:<line>
-<comment body — what to change and why>
-
-#### [SUGGESTION] <file>:<line>
-...
-
-#### [NIT] / [QUESTION] / [PRAISE] ...
-
-### Dropped / considered
-- <finding> — <why dropped (e.g. observability exists; BUILD_ASSERT already present; author tested it)>
-
----
-
-## <next repo>#<M> — <PR title>
-...
-```
+One report per review task (or per untracked review): a task-level summary and index, then one section per PR with its own verdict, prior comments and findings. Before writing a draft (Step 4), read [references/draft-template.md](./references/draft-template.md) and use that layout exactly.
