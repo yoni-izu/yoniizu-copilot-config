@@ -86,7 +86,7 @@ class RoutineTests(unittest.TestCase):
         r = routine.Routine(NOW, cfg)
         called = []
         for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "ref_sync", "workspaces",
-                     "team", "housekeeping", "ai_brief", "selftest"):
+                     "team", "review_learn", "housekeeping", "ai_brief", "selftest"):
             setattr(r, name, (lambda n: lambda: called.append(n) or "fine")(name))
         brief = r.daily()
         status = {s["id"]: s["status"] for s in brief["steps"]}
@@ -122,7 +122,7 @@ class RoutineTests(unittest.TestCase):
         cfg = routine.portal_settings.validate({"routine": {"steps": {"ai": False}}})
         r = routine.Routine(NOW, cfg)
         for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "ref_sync", "workspaces",
-                     "team", "housekeeping", "pulse_snapshot", "selftest"):
+                     "team", "review_learn", "housekeeping", "pulse_snapshot", "selftest"):
             setattr(r, name, lambda: "fine")
         with patch.object(routine, "http", side_effect=AssertionError("called")):
             brief = r.daily()
@@ -345,18 +345,70 @@ class RoutineTests(unittest.TestCase):
         self.assertTrue(cfg["routine"]["steps"]["ref_sync"])
         r = routine.Routine(NOW, cfg)
         for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "ref_sync",
-                     "workspaces", "team", "housekeeping", "pulse_snapshot", "ai_brief", "selftest"):
+                     "workspaces", "team", "review_learn", "housekeeping", "pulse_snapshot", "ai_brief", "selftest"):
             setattr(r, name, lambda: "fine")
         order = [s["id"] for s in r.daily()["steps"]]
         self.assertEqual(order.index("ref_sync") + 1, order.index("workspaces"))
         off = routine.portal_settings.validate({"routine": {"steps": {"ref_sync": False}}})
         r = routine.Routine(NOW, off)
         for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "workspaces",
-                     "team", "housekeeping", "pulse_snapshot", "ai_brief", "selftest"):
+                     "team", "review_learn", "housekeeping", "pulse_snapshot", "ai_brief", "selftest"):
             setattr(r, name, lambda: "fine")
         r.ref_sync = Mock(side_effect=AssertionError("ran"))
         status = {s["id"]: s["status"] for s in r.daily()["steps"]}
         self.assertEqual(status["ref_sync"], "off")
+
+    def learn_result(self, failed=0, retry=0, recall_threads=40):
+        return json.dumps({
+            "harvest": {"harvested": 18, "skipped": 2, "retry": retry},
+            "calibrate": {"after": {"threads": recall_threads, "line": 4, "file": 6, "none": 30, "recall": 0.25},
+                          "before": {"threads": 0, "line": 0, "file": 0, "none": 0, "recall": None},
+                          "drafted_prs": 155},
+            "distill": {"batches": 2, "threads": 140, "lessons": 21, "failed": failed, "premium_requests": 2.0,
+                        "backlog_batches": 7, "rendered": 33}})
+
+    def test_review_learn_runs_the_owner_cli_with_the_configured_cap_and_reports_it(self):
+        cfg = routine.portal_settings.validate({"routine": {"review_learn_batches": 3}})
+        r = routine.Routine(NOW, cfg)
+        done = subprocess.CompletedProcess([], 0, stdout="progress\n" + self.learn_result() + "\n", stderr="")
+        with patch.object(routine.subprocess, "run", return_value=done) as run:
+            summary = r.review_learn()
+        command = run.call_args.args[0]
+        self.assertEqual(command[1:], [str(routine.REVIEW_LEARN), "--json", "daily", "--limit", "100",
+                                       "--max-batches", "3"])
+        self.assertEqual(summary, "18 PR(s) read \u00b7 140 thread(s) distilled into 21 lesson(s) \u00b7 "
+                                  "33 team precedent(s) in the KB \u00b7 backlog 7 batch(es) \u00b7 recall 25% of 40")
+        self.assertEqual((r.sections[0]["id"], r.sections[0]["tone"]), ("review_learn", "ok"))
+
+    def test_review_learn_warns_on_refused_batches_and_fails_on_a_cli_error(self):
+        r = routine.Routine(NOW)
+        refused = subprocess.CompletedProcess([], 0, stdout=self.learn_result(failed=1, recall_threads=0), stderr="")
+        broken = subprocess.CompletedProcess([], 2, stdout="", stderr="review_learn: KB not found")
+        with patch.object(routine.subprocess, "run", side_effect=[refused, broken]):
+            r.run_step("review_learn", "Review learning", r.review_learn)
+            r.run_step("review_learn", "Review learning", r.review_learn)
+        self.assertEqual([s["status"] for s in r.steps], ["warn", "failed"])
+        self.assertIn("1 distill batch(es) refused", r.steps[0]["summary"])
+        self.assertNotIn("recall", r.steps[0]["summary"])
+        self.assertIn("KB not found", r.steps[1]["summary"])
+        self.assertEqual(r.sections[0]["tone"], "warn")
+
+    def test_review_learn_defaults_on_for_old_settings_and_can_be_turned_off(self):
+        old = routine.portal_settings.validate({"routine": {"steps": {"team": False}}})
+        self.assertTrue(old["routine"]["steps"]["review_learn"])
+        self.assertEqual(old["routine"]["review_learn_batches"], 6)
+        off = routine.portal_settings.validate({"routine": {"steps": {"review_learn": False}}})
+        r = routine.Routine(NOW, off)
+        for name in ("health", "queue", "integrity", "reviews", "prs", "bugs", "ref_sync", "workspaces",
+                     "team", "housekeeping", "pulse_snapshot", "ai_brief", "selftest"):
+            setattr(r, name, lambda: "fine")
+        r.review_learn = Mock(side_effect=AssertionError("ran"))
+        brief = r.daily()
+        self.assertEqual({s["id"]: s["status"] for s in brief["steps"]}["review_learn"], "off")
+        self.assertEqual(brief["run"]["status"], "ok")
+        for bad in (0, 21, True, "6"):
+            with self.assertRaises(routine.portal_settings.SettingsError):
+                routine.portal_settings.validate({"routine": {"review_learn_batches": bad}})
 
     def test_housekeeping_calls_retention_endpoint(self):
         journal = self.state / "portal-maintenance.db"

@@ -31,7 +31,8 @@ Three tiles:
 
 - **Daily maintenance routine** (server-side, `GET`/`POST /api/settings`):
   - on/off, run time and run days (Sun–Sat checkboxes with Every day / Sun–Thu / Mon–Fri presets)
-  - per-step toggles for reviews, PRs, bugs, reference sync (local read-only workspaces; default on), workspaces, team and the AI summary (a turned-off step shows as `off` and does not degrade the run)
+  - per-step toggles for reviews, PRs, bugs, reference sync (local read-only workspaces; default on), workspaces, team, review learning (default on) and the AI summary (a turned-off step shows as `off` and does not degrade the run)
+  - review learning model runs per day (1–20, default 6). The step runs pr-review's `review_learn.py --json daily`: harvest settled colleague review threads, score the review drafts against them, distill a bounded number of batches (about one premium request each) into team precedents. The portal only reports the result as a brief section; the store and the KB belong to `pr-review`.
   - auto-restart on failed health
   - snapshot retention (1–60 days)
   - action-queue retention (7–365 days)

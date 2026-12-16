@@ -33,7 +33,7 @@ SYSTEMD_USER_DIR = Path(os.environ.get("PORTAL_SYSTEMD_USER_DIR",
 TIMER = "portal-maintenance.timer"
 DROPIN = SYSTEMD_USER_DIR / f"{TIMER}.d" / "schedule.conf"
 
-ROUTINE_STEPS = ("reviews", "prs", "bugs", "ref_sync", "workspaces", "team", "ai")
+ROUTINE_STEPS = ("reviews", "prs", "bugs", "ref_sync", "workspaces", "team", "review_learn", "ai")
 # systemd OnCalendar weekday names, in display order (Sun-first work week).
 WEEK_DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 DEFAULTS: dict[str, Any] = {
@@ -48,6 +48,8 @@ DEFAULTS: dict[str, Any] = {
         "queue_retention_days": 90,
         "activity_window_hours": 24,
         "brief_stale_hours": 26,
+        # model runs the pr-review learning pass may make per day (each ~1 premium request)
+        "review_learn_batches": 6,
     },
     # AI assistance (Copilot CLI). Every run is queued, capped and journaled.
     "ai": {
@@ -124,7 +126,8 @@ DEFAULTS: dict[str, Any] = {
 LIVE_DOMAINS = ("tasks", "workspaces", "bugs", "prs", "raid", "team", "delegation",
                 "pr_failures")
 INT_RANGES = {"snapshot_keep": (1, 60), "queue_retention_days": (7, 365),
-              "activity_window_hours": (1, 168), "brief_stale_hours": (1, 168)}
+              "activity_window_hours": (1, 168), "brief_stale_hours": (1, 168),
+              "review_learn_batches": (1, 20)}
 GROUP_INT_RANGES = {"ai": {"daily_cap": (0, 500), "interactive_daily_cap": (0, 1000),
                            "timeout_s": (30, 1800),
                            "review_timeout_s": (300, 7200)},

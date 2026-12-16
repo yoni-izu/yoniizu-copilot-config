@@ -41,6 +41,10 @@ SNAPSHOT_DIR = STATE_DIR / "backups" / "daily"
 PORTAL_DBS = ("action-queue.db", "portal-maintenance.db")
 OWNER_DB_DIR = Path(os.environ.get("ROUTINE_OWNER_DB_DIR", "~/tasks")).expanduser()
 TM = PORTAL_ROOT.parent / "skills" / "task-manager" / "tm.py"
+REVIEW_LEARN = PORTAL_ROOT.parent / "skills" / "pr-review" / "scripts" / "review_learn.py"
+REVIEW_LEARN_TIMEOUT = 2400
+# Pull requests read per run. Keeps a harvest backlog inside the timeout; the rest waits a day.
+REVIEW_LEARN_PR_LIMIT = 100
 BASE_URL = os.environ.get("PORTAL_URL", "http://127.0.0.1:8787")
 SERVICE = "task-dashboard.service"
 JOB_TIMEOUT = 1800
@@ -385,7 +389,32 @@ class Routine:
             raise StepWarning(summary)
         return summary
 
-    # 9. housekeeping ------------------------------------------------------
+    # 9. review learning ---------------------------------------------------
+    def review_learn(self) -> str:
+        """pr-review's daily learning pass. The owner CLI does the work; this only reports it."""
+        out = subprocess.run(
+            [sys.executable, str(REVIEW_LEARN), "--json", "daily", "--limit", str(REVIEW_LEARN_PR_LIMIT),
+             "--max-batches", str(self.cfg["review_learn_batches"])],
+            capture_output=True, text=True, timeout=REVIEW_LEARN_TIMEOUT, check=False)
+        if out.returncode:
+            raise RuntimeError((out.stderr or out.stdout).strip()[-300:]
+                               or f"review_learn exited with {out.returncode}")
+        result = json.loads(out.stdout.strip().splitlines()[-1])
+        harvest, distill = result["harvest"], result["distill"]
+        misses = result["calibrate"]["after"]
+        summary = (f"{harvest['harvested']} PR(s) read \u00b7 {distill['threads']} thread(s) distilled into "
+                   f"{distill['lessons']} lesson(s) \u00b7 {distill['rendered']} team precedent(s) in the KB \u00b7 "
+                   f"backlog {distill['backlog_batches']} batch(es)")
+        if misses["threads"]:
+            summary += f" \u00b7 recall {misses['recall']:.0%} of {misses['threads']}"
+        trouble = distill["failed"] or harvest["retry"]
+        self.section("review_learn", "Review learning", "warn" if trouble else "ok", summary)
+        if trouble:
+            raise StepWarning(f"{summary} \u00b7 {distill['failed']} distill batch(es) refused, "
+                              f"{harvest['retry']} PR(s) to retry")
+        return summary
+
+    # 10. housekeeping -----------------------------------------------------
     def housekeeping(self) -> str:
         notes = [snapshot_portal_dbs(self.now.date().isoformat(), self.cfg["snapshot_keep"])]
         result = api("POST", "/api/maintenance/queue-retention",
@@ -491,6 +520,7 @@ class Routine:
                                  ("ref_sync", "Reference sync", self.ref_sync),
                                  ("workspaces", "Workspaces", self.workspaces),
                                  ("team", "Team activity", self.team),
+                                 ("review_learn", "Review learning", self.review_learn),
                                  ("housekeeping", "Housekeeping", self.housekeeping)):
             if ident in self.cfg["steps"] and not self.cfg["steps"][ident]:
                 self.steps.append({"id": ident, "label": label, "status": "off",

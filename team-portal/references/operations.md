@@ -193,7 +193,8 @@ AI tests (`tests/test_ai.py`, `tests/test_portal_ai.py`) use fake `copilot` scri
 and a mocked `ai.run_copilot`; they never call the real CLI. Any routine test that
 calls `daily()` must stub `ai_brief` (or `routine.http`), otherwise it reaches the live
 portal and spends a real AI run. Likewise stub `ref_sync`: unstubbed, it syncs the real
-read-only workspaces.
+read-only workspaces. And stub `review_learn`: unstubbed, it runs pr-review's real
+learning pass (GitHub reads and model runs).
 
 Use package-qualified module names: plain `unittest discover` fails because
 `tests/test_review_drafts.py` collides with the same-named module in

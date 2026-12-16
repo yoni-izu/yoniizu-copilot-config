@@ -7276,7 +7276,8 @@ function restartActionPoll(){
 let SETTINGS=BOOT.settings||null;
 let settingsMsg={text:"",tone:""};
 const ROUTINE_STEP_LABELS={reviews:"Reviews",prs:"PRs (no Jira sync)",bugs:"Bugs",
-  ref_sync:"Sync read-only reference workspaces",workspaces:"Local workspaces",team:"Team activity",ai:"AI summary in the brief"};
+  ref_sync:"Sync read-only reference workspaces",workspaces:"Local workspaces",team:"Team activity",
+  review_learn:"Review learning (pr-review learns from colleague reviews)",ai:"AI summary in the brief"};
 // Generic forms for the flat setting groups. [key, label, hint]; the type
 // comes from the default value (bool / int / list of machine names / text).
 const SETTING_GROUPS=[
@@ -7441,7 +7442,8 @@ const ROUTINE_NUMBERS=[
   ["snapshot_keep","Daily DB snapshots kept","days"],
   ["queue_retention_days","Keep finished queue actions","days"],
   ["activity_window_hours","Team activity window","hours"],
-  ["brief_stale_hours","Mark the brief stale after","hours"]];
+  ["brief_stale_hours","Mark the brief stale after","hours"],
+  ["review_learn_batches","Review learning: model runs per day","runs"]];
 async function loadSettings(){
   if(!SERVED) return;
   try{
