@@ -209,7 +209,7 @@ Use judgment for these fields, but persist changes through the CLI:
 1. **Polishing a task `description`** — when the user wants a curated summary, not just the PR title. Use `-d "..."` to pass it to `add` / `add-review`, or use `tm.py edit <id> -d "..."` afterwards.
 2. **Resolving ambiguous category/priority** at `add` time — if truly unclear from context, ask the user before calling the CLI.
 
-> **Code-review workflows** (discover/scan, `review-start` / `review-stop` / `review-done`, the blocked-review author-activity scan, and the memoir update) are owned by the **review-mgr** skill. See `~/.copilot/skills/review-mgr/SKILL.md`.
+> **Code-review workflows** (discover/scan, `start` / `stop` / `done`, the blocked-review author-activity scan) are owned by the **review-mgr** skill; the review memoir is owned by **pr-review**. See `~/.copilot/skills/review-mgr/SKILL.md`.
 
 ## Rules (still mandatory, enforced by CLI where possible)
 
@@ -226,4 +226,4 @@ Use judgment for these fields, but persist changes through the CLI:
 11. **Workspace occupancy lives in the workspace-manager store**, not on the task. `tm.py` never hand-edits occupancy — it delegates to `wm.py` (`occupy_task`/`release_task`) through one path, so the **Workspaces** dashboard section and other skills (review-mgr, pr-monitor) all read one truth. A slot can be held by a task **or** an ad-hoc purpose (see the workspace-manager skill).
 12. **Workspace auto-assignment on add:** When called from inside `~/projects/<project>/<ws>/...`, the CLI auto-assigns that slot if free and compatible (via `wm.py`); otherwise it parks the task in `backlog`. Read-only reference workspaces never accept tasks or ad-hoc holds, including with `--force`. Pass `--cwd` to override the detected path or `--no-workspace` to disable.
 13. **Code-review tasks** carry review-only fields (`reviews[]`) and their own lifecycle, branch-capture, and multi-PR invariants (all enforced by the `tm.py` review subcommands). A review task is kept until **every** PR merges (only then is it `done`/`merged`); merged tasks persist as a record rather than being purged. These are documented and driven by the **review-mgr** skill — see `~/.copilot/skills/review-mgr/SKILL.md`.
-14. **One PR per repo per task.** A multi-PR review task must never contain two PRs targeting the same repo. `review-start` can only check out one branch per repo in the workspace; a second same-repo PR is unreachable and causes reviewer confusion. When `add-review` receives multiple URLs, verify no two target the same repo — if they do, split into separate tasks.
+14. **One PR per repo per task.** A multi-PR review task must never contain two PRs targeting the same repo. `review-mgr start` can only check out one branch per repo in the workspace; a second same-repo PR is unreachable and causes reviewer confusion. When `add-review` receives multiple URLs, verify no two target the same repo — if they do, split into separate tasks.
