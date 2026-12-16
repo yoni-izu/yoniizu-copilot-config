@@ -1695,3 +1695,17 @@ body.console-page { margin:0; height:100vh; display:flex; flex-direction:column;
 .con-dot.on { background:var(--ok); } .con-dot.wait { background:var(--info); } .con-dot.bad { background:var(--danger); }
 .con-term { flex:1; min-height:0; padding:2px; }
 .con-empty { padding:20px; color:#8a96a8; }
+
+  /* --- automations --- */
+  .au-sub { display:block; font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden;
+            text-overflow:ellipsis; max-width:460px; }
+  tr.au-off td { opacity:.65; }
+  .au-act { display:flex; flex-wrap:wrap; gap:4px; }
+  .au-h3 { margin:22px 0 8px; font-size:14px; }
+  .au-out h4 { margin:8px 0 4px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
+  .au-pre { max-height:360px; overflow:auto; font-size:11px; background:var(--bg); border:1px solid var(--border);
+            border-radius:var(--r-sm); padding:8px 10px; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
+  .au-pre.au-blocked { border-color:var(--warn); }
+  .au-dialog { width:min(780px,94vw); max-height:92vh; overflow-y:auto; box-sizing:border-box; }
+  .au-dialog input, .au-dialog select { font:inherit; font-size:12px; color:var(--text); background:var(--bg);
+            border:1px solid var(--border); border-radius:var(--r-sm); padding:6px 8px; min-width:0; }

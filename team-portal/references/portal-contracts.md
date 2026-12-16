@@ -18,6 +18,7 @@ a single page with a top-level section nav:
 | **PRs** | `~/tasks/prs.db` | `pr-monitor` | live |
 | **Machines** | `~/tasks/delegation.db` (mctl log ingestion for VMs and lab machines) + machine-pilot `~/.jobs/` and `~/.pilot/bmcjobs-cache/` | `vm-delegate` + `machine-pilot` | live |
 | **RAID** | `~/tasks/raid.db` | `team-planner` | live |
+| **Automations** | `state/automations.db` + `state/automations/runs/` + `~/.ai-run/<name>/` | `portal-maintainer` (backend: user crontab tick) | live |
 | **Team** | `~/tasks/team.db` via `team-manager` | `team-manager` | live: Overview / Plan / Members |
 | **Settings** | `state/portal-settings.json` (server) + browser `localStorage` `team-portal-prefs-v1` | `portal-maintainer` | live; editable only when served |
 
@@ -1352,6 +1353,51 @@ export remains a snapshot. These signals are advisory, not a second data store.
 - **Keyboard** (ignored while typing): `j`/`k` move a row cursor, `Enter`/`e` expand,
   `x` ticks (Bugs, PRs), `/` focuses the section search, `g` then `o w s b p v r` switches
   section, `?` shows the cheat sheet, `Esc` closes / leaves a field.
+
+### Automations section
+
+Portal-owned scheduled jobs on the host and their run history. Backend:
+`team-portal/automations.py`; store `state/automations.db`; launcher: the user
+crontab line `* * * * * python3 …/automations.py tick` installed with
+`automations.py install-cron` (the as-of line warns when it is missing).
+
+- Two kinds. **ai**: a Claude Code prompt run headless and detached through
+  `~/bin/ai-run` (permission mode, optional model; scrubbed environment; the
+  preamble forces a `report.md` and a `BLOCKED.md` on obstacles). **shell**: a
+  command run with `bash -lc` under `setsid`, logged to
+  `state/automations/runs/<run id>/output.log`.
+- Schedule: five-field cron in host local time (`0 9 * * *`, `*/15 * * * *`,
+  `0 8 * * Sun-Thu`, Vixie day semantics) or `manual`. Next run is computed
+  server-side; the tick launches a due automation once per minute, never
+  overlapping itself, and honours Settings > Automations (master switch,
+  concurrent cap). Missed minutes are not caught up.
+- Table: name (with mode/model or command and working directory), kind,
+  schedule (plain words, raw cron in the tooltip, `off` badge when disabled),
+  next run, last run status badge (`running/passed/failed/cancelled/died`, same
+  classes as Machines), actions **Run now** (disabled while running), **Enable
+  /Disable**, **Edit**, **Stop** (running only). KPIs: automations/enabled,
+  running now, failed in 24 h, next run.
+- Runs table: automation, trigger (`schedule`/`manual`), started, duration,
+  status with rc, **Output** toggles an inline detail row with `report.md`,
+  `BLOCKED.md` and the log tail (`POST /api/automations/log`, text only, 200
+  lines). While a run is live the section polls every 8 s; polling stops on
+  leaving the section.
+- Add/Edit is one modal (`.ws-modal.au-dialog`): name, kind, schedule,
+  timeout, working directory, prompt + permission mode + model (ai) or command
+  (shell), notes; Delete lives in the edit dialog and refuses while a run is
+  live. Everything is re-validated server-side (`AutomationError` → 400).
+- Over `file://` the section is read-only (buttons disabled, note in the as-of
+  line). Mutations publish domain event `automations` and journal
+  create/update/delete under component `portal-automations`.
+- Settings > Automations: `enabled` (tick master switch; Run now still works),
+  `max_concurrent` 1–8, `retention_days` 0–365 (0 keeps forever; pruning runs
+  hourly from the tick), `history_limit` 10–500 runs listed.
+
+Endpoints: `GET /api/automations`; `POST /api/automations` with
+`{action: create|update|delete|enable|disable|run|stop, id?, run_id?, data?}`
+(same-origin only, returns `{ok, message, payload}`); `POST /api/automations/log`
+`{run_id, lines?}`. All serialised by `AUTOMATIONS_LOCK` inside the portal; the
+cron tick serialises itself with `state/automations/tick.lock`.
 
 ## Dashboard server (`serve`) — operational notes
 

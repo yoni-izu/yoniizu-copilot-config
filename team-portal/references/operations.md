@@ -141,6 +141,30 @@ Install/refresh: symlink both units from `team-portal/deploy/` into
 while the user manager runs; without `loginctl enable-linger` a machine that is
 logged out at 08:00 runs the routine at the next login.
 
+## Automations (cron tick)
+
+The Automations section schedules nothing by itself. Install the minutely tick
+once per host and check it:
+
+```bash
+python3 ~/.copilot/team-portal/automations.py install-cron   # adds one crontab line (marker: # team-portal-automations)
+python3 ~/.copilot/team-portal/automations.py cron-status
+python3 ~/.copilot/team-portal/automations.py list          # definitions, next/last run
+python3 ~/.copilot/team-portal/automations.py runs          # recent runs
+python3 ~/.copilot/team-portal/automations.py run-now <id|name>
+tail -n 50 ~/.copilot-private/team-portal/state/automations/tick.log
+```
+
+The tick only prints when it launched, settled or pruned something, so an
+empty `tick.log` is normal. AI runs need `~/bin/ai-run`, a standalone
+`claude auth login` on the host and tmux (`ai-run doctor`); inspect a run with
+`ai-run status <record>` using the record name shown in the Runs table. Shell
+runs keep `run.sh`, `output.log` and `rc` under `state/automations/runs/<run id>/`.
+Stopping a run from the portal interrupts it (SIGTERM, then SIGKILL; `ai-run
+stop` for AI runs) and records rc=130. A run whose process vanished without an
+rc is shown as `died`. Changing the host timezone changes when cron schedules
+fire; the VM runs Asia/Jerusalem.
+
 ## Action queue recovery
 
 User-initiated progress jobs are durably scheduled in

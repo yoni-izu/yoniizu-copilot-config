@@ -23,6 +23,7 @@ supporting files to the skill directory.
 - [Domain architecture](../../team-portal/references/architecture.md): stores, owners and boundaries.
 - [Portal contracts](../../team-portal/references/portal-contracts.md): section behavior and UI standards.
 - [Operations](../../team-portal/references/operations.md): serving, validation and safe deployment.
+- [automations.py](../../team-portal/automations.py): Automations section backend (scheduled ai/shell jobs, run history, cron tick).
 - [maintenance.py](../../team-portal/maintenance.py): append-only journal in
   `~/.copilot-private/team-portal/state/portal-maintenance.db`.
 

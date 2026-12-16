@@ -51,6 +51,7 @@ let OVERVIEW = BOOT.overview || {};
 let PRS = BOOT.prs || {};
 let RAID = BOOT.raid || {};
 let VMLOG = BOOT.vmlog || {};
+let AUTOMATIONS = BOOT.automations || {};
 // Oded's CI/CD pipeline explorer — linked to, never called.
 const PE_URL = (BOOT.explorer||{}).url || "";
 const PE_VIEWS=[["/open-prs","Open PRs & merge queue"],["/pipeline-history","Pipeline history"],
@@ -3231,13 +3232,14 @@ function renderOverview(){
 async function refreshOverviewData(){
   if(!SERVED) return false;
   const get=u=>fetch(u,{cache:"no-store"}).then(r=>r.ok?r.json():null).catch(()=>null);
-  const [t,b,o,p,r,v,tr,tm,st]=await Promise.all(["/api/tasks","/api/bugs","/api/overview","/api/prs",
-    "/api/raid","/api/vm-jobs","/api/triage","/api/team","/api/settings"].map(get));
+  const [t,b,o,p,r,v,tr,tm,st,au]=await Promise.all(["/api/tasks","/api/bugs","/api/overview","/api/prs",
+    "/api/raid","/api/vm-jobs","/api/triage","/api/team","/api/settings","/api/automations"].map(get));
   if(t){ TASKS=t.tasks||t; if(t.workspaces) WORKSPACES=t.workspaces; }
   if(b) BUGS=b; if(o) OVERVIEW=o; if(p) PRS=p; if(r) RAID=r; if(v) vmAdoptPayload(v);
   if(tr&&tr.phenomena) TRIAGE=tr;
   if(tm&&tm.members) TEAMDATA=tm;
   if(st&&st.status) PULSE_STATUS=st.status;
+  if(au&&au.automations) AUTOMATIONS=au;
   pulseLastFetch=Date.now();
   return true;
 }
@@ -3267,6 +3269,7 @@ const SECTIONS=[
   {id:"bugs",     label:"Bugs",       icon:"⚑", group:"Live signals", ready:true},
   {id:"prs",      label:"PRs",        icon:"↗", group:"Live signals", ready:true},
   {id:"vm",       label:"Machines",   icon:"⌁", group:"Live signals", ready:true},
+  {id:"automations", label:"Automations", icon:"⏱", group:"Live signals", ready:true},
   {id:"raid",     label:"RAID",       icon:"◇", group:"Planning", ready:true},
   {id:"team",     label:"Team",       icon:"✧", group:"Planning", ready:true},
   {id:"settings", label:"Settings",   icon:"⚙", group:"Portal", ready:true},
@@ -3380,6 +3383,7 @@ const landingPick=prefs.landing==="last" ? portalLayout.activeSection : prefs.la
 let activeSection=SECTIONS.some(s=>s.id===landingPick&&s.ready) ? landingPick : "overview";
 const collapsedOverviewTiles=new Set(portalLayout.collapsedTiles);
 function sectionCount(id){
+  if(id==="automations") return (AUTOMATIONS.automations||[]).filter(a=>a.enabled).length;
   if(id==="overview") return pulseShown().filter(c=>c.tone==="bad").length;
   if(id==="work") return TASKS.filter(t=>!["done","cancelled"].includes(t.status)).length;
   if(id==="ws") return wsRoster().filter(s=>wsHolder(s.slot)||(s.status||{}).mirror).length;
@@ -3487,6 +3491,7 @@ function selectSection(id){
   else if(id==="prs"){ renderPrs(); }
   else if(id==="vm"){ renderVmlog(); }
   else if(id==="raid"){ renderRaid(); }
+  else if(id==="automations"){ renderAutomations(); }
   else if(id==="overview"){ renderOverview(); pulseTick(false); }
   else if(id==="team" && window.TeamUI){ window.TeamUI.render(); }
   else if(id==="settings"){ renderSettings(); }
@@ -3495,6 +3500,7 @@ function selectSection(id){
   // Leaving the VM section stops its stopwatch and its poll; renderVmlog()
   // restarts both on the way back in.
   if(id!=="vm") vmTimersStop();
+  if(id!=="automations") auPollSync(false);
   scheduleDomainRefresh();
 }
 
@@ -6174,6 +6180,233 @@ function raidRows(){
   return (RAID.rows||[]).filter(r=>!openOnly||!r.closed);
 }
 
+// ============================================================================
+// Automations — portal-owned scheduled jobs (AI prompts via ai-run, shell
+// commands) and their run history. Definitions and runs come from
+// /api/automations; the host's cron tick launches due runs, so the page only
+// polls while a run is live. Everything here is read-only over file://.
+// ============================================================================
+let auWired=false, auPollTimer=null, auOpenRun=null;
+const AU_STATUS_TITLE={running:"still executing (detached on this host)",
+  passed:"finished with rc=0", failed:"finished with a non-zero rc",
+  cancelled:"stopped from the portal or timed out (rc=130)",
+  died:"process vanished without an exit code"};
+function auElapsed(s){
+  s=Math.max(0,Math.round(s||0));
+  if(s<60) return s+"s";
+  if(s<3600) return Math.floor(s/60)+"m "+(s%60)+"s";
+  return Math.floor(s/3600)+"h "+Math.floor(s%3600/60)+"m";
+}
+function auRow(a){
+  const last=a.last_run, c=last?(VM_STATUS_COLOR[last.status]||PBI.grey):PBI.grey;
+  const what=a.kind==="ai"?("ai-run · "+a.mode+(a.model?" · "+a.model:"")):a.command;
+  return '<tr class="task'+(a.running?" on":"")+(a.enabled?"":" au-off")+'" data-id="'+esc(a.id)+'">'
+    +'<td><b>'+esc(a.name)+'</b><span class="au-sub" title="'+esc(a.prompt_preview||"")+'">'+esc(what)+'</span>'
+      +'<span class="au-sub" title="working directory">'+esc(a.workdir)+'</span></td>'
+    +'<td>'+esc(a.kind)+'</td>'
+    +'<td title="'+esc(a.schedule)+'">'+esc(a.schedule_text)
+      +(a.enabled?"":' <span class="vm-st unknown">off</span>')+'</td>'
+    +'<td>'+(a.enabled&&a.next_run?esc(formatPortalDate(a.next_run)):'<span class="muted">—</span>')+'</td>'
+    +'<td>'+(last?'<span class="vm-st '+esc(last.status)+'" style="--sk:'+c+'" title="'+esc(AU_STATUS_TITLE[last.status]||"")+'">'
+        +esc(last.status)+(last.rc===null||last.rc===undefined?"":" rc="+last.rc)+'</span>'
+        +'<span class="au-sub">'+esc(formatPortalDate(last.started))+'</span>'
+      :'<span class="muted">never</span>')+'</td>'
+    +'<td class="au-act">'
+      +'<button class="ci-btn au-run" data-id="'+esc(a.id)+'"'+(a.running||!SERVED?" disabled":"")
+        +' title="Start a run now, outside the schedule">&#9654; Run now</button>'
+      +'<button class="ci-btn au-toggle" data-id="'+esc(a.id)+'"'+(SERVED?"":" disabled")+'>'+(a.enabled?"Disable":"Enable")+'</button>'
+      +'<button class="ci-btn au-edit" data-id="'+esc(a.id)+'"'+(SERVED?"":" disabled")+'>Edit</button>'
+      +(a.running&&last?'<button class="ci-btn au-stop" data-run="'+esc(last.id)+'" title="Stop the running run">&#9632; Stop</button>':"")
+    +'</td></tr>';
+}
+function auRunRow(r){
+  const c=VM_STATUS_COLOR[r.status]||PBI.grey, open=auOpenRun===r.id;
+  return '<tr class="task'+(r.status==="running"?" on":"")+'" data-run="'+esc(r.id)+'">'
+    +'<td><b>'+esc(r.name)+'</b><span class="au-sub">'+esc(r.id)+'</span></td>'
+    +'<td>'+esc(r.trigger)+'</td>'
+    +'<td>'+esc(formatPortalDate(r.started))+'</td>'
+    +'<td>'+esc(auElapsed(r.duration_s))+'</td>'
+    +'<td><span class="vm-st '+esc(r.status)+'" style="--sk:'+c+'" title="'+esc((AU_STATUS_TITLE[r.status]||"")+(r.note?" — "+r.note:""))+'">'
+      +esc(r.status)+(r.rc===null||r.rc===undefined?"":" rc="+r.rc)+'</span></td>'
+    +'<td><button class="ci-btn au-log" data-run="'+esc(r.id)+'"'+(SERVED?"":" disabled")+'>'+(open?"Hide":"Output")+'</button>'
+      +(r.status==="running"&&SERVED?' <button class="ci-btn au-stop" data-run="'+esc(r.id)+'">&#9632; Stop</button>':"")
+      +(r.kind==="ai"&&r.record?'<span class="au-sub" title="ai-run record under ~/.ai-run">ai-run '+esc(r.record)+'</span>':"")
+    +'</td></tr>'
+    +(open?'<tr class="detail au-detail" data-for="'+esc(r.id)+'"><td colspan="6"><div class="au-out" id="au-out-'+esc(r.id)+'">loading…</div></td></tr>':"");
+}
+function renderAutomations(){
+  const sec=document.getElementById("sec-automations");
+  if(!sec) return;
+  auWire();
+  const autos=AUTOMATIONS.automations||[], runs=AUTOMATIONS.runs||[];
+  const running=runs.filter(r=>r.status==="running").length;
+  const notes=[];
+  if(AUTOMATIONS.error) notes.push(esc(AUTOMATIONS.error));
+  if(AUTOMATIONS.enabled===false) notes.push("scheduling is off in Settings &gt; Automations; Run now still works");
+  if(SERVED&&AUTOMATIONS.cron_installed===false) notes.push("cron tick not installed on the host: python3 team-portal/automations.py install-cron");
+  if(SERVED&&AUTOMATIONS.ai_run===false) notes.push("ai-run is missing on the host: AI automations cannot start");
+  document.getElementById("automations-asof").innerHTML=
+    (AUTOMATIONS.now?"as of "+esc(formatPortalDate(AUTOMATIONS.now))+(AUTOMATIONS.tz?" "+esc(AUTOMATIONS.tz):""):"")
+    +(autos.length?" · "+autos.filter(a=>a.enabled).length+" of "+autos.length+" enabled":"")
+    +(SERVED?"":" · serve the portal to edit")
+    +notes.map(n=>' <span class="stale-note">'+n+'</span>').join("");
+  const kind=document.getElementById("au-kind").value, enOnly=document.getElementById("au-enabled-only").checked;
+  const dayAgo=Date.now()/1000-86400;
+  const last24=runs.filter(r=>r.started_ts>dayAgo), failed24=last24.filter(r=>r.status==="failed"||r.status==="died").length;
+  const next=autos.filter(a=>a.enabled&&a.next_run).map(a=>a.next_run).sort()[0];
+  const nextOf=next?(autos.find(a=>a.next_run===next)||{}).name||"":"";
+  document.getElementById("au-kpis").innerHTML=[
+    kpi({c:PBI.blue,label:"Automations",n:autos.length,sub:autos.filter(a=>a.enabled).length+" enabled"}),
+    kpi({c:running?PBI.green:PBI.grey,label:"Running now",n:running,sub:running?"polling every 8 s":"idle"}),
+    kpi({c:failed24?PBI.red:PBI.grey,label:"Failed (24h)",n:failed24,sub:last24.length+" runs in 24h"}),
+    kpi({c:PBI.orange,label:"Next run",n:next?esc(formatPortalDate(next)):"—",sub:esc(nextOf||"nothing scheduled")})
+  ].join("");
+  const rows=autos.filter(a=>(!kind||a.kind===kind)&&(!enOnly||a.enabled));
+  document.getElementById("au-body").innerHTML=rows.length?rows.map(auRow).join("")
+    :'<tr><td colspan="6"><div class="empty">'+(autos.length?"No automation matches the filter."
+      :"No automations yet. Add one to schedule an AI prompt or a shell command on this host.")+'</div></td></tr>';
+  const rrows=runs.filter(r=>!kind||r.kind===kind);
+  document.getElementById("au-runs-body").innerHTML=rrows.length?rrows.map(auRunRow).join("")
+    :'<tr><td colspan="6"><div class="empty">No runs yet.</div></td></tr>';
+  applyTableStandards(sec);
+  auPollSync(running>0);
+}
+function auWire(){
+  if(auWired) return;
+  auWired=true;
+  document.getElementById("au-kind").addEventListener("change",renderAutomations);
+  document.getElementById("au-enabled-only").addEventListener("change",renderAutomations);
+  document.getElementById("au-new").addEventListener("click",()=>auDialog(null));
+  document.getElementById("au-refresh").addEventListener("click",()=>auReload());
+  document.getElementById("sec-automations").addEventListener("click",async e=>{
+    const b=e.target.closest("button");
+    if(!b||b.disabled) return;
+    const autos=AUTOMATIONS.automations||[];
+    try{
+      if(b.classList.contains("au-run")) await auPost({action:"run",id:b.dataset.id});
+      else if(b.classList.contains("au-toggle")){
+        const a=autos.find(x=>x.id===b.dataset.id);
+        await auPost({action:a&&a.enabled?"disable":"enable",id:b.dataset.id});
+      }
+      else if(b.classList.contains("au-edit")) auDialog(autos.find(x=>x.id===b.dataset.id)||null);
+      else if(b.classList.contains("au-stop")){
+        if(confirm("Stop this run? The agent or command is interrupted and the run is marked cancelled.")) await auPost({action:"stop",run_id:b.dataset.run});
+      }
+      else if(b.classList.contains("au-log")){
+        auOpenRun=auOpenRun===b.dataset.run?null:b.dataset.run;
+        renderAutomations();
+        if(auOpenRun) auLoadOutput(auOpenRun);
+      }
+    }catch(err){ document.getElementById("au-note").textContent=err.message; }
+  });
+}
+async function auPost(body){
+  const r=await fetch("/api/automations",{method:"POST",
+    headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j=await r.json();
+  if(!r.ok) throw new Error(j.error||"Automation request failed");
+  if(j.payload){ AUTOMATIONS=j.payload; renderAutomations(); buildSections(); }
+  document.getElementById("au-note").textContent=j.message||"";
+  if(auOpenRun) auLoadOutput(auOpenRun);
+  return j;
+}
+async function auReload(){
+  if(!SERVED) return;
+  try{
+    AUTOMATIONS=await portalJson("/api/automations");
+    renderAutomations(); buildSections();
+    if(auOpenRun) auLoadOutput(auOpenRun);
+  }catch(e){ document.getElementById("au-note").textContent=e.message; }
+}
+async function auLoadOutput(id){
+  const box=document.getElementById("au-out-"+id);
+  if(!box) return;
+  try{
+    const r=await fetch("/api/automations/log",{method:"POST",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({run_id:id,lines:200})});
+    const j=await r.json();
+    if(!r.ok) throw new Error(j.error||"no output");
+    box.innerHTML=(j.report?'<h4>report.md</h4><pre class="au-pre">'+esc(j.report)+'</pre>':"")
+      +(j.blocked?'<h4>BLOCKED.md</h4><pre class="au-pre au-blocked">'+esc(j.blocked)+'</pre>':"")
+      +'<h4>log <span class="muted">'+esc(j.log_path||"")+'</span></h4><pre class="au-pre">'+esc(j.log||"(empty)")+'</pre>';
+  }catch(e){ box.textContent=e.message; }
+}
+function auPollSync(active){
+  const sec=document.getElementById("sec-automations");
+  const want=active&&SERVED&&sec&&sec.style.display!=="none";
+  if(want&&!auPollTimer) auPollTimer=setInterval(auReload,8000);
+  if(!want&&auPollTimer){ clearInterval(auPollTimer); auPollTimer=null; }
+}
+// One dialog for create and edit. Kind switches which fields are shown; the
+// server validates everything again (cron syntax, workdir, modes, timeouts).
+function auDialog(a){
+  if(!SERVED){ document.getElementById("au-note").textContent="Serve the portal to edit automations"; return; }
+  const edit=!!a;
+  a=a||{name:"",kind:"ai",schedule:"0 9 * * *",workdir:"~",prompt:"",command:"",mode:"dontAsk",
+        model:"",timeout_s:3600,notes:"",enabled:true};
+  const previousFocus=document.activeElement, dialog=document.createElement("dialog");
+  dialog.className="ws-modal au-dialog";
+  dialog.setAttribute("aria-labelledby","au-dlg-title");
+  const opt=(v,cur,l)=>'<option value="'+esc(v)+'"'+(v===cur?" selected":"")+'>'+esc(l||v)+'</option>';
+  dialog.innerHTML='<form><h3 id="au-dlg-title">'+(edit?"Edit automation · "+esc(a.name):"New automation")+'</h3>'
+    +'<p class="ro-note">Runs detached on this host when the cron tick finds it due (five-field cron, host local time; "manual" = Run now only).'
+    +' AI runs go through ai-run: headless Claude Code with a scrubbed environment and a mandatory report.md. Shell runs log under the portal state directory.</p>'
+    +'<div class="ws-modal-row"><label>Name<input name="name" required maxlength="64" value="'+esc(a.name)+'" pattern="[A-Za-z0-9][A-Za-z0-9 ._()/-]{0,63}"></label>'
+    +'<label>Kind<select name="kind">'+opt("ai",a.kind,"AI prompt (Claude via ai-run)")+opt("shell",a.kind,"Shell command")+'</select></label></div>'
+    +'<div class="ws-modal-row"><label>Schedule <span class="opt">cron, local time, or manual</span><input name="schedule" required value="'+esc(a.schedule)+'" placeholder="0 9 * * *"></label>'
+    +'<label>Timeout (seconds)<input name="timeout_s" type="number" min="60" max="86400" value="'+esc(String(a.timeout_s))+'"></label></div>'
+    +'<label>Working directory<input name="workdir" required value="'+esc(a.workdir)+'" placeholder="~/projects/iridium/main/fw"></label>'
+    +'<label class="au-f-ai">Prompt<textarea name="prompt" rows="9" placeholder="What the agent should do, acceptance criteria, and what it must NOT do (push, flash, delete)">'+esc(a.prompt)+'</textarea></label>'
+    +'<div class="ws-modal-row au-f-ai"><label>Permission mode<select name="mode">'
+      +["dontAsk","acceptEdits","auto","bypassPermissions","plan"].map(m=>opt(m,a.mode)).join("")+'</select></label>'
+    +'<label>Model <span class="opt">empty = default</span><input name="model" value="'+esc(a.model)+'" pattern="[a-z0-9][a-z0-9._-]{0,63}" placeholder="sonnet"></label></div>'
+    +'<label class="au-f-shell">Command <span class="opt">run with bash -lc</span><textarea name="command" rows="4" placeholder="git -C ~/.copilot status --short">'+esc(a.command)+'</textarea></label>'
+    +'<label>Notes<input name="notes" value="'+esc(a.notes||"")+'" maxlength="200"></label>'
+    +'<div class="ws-modal-act">'+(edit?'<button type="button" class="btn danger au-delete" title="Remove the definition; run history stays until retention prunes it">Delete</button>':"")
+    +'<span class="ws-modal-msg" role="status"></span><button type="button" class="ws-modal-cancel">Cancel</button>'
+    +'<button type="submit" class="primary">'+(edit?"Save":"Create")+'</button></div></form>';
+  document.body.appendChild(dialog);
+  const form=dialog.querySelector("form"), msg=dialog.querySelector(".ws-modal-msg");
+  const syncKind=()=>{
+    const k=form.elements.namedItem("kind").value;
+    dialog.querySelectorAll(".au-f-ai").forEach(x=>{ x.style.display=k==="ai"?"":"none"; });
+    dialog.querySelectorAll(".au-f-shell").forEach(x=>{ x.style.display=k==="shell"?"":"none"; });
+  };
+  form.elements.namedItem("kind").addEventListener("change",syncKind);
+  syncKind();
+  let saving=false;
+  const close=()=>{ if(!saving) dialog.close(); };
+  dialog.addEventListener("close",()=>{ dialog.remove(); previousFocus?.focus(); });
+  dialog.addEventListener("cancel",e=>{ if(saving) e.preventDefault(); });
+  dialog.addEventListener("keydown",e=>{
+    e.stopPropagation();
+    if(e.key==="Escape"){ e.preventDefault(); close(); }
+  });
+  dialog.querySelector(".ws-modal-cancel").addEventListener("click",close);
+  const del=dialog.querySelector(".au-delete");
+  if(del) del.addEventListener("click",async()=>{
+    if(saving||!confirm("Delete automation "+a.name+"? Its run history is kept until retention prunes it.")) return;
+    saving=true;
+    try{ await auPost({action:"delete",id:a.id}); saving=false; close(); }
+    catch(err){ msg.textContent=err.message; }
+    finally{ saving=false; }
+  });
+  form.addEventListener("submit",async e=>{
+    e.preventDefault();
+    if(saving) return;
+    const get=n=>form.elements.namedItem(n).value;
+    const data={name:get("name").trim(),kind:get("kind"),schedule:get("schedule").trim()||"manual",
+      workdir:get("workdir").trim(),prompt:get("prompt"),command:get("command"),mode:get("mode"),
+      model:get("model").trim(),timeout_s:Number(get("timeout_s")),notes:get("notes").trim()};
+    const button=form.querySelector('[type="submit"]');
+    saving=true; button.disabled=true;
+    try{ await auPost(edit?{action:"update",id:a.id,data}:{action:"create",data}); saving=false; close(); }
+    catch(err){ msg.textContent=err.message; }
+    finally{ saving=false; button.disabled=false; }
+  });
+  dialog.showModal();
+}
+
 function renderRaid(){
   const c=RAID.counts||{}, rows=raidRows(), today=isoDay(new Date());
   document.getElementById("raid-asof").innerHTML=
@@ -6432,6 +6665,8 @@ async function refreshData(){
       if(rp.ok) PRS=await rp.json();
       const rr=await fetch("/api/raid",{cache:"no-store"});
       if(rr.ok) RAID=await rr.json();
+      const ra=await fetch("/api/automations",{cache:"no-store"});
+      if(ra.ok) AUTOMATIONS=await ra.json();
       // Read-only re-read of the delegation log + jobstate. It never probes a
       // target, so it is as cheap as the others -- but without it the VM
       // section kept rendering whatever was in the page's boot payload, which
@@ -7198,6 +7433,8 @@ async function init(){
       if(rp.ok) PRS=await rp.json();
       const rr=await fetch("/api/raid",{cache:"no-store"});
       if(rr.ok) RAID=await rr.json();
+      const ra=await fetch("/api/automations",{cache:"no-store"});
+      if(ra.ok) AUTOMATIONS=await ra.json();
       notifyStart();
       const aiBtn=document.getElementById("ai-open");
       if(aiBtn){ aiBtn.addEventListener("click",()=>AI.open?aiClose():aiOpen()); aiSyncButton(); }
@@ -7310,6 +7547,11 @@ const SETTING_GROUPS=[
     ["idle_close_min","Console idle close","minutes without output or input before a browser console disconnects; 0 = never"],
     ["uart_shared_confirm","Confirm shared input to UART","ask before Shared input types into a UART console"],
     ["presets","Console presets","saved multi-pane layouts; create them in Machines \u203a \u229e Console"]]],
+  ["automations","Automations",[
+    ["enabled","Scheduling","master switch for the cron tick; Run now still works"],
+    ["max_concurrent","Concurrent runs","runs the tick may have live at once"],
+    ["retention_days","Run history retention","days of finished runs kept; 0 keeps forever"],
+    ["history_limit","Runs listed","recent runs shown in the section"]]],
   ["notify","Notifications",[
     ["enabled","Pop-up notifications","master switch"],
     ["queue","Action queue","an action changes status, finishes, fails, is cancelled or needs approval"],

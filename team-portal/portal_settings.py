@@ -51,6 +51,13 @@ DEFAULTS: dict[str, Any] = {
         # model runs the pr-review learning pass may make per day (each ~1 premium request)
         "review_learn_batches": 6,
     },
+    # Automations section: cron-tick scheduled jobs (ai via ai-run, shell).
+    "automations": {
+        "enabled": True,
+        "max_concurrent": 2,
+        "retention_days": 30,
+        "history_limit": 100,
+    },
     # AI assistance (Copilot CLI). Every run is queued, capped and journaled.
     "ai": {
         "enabled": True,
@@ -128,7 +135,9 @@ LIVE_DOMAINS = ("tasks", "workspaces", "bugs", "prs", "raid", "team", "delegatio
 INT_RANGES = {"snapshot_keep": (1, 60), "queue_retention_days": (7, 365),
               "activity_window_hours": (1, 168), "brief_stale_hours": (1, 168),
               "review_learn_batches": (1, 20)}
-GROUP_INT_RANGES = {"ai": {"daily_cap": (0, 500), "interactive_daily_cap": (0, 1000),
+GROUP_INT_RANGES = {"automations": {"max_concurrent": (1, 8), "retention_days": (0, 365),
+                                    "history_limit": (10, 500)},
+                    "ai": {"daily_cap": (0, 500), "interactive_daily_cap": (0, 1000),
                            "timeout_s": (30, 1800),
                            "review_timeout_s": (300, 7200)},
                     "machines": {"live_interval_s": (5, 300),
@@ -252,7 +261,7 @@ def validate(data: Any) -> dict:
                 or any(not isinstance(v, bool) for v in steps.values()):
             raise SettingsError(f"routine.steps maps {', '.join(ROUTINE_STEPS)} to true/false")
     extra = {"routine": routine}
-    for group in ("ai", "machines", "terminals", "notify", "live_updates"):
+    for group in ("ai", "machines", "terminals", "notify", "live_updates", "automations"):
         values = data.get(group, {})
         if isinstance(values, dict) and LEGACY_KEYS.get(group):
             values = {k: v for k, v in values.items() if k not in LEGACY_KEYS[group]}

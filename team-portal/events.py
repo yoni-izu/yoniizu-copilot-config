@@ -85,7 +85,8 @@ class Bus:
             self._seq += 1
             labels = {"tasks": "Tasks", "team": "Team", "bugs": "Bugs",
                       "workspaces": "Workspaces", "prs": "PRs", "raid": "RAID",
-                      "delegation": "Machines", "pr_failures": "Triage"}
+                      "delegation": "Machines", "pr_failures": "Triage",
+                      "automations": "Automations"}
             names = ", ".join(labels.get(value, value) for value in values)
             event = {"seq": self._seq, "kind": "domain", "domains": values,
                      "title": f"{names}: saved data changed",

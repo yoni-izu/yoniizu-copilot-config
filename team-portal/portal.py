@@ -60,6 +60,7 @@ import power_schedule  # noqa: E402
 import live_status  # noqa: E402
 import ai  # noqa: E402
 import jobs_view  # noqa: E402
+import automations  # noqa: E402
 
 # bug-monitor owns the HSI bug store. The portal dashboard renders its Bugs
 # section from it; the portal never touches ~/tasks/bugs.json directly.
@@ -571,6 +572,40 @@ __STYLES__
     </table>
   </div><!-- /sec-raid -->
 
+  <div id="sec-automations" style="display:none;">
+    <div class="rpt-head">
+      <div>
+        <h2>Automations</h2>
+        <p class="sub" id="automations-asof"></p>
+      </div>
+      <div class="slicer">
+        <select id="au-kind"><option value="">All kinds</option><option value="ai">AI (Claude via ai-run)</option><option value="shell">Shell</option></select>
+        <label class="chip"><input type="checkbox" id="au-enabled-only"> Enabled only</label>
+        <button id="au-new" class="btn primary">+ New automation</button>
+        <button id="au-refresh" class="btn" title="Re-read definitions and run states. Starts nothing.">&#8635; Refresh</button>
+        <span id="au-note" class="ro-note"></span>
+      </div>
+    </div>
+    <div class="kpis" id="au-kpis"></div>
+    <table id="au-tbl">
+      <thead><tr>
+        <th style="width:24%;">Name</th><th style="width:6%;">Kind</th>
+        <th style="width:13%;">Schedule</th><th style="width:13%;">Next run</th>
+        <th style="width:16%;">Last run</th><th style="width:28%;">Actions</th>
+      </tr></thead>
+      <tbody id="au-body"></tbody>
+    </table>
+    <h3 class="au-h3">Runs</h3>
+    <table id="au-runs-tbl">
+      <thead><tr>
+        <th style="width:24%;">Automation</th><th style="width:8%;">Trigger</th>
+        <th style="width:15%;">Started</th><th style="width:9%;">Duration</th>
+        <th style="width:14%;">Status</th><th style="width:30%;">Output</th>
+      </tr></thead>
+      <tbody id="au-runs-body"></tbody>
+    </table>
+  </div><!-- /sec-automations -->
+
   <div id="sec-team" style="display:none;">
     <div id="team-root"></div>
   </div>
@@ -761,6 +796,16 @@ def raid_payload() -> dict:
         return rd.payload()
     except Exception as e:
         return {"rows": [], "owners": [], "counts": {}, "path": "", "error": str(e)}
+
+
+def automations_payload() -> dict:
+    """Automations definitions + run history; never raises (errors land in 'error')."""
+    try:
+        settings = portal_settings.load().get("automations", {})
+    except Exception:  # settings unreadable: module defaults apply
+        settings = {}
+    return automations.payload(history_limit=int(settings.get("history_limit", 100) or 100),
+                               settings=settings)
 
 
 def vmlog_payload() -> dict:
@@ -1182,6 +1227,14 @@ def sherlock_cached(job_url: str) -> dict | None:
     return hit[1] if hit else None
 
 
+def _journal_automation(detail: str, status: str = "completed") -> None:
+    """One journal event per automation definition change; never blocks the change."""
+    try:
+        maintenance.record(f"Automation {detail}"[:1000], status, component="portal-automations")
+    except (ValueError, sqlite3.Error, OSError) as error:
+        print(f"[portal] automations journal write failed: {error}", file=sys.stderr)
+
+
 def _journal_settings(status: str, detail: str, applied: str) -> None:
     """One self-contained journal event per settings save; never blocks the save."""
     try:
@@ -1208,6 +1261,7 @@ def boot_payload(tasks: list[dict], wd: dict) -> str:
         "prs": pr_payload(),
         "raid": raid_payload(),
         "vmlog": vmlog_payload(),
+        "automations": automations_payload(),
         "team": team_api.payload(),
         "explorer": {"url": PIPELINE_EXPLORER_URL.rstrip("/")},
         "grafana": {"url": GRAFANA_URL, "dashboards": grafana_links()},
@@ -1618,6 +1672,9 @@ REVIEW_SCAN_LOCK = _threading.Lock()
 
 # the RAID owner (rd.py) does not lock across processes.
 RAID_LOCK = _threading.Lock()
+
+# Serialises Automations store mutations within the portal process.
+AUTOMATIONS_LOCK = _threading.Lock()
 
 # Serialises the VM delegation probe (one ssh round trip per target).
 VM_REFRESH_LOCK = _threading.Lock()
@@ -4886,6 +4943,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             if self.path == "/api/raid":
                 with RAID_LOCK:
                     return self._send(200, json.dumps(raid_payload(), ensure_ascii=False))
+            if self.path == "/api/automations":
+                with AUTOMATIONS_LOCK:
+                    return self._send(200, json.dumps(automations_payload(), ensure_ascii=False))
             if self.path == "/api/vm-jobs":
                 return self._send(200, json.dumps(vmlog_payload(), ensure_ascii=False))
             if self.path == "/api/actions":
@@ -5501,6 +5561,64 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     out = {"ok": True, "message": msg, "triage": triage_payload(),
                            "bugs": bug_payload()}
                 return self._send(200, json.dumps(out, ensure_ascii=False))
+
+            if self.path in ("/api/automations", "/api/automations/log"):
+                origin = self.headers.get("Origin")
+                if origin and origin != f"http://{self.headers.get('Host')}":
+                    return self._send(403, json.dumps({"error": "cross-origin request rejected"}))
+                try:
+                    with AUTOMATIONS_LOCK:
+                        if self.path == "/api/automations/log":
+                            run_id = payload.get("run_id")
+                            if not isinstance(run_id, str) or not run_id:
+                                return self._send(400, json.dumps({"error": "run_id is required"}))
+                            lines = payload.get("lines", 200)
+                            if not isinstance(lines, int) or isinstance(lines, bool):
+                                return self._send(400, json.dumps({"error": "lines must be an integer"}))
+                            return self._send(200, json.dumps(automations.run_text(run_id, lines),
+                                                              ensure_ascii=False))
+                        action = payload.get("action")
+                        ident = payload.get("id")
+                        data = payload.get("data")
+                        if action in ("create", "update") and not isinstance(data, dict):
+                            return self._send(400, json.dumps({"error": "data must be an object"}))
+                        if action in ("update", "delete", "enable", "disable", "run") \
+                                and not isinstance(ident, str):
+                            return self._send(400, json.dumps({"error": "id is required"}))
+                        if action == "create":
+                            rec = automations.create(data)
+                            message = f"created {rec['name']}"
+                            _journal_automation(f"created: {rec['name']} ({rec['kind']}, {rec['schedule']})")
+                        elif action == "update":
+                            rec = automations.update(ident, data)
+                            message = f"saved {rec['name']}"
+                            _journal_automation(f"updated: {rec['name']}")
+                        elif action == "delete":
+                            rec = automations.delete(ident)
+                            message = f"deleted {rec['name']}"
+                            _journal_automation(f"deleted: {rec['name']}")
+                        elif action in ("enable", "disable"):
+                            rec = automations.set_enabled(ident, action == "enable")
+                            message = f"{rec['name']} {'enabled' if action == 'enable' else 'disabled'}"
+                        elif action == "run":
+                            run = automations.launch(ident, trigger="manual")
+                            message = f"started {run['name']} ({run['id']})"
+                        elif action == "stop":
+                            run_id = payload.get("run_id")
+                            if not isinstance(run_id, str) or not run_id:
+                                return self._send(400, json.dumps({"error": "run_id is required"}))
+                            run = automations.stop_run(run_id)
+                            message = f"stopped {run['name']} ({run['status']})"
+                        else:
+                            return self._send(400, json.dumps({"error": "unknown action"}))
+                        out = automations_payload()
+                except automations.AutomationError as error:
+                    return self._send(400, json.dumps({"error": str(error)}))
+                except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+                    return self._send(500, json.dumps({"error": f"automation failed: {error}"}))
+                EVENTS.publish_domains(["automations"])
+                return self._send(200, json.dumps({"ok": True, "message": message, "payload": out},
+                                                  ensure_ascii=False))
 
             if self.path == "/api/raid-new":
                 if rd is None:

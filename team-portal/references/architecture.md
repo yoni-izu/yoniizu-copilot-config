@@ -20,6 +20,7 @@ NFS or share them between machines without a supported database service.
 | machine-pilot local jobs (runner `pilot` + ad-hoc) and the cache of jobs left by the retired bmcjob (Machines view, read + stop) | `machine-pilot/scripts/pilot_jobs.py` | `~/.jobs/<id>/`, `~/.pilot/bmcjobs-cache/<target>.json` |
 | Website maintenance actions | `../team-portal/maintenance.py` | `~/.copilot-private/team-portal/state/portal-maintenance.db` |
 | Portal action scheduling | `../team-portal/action_queue.py`, `portal.py` | `~/.copilot-private/team-portal/state/action-queue.db` |
+| Automations (scheduled jobs: ai via ai-run, shell) and their runs | `../team-portal/automations.py`, `portal.py`; launched by the user crontab tick | `~/.copilot-private/team-portal/state/automations.db` (+ `state/automations/runs/<id>/`, ai records in `~/.ai-run/<name>/`) |
 | Daily maintenance brief (derived) | `../team-portal/routine.py` | `~/.copilot-private/team-portal/state/morning-brief.json` |
 | Portal settings (routine schedule/behaviour) | `../team-portal/portal_settings.py` via `/api/settings` | `~/.copilot-private/team-portal/state/portal-settings.json` |
 | AI runs and daily usage (derived answers, not domain data) | `../team-portal/ai.py`, `portal.py` | `~/.copilot-private/team-portal/state/ai/` (`runs/*.json`, `chats/rc-*.json`, `usage.json`) |
@@ -40,6 +41,15 @@ generated file there is `portal-maintenance.timer.d/schedule.conf`, which
 `portal_settings.py` owns and rewrites from the Settings schedule. Never edit it
 by hand.
 Domain-owned code/data and the shared SQLite helper are intentionally external.
+`automations.py` owns the Automations section's definitions and run history in
+`state/automations.db`. It is deliberately a dumb cron client: the user crontab
+runs `automations.py tick` every minute (`install-cron`), which launches due
+jobs detached (AI prompts through `~/bin/ai-run`, shell commands under
+`setsid`), settles running runs from their `rc` files, enforces timeouts and
+prunes history per Settings > Automations. The portal reads and mutates the same
+store in-process through the module's functions; it never schedules anything
+itself, so runs do not depend on the portal process being up. Nothing is caught
+up after downtime.
 `power_schedule.py` owns deadline/retry bookkeeping in private
 `state/power-schedule.json`, not machine observations. It reads cached deadlines
 through vm-delegate and performs due EC2-only observations through
