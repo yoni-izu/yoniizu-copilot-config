@@ -47,3 +47,7 @@ instructions/
 el-plugins-state.json
 open-sessions-state.json
 sidebar-sessions-state/
+/cache/
+/mcp-oauth-config/
+/telemetry/
+/spec-navigate/
