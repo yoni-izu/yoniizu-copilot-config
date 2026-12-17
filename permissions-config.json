@@ -130,22 +130,6 @@
           ]
         }
       ]
-    },
-    "/home/yoniizu/projects/iridium/two": {
-      "tool_approvals": [
-        {
-          "kind": "commands",
-          "commandIdentifiers": [
-            "jq"
-          ]
-        },
-        {
-          "kind": "commands",
-          "commandIdentifiers": [
-            "python3"
-          ]
-        }
-      ]
     }
   }
 }
