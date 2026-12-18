@@ -33,4 +33,4 @@ without duplicating it; the portal viewer reads the saved file, not a stale copy
 ### Closing the walkthrough
 1. Resolve any **skipped** findings.
 2. **Recompute the recommended verdict** from the survivors (no blockers left → likely approve; an open blocker → request-changes) and refresh the executive summary and counts.
-3. Hand off to **Step 5 (present)** with the refined draft, then **Step 6 (submit)** only what the user approves. The walkthrough refines findings; it does not approve or submit on its own.
+3. Write the refined findings back to the report **and its findings file** (validate and register again), then hand off to **Step 5 (present)**. Posting is the user's, from the portal Reviews section (Step 6); the walkthrough refines findings and never posts.

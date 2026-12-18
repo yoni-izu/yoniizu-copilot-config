@@ -44,7 +44,7 @@ import review_threads
 
 DEFAULT_DB = Path.home() / ".copilot-private/skills/pr-review/learn.db"
 DEFAULT_DRAFTS = Path.home() / ".copilot-private/skills/pr-review/drafts"
-ALLOWLISTS = Path(__file__).resolve().parents[2] / "review-mgr" / "references"
+ALLOWLISTS = Path(__file__).resolve().parents[2] / "task-manager" / "references"
 SEARCH_CAP = 1000
 RESERVE = 1000
 MAX_ATTEMPTS = 3
@@ -780,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     def harvest_options(command: argparse.ArgumentParser) -> None:
-        command.add_argument("--scope", default="fw", help="review-mgr allowlist to cover: fw (default) or hsi")
+        command.add_argument("--scope", default="fw", help="repo allowlist (task-manager/references) to cover: fw (default) or hsi")
         command.add_argument("--since", help="look back to this date (YYYY-MM-DD)")
         command.add_argument("--days", type=int, help="look back this many days")
         command.add_argument("--limit", type=int, help="read at most this many pull requests")

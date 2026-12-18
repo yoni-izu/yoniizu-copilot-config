@@ -23,7 +23,8 @@ though the GitHub icon is visible. Rechecking out through the extension is not r
    Compare the fetched tip and local HEAD with `headRefOid`; report stale/diverged
    checkouts rather than pulling, resetting, or moving HEAD merely to repair detection.
    In a dedicated review workspace, first align to the latest verified PR head
-   under the disposable-workspace rule, then verify tracking and detection.
+   (review workspaces are disposable, see "Aligning a workspace by hand" in
+   SKILL.md), then verify tracking and detection.
    Fetching `pull/<N>/head` into a local branch alone does **not** create proper upstream
    tracking. If the head branch/repository was deleted, renamed, or is inaccessible,
    re-read metadata and report the limitation; do not invent a tracking ref or set the
