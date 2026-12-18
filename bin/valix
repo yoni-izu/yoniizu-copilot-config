@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Read-only client for the Valix Enumeration API v1."""
+import argparse
+import json
+import os
+import re
+import ssl
+import stat
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+
+DEFAULT_URL = "https://valix.elmnt.local"
+DEFAULT_TOKEN_FILE = "~/.copilot-private/valix/token"
+DEFAULT_CA_FILE = "~/.copilot-private/valix/ca.pem"
+RACKS_PATH = "/api/v1/enumeration/racks"
+# Operation name (as used in the API path) -> what a POST to it does.
+OPERATIONS = {
+    "current-enumeration": "read-only rack inspection",
+    "enumeration": "Run Enumeration (rescans PCIe, programs switch registers)",
+    "tray-vpd": "last-resort tray power cycle",
+}
+PROBE_JOB = "0" * 32
+
+
+class ValixError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def api_origin(url):
+    parts = urlsplit(url)
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        raise ValixError("VALIX_URL must be an absolute http(s) URL")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ValixError("VALIX_URL must not contain credentials, query, or fragment")
+    if parts.path not in ("", "/"):
+        raise ValixError("VALIX_URL must be an origin without a path prefix")
+    origin_key(parts)
+    if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValixError("VALIX_URL must use HTTPS except for a loopback test server")
+    return parts
+
+
+def origin_key(parts):
+    try:
+        return parts.scheme, parts.hostname, parts.port
+    except ValueError:
+        raise ValixError("Valix URL has an invalid port")
+
+
+def load_token():
+    token = os.environ.get("VALIX_TOKEN", "").strip()
+    if token:
+        return validate_token(token)
+
+    path = os.path.expanduser(os.environ.get("VALIX_TOKEN_FILE", DEFAULT_TOKEN_FILE))
+    try:
+        info = os.stat(path)
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValixError("Valix token file permissions are too broad; set it to 0600")
+        with open(path, encoding="utf-8") as token_file:
+            token = token_file.read().strip()
+    except FileNotFoundError:
+        raise ValixError("Valix token not found; set VALIX_TOKEN or create %s with mode 0600" % path)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValixError("cannot read Valix token file %s: %s" % (path, exc))
+    return validate_token(token)
+
+
+def validate_token(token):
+    # RFC 6750 bearer syntax; anything else is a mis-saved file, never sent.
+    if len(token) < 20 or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+        raise ValixError("Valix token is empty or has an invalid format; "
+                         "the token file must contain the token and nothing else")
+    return token
+
+
+def tls_context():
+    """System trust, unless a Valix-only pinned certificate file is configured."""
+    explicit = os.environ.get("VALIX_CA_FILE", "").strip()
+    path = os.path.expanduser(explicit or DEFAULT_CA_FILE)
+    if not os.path.exists(path):
+        if explicit:
+            raise ValixError("VALIX_CA_FILE not found: %s" % path)
+        return ssl.create_default_context()
+    try:
+        # Loads only this file: the pin replaces the system store for Valix
+        # requests and is never added to global trust.
+        context = ssl.create_default_context(cafile=path)
+    except (OSError, ssl.SSLError) as exc:
+        raise ValixError("cannot load Valix CA file %s: %s" % (path, exc))
+    # Valix's certificate is issued by an internal CA that is not in system
+    # trust, so the pin may be the server certificate itself rather than a root.
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    return context
+
+
+class NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
+
+
+def api_get(base_url, token, path, timeout=15):
+    base = api_origin(base_url)
+    if not path.startswith("/api/v1/") or "?" in path or "#" in path:
+        raise ValixError("Valix API path must start with /api/v1/ and contain no query or fragment")
+    root = urlunsplit((base.scheme, base.netloc, "", "", ""))
+    url = urljoin(root + "/", path.lstrip("/"))
+    target = urlsplit(url)
+    if origin_key(target) != origin_key(base) or not target.path.startswith("/api/v1/"):
+        raise ValixError("refusing to send Valix credentials outside %s/api/v1/" % root)
+
+    request = Request(url, headers={
+        "Accept": "application/json",
+        "Authorization": "Bearer " + token,
+        "User-Agent": "copilot-valix-client/1",
+    })
+    try:
+        opener = build_opener(HTTPSHandler(context=tls_context()), NoRedirectHandler())
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read()
+            return json.loads(raw.decode("utf-8")) if raw else None
+    except HTTPError as exc:
+        detail = ""
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("error") or ""
+        except (ValueError, AttributeError, UnicodeDecodeError):
+            pass
+        message = "Valix API HTTP %d" % exc.code
+        if detail:
+            message += ": " + str(detail)
+        raise ValixError(message, status=exc.code)
+    except (URLError, TimeoutError, ssl.SSLError, OSError) as exc:
+        raise ValixError("Valix API request failed: %s" % exc)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValixError("Valix API returned invalid JSON: %s" % exc)
+
+
+def job_path(operation, rack, job):
+    return "/api/v1/racks/%s/%s/%s" % (quote(rack, safe=""), operation, quote(job, safe=""))
+
+
+def grants(base_url, token, racks, timeout):
+    """Report which operations the token may use on each rack, without starting any.
+
+    Looking up a job that cannot exist is answered 403 when the token lacks the
+    rack grant for that operation and 404 when it has it.
+    """
+    listed = api_get(base_url, token, RACKS_PATH, timeout)
+    if not isinstance(listed, dict) or not isinstance(listed.get("racks"), list):
+        raise ValixError("Valix returned an unexpected rack list")
+    known = [row.get("rack") for row in listed["racks"] if isinstance(row, dict)]
+    for rack in racks:
+        if rack not in known:
+            raise ValixError("rack %s is not in this token's rack list" % rack)
+
+    result = {}
+    for rack in racks or known:
+        result[rack] = {}
+        for operation in OPERATIONS:
+            try:
+                api_get(base_url, token, job_path(operation, rack, PROBE_JOB), timeout)
+                state = "unknown: probe job unexpectedly exists"
+            except ValixError as exc:
+                if exc.status in (401, 429):
+                    raise
+                state = {403: "not authorized", 404: "authorized"}.get(
+                    exc.status, "unknown: " + str(exc).replace(token, "[REDACTED]"))
+            result[rack][operation] = state
+    return result
+
+
+def parser_for():
+    parser = argparse.ArgumentParser(
+        prog="valix",
+        description="Read Valix racks, token grants and enumeration job results (read-only).",
+        epilog=("Credentials: VALIX_TOKEN or ~/.copilot-private/valix/token (0600). "
+                "Pinned Valix certificate: VALIX_CA_FILE or ~/.copilot-private/valix/ca.pem. "
+                "TLS verification is always enabled."),
+    )
+    parser.add_argument("--timeout", type=int, default=os.environ.get("VALIX_TIMEOUT", "15"),
+                        help="request timeout in seconds (1-60)")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    commands.add_parser("racks", help="list racks, their trays and tray mapping revisions")
+
+    command = commands.add_parser(
+        "grants", help="show which operations the token may use per rack (starts nothing)")
+    command.add_argument("rack", nargs="*", help="racks to check (default: all listed)")
+
+    command = commands.add_parser("job", help="read the progress and results of a started job")
+    command.add_argument("operation", choices=list(OPERATIONS))
+    command.add_argument("rack")
+    command.add_argument("job_id")
+
+    command = commands.add_parser("get", help="GET a documented /api/v1 path")
+    command.add_argument("path", help="path beginning /api/v1/ (no query string)")
+    return parser
+
+
+def main(argv=None):
+    parser = parser_for()
+    args = parser.parse_args(argv)
+    if not 1 <= args.timeout <= 60:
+        parser.error("--timeout must be between 1 and 60 seconds")
+    token = ""
+    try:
+        token = load_token()
+        base_url = os.environ.get("VALIX_URL", DEFAULT_URL)
+        if args.command == "grants":
+            payload = grants(base_url, token, args.rack, args.timeout)
+        else:
+            path = {"racks": lambda: RACKS_PATH,
+                    "job": lambda: job_path(args.operation, args.rack, args.job_id),
+                    "get": lambda: args.path}[args.command]()
+            payload = api_get(base_url, token, path, args.timeout)
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    except ValixError as exc:
+        error = str(exc).replace(token, "[REDACTED]") if token else str(exc)
+        print("valix: " + error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

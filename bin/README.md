@@ -13,8 +13,9 @@ is unclear.
 | `job` | Detached jobs in the shared `~/.jobs/<id>/` record (format: `lib/jobs.md`); `run` needs `--label` or `-t ID`; also installed on mctl targets |
 | `lsctl`, `bmcjob` | Local lab console; `bmcjob` is retired: `run` is refused (use `job run --kind bmc -T <t> --label '<what>' -- mctl -t <t> bmc '<cmd>'`), the rest only drains old BMC jobs |
 | `sat` | Read-only client for SAT inventory, allocation, workflow and power status APIs |
+| `valix` | Read-only client for the Valix Enumeration API: racks, token grants, job results; skill `skills/valix` |
 | `fw-deploy` | Launcher for `skills/fw-deploy/scripts/fw_deploy.py` |
-| `ai-run` | Detached Claude Code prompts/sessions in tmux (`~/.ai-run/<name>/`); survives laptop/SSH/VS Code disconnects; skill `skills/ai-run` |
+| `ai-run` | Detached Claude Code prompts/sessions in tmux (`~/.ai-run/<name>/`); survives laptop/SSH/VS Code disconnects; `start --deny 'Bash(git push:*),...'` blocks tool patterns for that run (the portal's automatic reviews use it); skill `skills/ai-run` |
 
 The local `bmcjob` client is different from the BMC-side script in
 `skills/machine-pilot/scripts/bmcjob`. Both are retired: BMC work now runs
