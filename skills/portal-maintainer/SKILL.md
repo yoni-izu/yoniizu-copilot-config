@@ -24,7 +24,8 @@ supporting files to the skill directory.
 - [Portal contracts](../../team-portal/references/portal-contracts.md): section behavior and UI standards.
 - [Operations](../../team-portal/references/operations.md): serving, validation and safe deployment.
 - [automations.py](../../team-portal/automations.py): Automations section backend (scheduled ai/shell jobs, run history, cron tick).
-- [maintenance.py](../../team-portal/maintenance.py): append-only journal in
+- [maintenance.py](../../team-portal/maintenance.py): append-only journal and
+  the [edit lock](#edit-lock) of maintenance sessions in
   `~/.copilot-private/team-portal/state/portal-maintenance.db`.
 
 Portal source is tracked in the configuration repo; private runtime state is
@@ -51,7 +52,9 @@ independent website implementations.
 3. Summarize the proposed change, behavior shifts, data effects, tests and
    restart needs; obtain approval before edits. Never treat a request for an
    explanation as permission to mutate data.
-4. Record an action with status `started`. Preserve unrelated worktree changes.
+4. Take the [edit lock](#edit-lock) and wait while another session holds it;
+   make no edit, deploy or restart without it. Then record an action with
+   status `started`. Preserve unrelated worktree changes.
 5. Implement all relevant surfaces. Read/write structured domain state only
    through its owner's API/CLI. Never bypass validation with direct SQL,
    rewrite legacy exports, or add a second authoritative cache.
@@ -73,7 +76,46 @@ independent website implementations.
 8. Append a terminal `completed`, `failed` or `blocked` journal event referencing
    the started action. Record concrete validation and deployment results,
    outstanding issues and recovery steps. Never rewrite previous events or
-   invent historic actions. Report partial work explicitly.
+   invent historic actions. Report partial work explicitly. Then release the
+   edit lock, also after a failed or blocked outcome.
+
+## Edit lock
+
+Only one maintenance session at a time may change the portal: its source,
+tests, references, deploy files, this skill file, and any deploy or restart.
+Reading, answering questions and journal records need no lock.
+
+```bash
+M="rtk proxy python3 $HOME/.copilot/team-portal/maintenance.py"
+$M lock acquire --summary "What this session is about to change"
+$M lock renew      # heartbeat
+$M lock release
+$M lock status
+```
+
+- **Identity** is the session: `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID` are
+  picked up automatically. Any other agent passes the same `--owner <label>` on
+  every lock and `record` command (and `--pid <agent process>` if it has one).
+- **Waiting:** `acquire` waits up to `--wait` seconds (default 100) and exits
+  with code 3 while another session still holds the lock, printing the holder.
+  Tell the user who holds it and since when, then run the same command again
+  until it succeeds (`--wait 540` with a 10-minute command timeout wastes fewer
+  turns). Do not edit meanwhile and do not work around the lock.
+- **Heartbeat:** renew after every implementation, test and deploy step and
+  before any command that runs for minutes; every `record` renews as well. A
+  lock without a heartbeat for the lease (Settings > Maintenance, default 45 min)
+  is stale and the next waiting session takes it over; when the holder's agent
+  process is gone, already after the grace (default 10 min).
+- **Lost lock:** if `renew`, `release` or `record` reports that the lock was
+  lost, another session took it over. Stop editing at once, acquire it again
+  (waiting if needed), then re-read the files you were changing before
+  continuing.
+- **Hold it only while changing things.** Release before a long pause, such as
+  a question to the user whose answer the remaining edits depend on, and
+  acquire again afterwards. Running `acquire` again while holding the lock is
+  harmless.
+- `lock break --reason "..."` drops another session's lock. Use it only on the
+  user's explicit instruction.
 
 ## Journal
 
