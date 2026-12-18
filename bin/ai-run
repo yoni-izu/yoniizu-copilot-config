@@ -6,7 +6,7 @@
 # from any later shell.
 #
 #   ai-run start  [-n NAME] [-C DIR] [-m MODE] [-i|--interactive] [--model M]
-#                 [--allow 'Bash,Read,...'] [--raw] [--keep-env]
+#                 [--allow 'Bash,Read,...'] [--deny 'Bash(git push:*),...'] [--raw] [--keep-env]
 #                 [--resume ID|--continue] [-f FILE | PROMPT | -]   start a detached run
 #   ai-run list                                   every run and its state
 #   ai-run status NAME                            state, rc, paths, last output
@@ -135,7 +135,7 @@ EOF
 # ---------- start / resume ----------
 cmd_start() {
   local name="" dir="$PWD" mode="${AI_RUN_MODE:-dontAsk}" interactive=0 model="${AI_RUN_MODEL:-}" allow="$DEFAULT_ALLOW"
-  local raw=0 resume="" cont=0 file="" prompt=""
+  local raw=0 resume="" cont=0 file="" prompt="" deny=""
   KEEP_ENV=${KEEP_ENV:-0}
   while [ $# -gt 0 ]; do
     case $1 in
@@ -146,6 +146,7 @@ cmd_start() {
       -p|--headless) interactive=0; shift ;;
       --model) model=$2; shift 2 ;;
       --allow) allow=$2; shift 2 ;;
+      --deny) deny=$2; shift 2 ;;
       --raw) raw=1; shift ;;
       --keep-env) KEEP_ENV=1; shift ;;
       --resume) resume=$2; shift 2 ;;
@@ -183,6 +184,7 @@ cmd_start() {
   local -a args=(--permission-mode "$mode" --name "$name" --add-dir "$d")
   [ -n "$model" ] && args+=(--model "$model")
   [ -n "$allow" ] && args+=(--allowedTools "$allow")
+  [ -n "$deny" ] && args+=(--disallowedTools "$deny")
   if [ -n "$resume" ]; then args+=(--resume "$sid")
   elif [ "$cont" = 1 ]; then args+=(--continue)
   else args+=(--session-id "$sid"); fi
