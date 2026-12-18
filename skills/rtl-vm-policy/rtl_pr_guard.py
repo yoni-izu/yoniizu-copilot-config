@@ -54,6 +54,31 @@ _SOFTWARE_ACTIVITY_QUERY = _ACTIVITY_QUERY.replace(
     "nodes { commit { oid committedDate } }",
     "nodes { commit { oid committedDate messageHeadline } }",
 )
+_REVIEW_TIMES_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      state merged headRefOid author { login }
+      reviews(first: 100, after: $cursor) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { author { login __typename } state submittedAt }
+      }
+    }
+  }
+}
+"""
+_COMMENT_TIMES_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $cursor) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { author { login __typename } createdAt }
+      }
+    }
+  }
+}
+"""
 _THREADS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
@@ -301,6 +326,40 @@ def activity_state(
         "headRefOid": head,
         "commits": commits,
     }
+
+
+def discussion_times(owner: str, repo: str, number: int) -> dict:
+    """Who reviewed or commented on a PR and when; no bodies, paths or diff hunks.
+
+    Returns the live ``head``, the PR ``author`` and, each with ``login``,
+    ``bot`` and ``at``, the submitted ``reviews`` (plus their ``state``) and the
+    conversation ``comments``. A reply in a review thread is a review of its own.
+    """
+    pr, reviews = _connection_pages(owner, repo, number, _REVIEW_TIMES_QUERY, "reviews")
+    _, comments = _connection_pages(owner, repo, number, _COMMENT_TIMES_QUERY, "comments")
+    head, author = pr.get("headRefOid"), pr.get("author")
+    if not isinstance(head, str) or not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", head):
+        raise MetadataError("PR revision metadata is incomplete")
+    if author is not None and not isinstance(author, dict):
+        raise MetadataError("invalid PR author metadata")
+
+    def entry(node: dict, stamp: str) -> dict:
+        actor, at = node.get("author"), node.get(stamp)
+        if actor is not None and not isinstance(actor, dict):
+            raise MetadataError("invalid discussion author metadata")
+        if at is not None and not isinstance(at, str):
+            raise MetadataError("invalid discussion time metadata")
+        login = (actor or {}).get("login") or ""
+        return {"login": login, "at": at or "",
+                "bot": (actor or {}).get("__typename") == "Bot" or login.endswith("[bot]")}
+
+    seen = []
+    for node in reviews:
+        if not isinstance(node.get("state"), str):
+            raise MetadataError("invalid review state metadata")
+        seen.append(dict(entry(node, "submittedAt"), state=node["state"]))
+    return {"head": head, "author": (author or {}).get("login") or "", "reviews": seen,
+            "comments": [entry(node, "createdAt") for node in comments]}
 
 
 def _thread_page(thread_id: str, cursor: str | None) -> dict:

@@ -157,6 +157,44 @@ class ReviewMetadataTests(unittest.TestCase):
         self.assertEqual(reviews[0]["state"], "APPROVED")
         self.assertNotIn("body", reviews[0])
 
+    def test_discussion_times_say_who_and_when_and_never_request_text(self):
+        for query in (guard._REVIEW_TIMES_QUERY, guard._COMMENT_TIMES_QUERY):
+            for word in ("body", "diffHunk", "path", "patch", "files"):
+                self.assertNotIn(word, query)
+        pages = {
+            "reviews": ({"state": "OPEN", "merged": False, "headRefOid": HEAD,
+                         "author": {"login": "dev"}},
+                        [{"author": {"login": "reviewer", "__typename": "User"},
+                          "state": "APPROVED", "submittedAt": "2026-12-01T10:00:00Z"},
+                         {"author": {"login": "ci", "__typename": "Bot"},
+                          "state": "COMMENTED", "submittedAt": "2026-12-02T10:00:00Z"}]),
+            "comments": ({}, [{"author": {"login": "dev", "__typename": "User"},
+                               "createdAt": "2026-12-03T10:00:00Z"},
+                              {"author": None, "createdAt": "2026-12-04T10:00:00Z"}]),
+        }
+        with patch.object(guard, "_connection_pages",
+                          side_effect=lambda o, r, n, query, field: pages[field]):
+            seen = guard.discussion_times("org", "ip.example.rtl", 1)
+        self.assertEqual((seen["head"], seen["author"]), (HEAD, "dev"))
+        self.assertEqual(seen["reviews"], [
+            {"login": "reviewer", "at": "2026-12-01T10:00:00Z", "bot": False, "state": "APPROVED"},
+            {"login": "ci", "at": "2026-12-02T10:00:00Z", "bot": True, "state": "COMMENTED"}])
+        self.assertEqual(seen["comments"], [
+            {"login": "dev", "at": "2026-12-03T10:00:00Z", "bot": False},
+            {"login": "", "at": "2026-12-04T10:00:00Z", "bot": False}])
+
+    def test_discussion_times_fail_closed_on_incomplete_metadata(self):
+        good = {"headRefOid": HEAD, "author": {"login": "dev"}}
+        for pr, reviews in (({"author": {"login": "dev"}}, []),
+                            (dict(good, author="dev"), []),
+                            (good, [{"author": {"login": "r"}, "submittedAt": "x"}]),
+                            (good, [{"author": "r", "state": "APPROVED"}])):
+            with patch.object(guard, "_connection_pages",
+                              side_effect=lambda o, r, n, query, field, pr=pr, reviews=reviews:
+                              (pr, reviews) if field == "reviews" else ({}, [])):
+                with self.assertRaises(guard.MetadataError):
+                    guard.discussion_times("org", "ip.example.sw.fw", 1)
+
     def test_outdated_rtl_thread_never_fetches_comments(self):
         metadata = (
             {"headRefOid": HEAD, "baseRefOid": BASE},
