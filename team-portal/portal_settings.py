@@ -51,6 +51,13 @@ DEFAULTS: dict[str, Any] = {
         # model runs the pr-review learning pass may make per day (each ~1 premium request)
         "review_learn_batches": 6,
     },
+    # Edit lock of maintenance sessions (maintenance.py lock): a lock without a
+    # heartbeat for lock_lease_min is stale; when the holder's agent process is
+    # gone, already after lock_dead_grace_min.
+    "maintenance": {
+        "lock_lease_min": 45,
+        "lock_dead_grace_min": 10,
+    },
     # Automations section: cron-tick scheduled jobs (ai via ai-run, shell).
     "automations": {
         "enabled": True,
@@ -63,10 +70,45 @@ DEFAULTS: dict[str, Any] = {
         "enabled": True,
         "model": "fusion",
         "daily_cap": 40,
-        "interactive_daily_cap": 150,
         "timeout_s": 300,
-        "review_timeout_s": 2400,
         "allow_jira_github_reads": True,
+    },
+    # Reviews section: which finding severities Post comments / Post verdict send to
+    # GitHub, the impact thresholds, and the automatic HSI reviews (auto_*): discovery
+    # of open, ready PRs in auto_repos, the Claude review run and what may be posted
+    # without a click. An approval is never posted automatically. Discovery leaves out
+    # PRs that target a branch in auto_skip_bases and, unless already tracked, PRs opened
+    # more than auto_max_age_days ago (0 = no limit). auto_rereview* choose what, since
+    # the last review, starts a new one: commits, the author's comments, other people's
+    # reviews and comments.
+    "reviews": {
+        "post_blocker": True,
+        "post_suggestion": True,
+        "post_nit": True,
+        "post_question": True,
+        "post_praise": False,
+        "impact_full_from": 4,
+        "impact_skim_from": 3,
+        "auto_review": False,
+        "auto_repos": ["Elmnt-Internal/ip.d2d.sw.fw", "Elmnt-Internal/ip.pcie.sw.fw.ep",
+                       "Elmnt-Internal/ip.se.sw.fw"],
+        "auto_max_per_run": 2,
+        "auto_max_per_day": 12,
+        "auto_concurrency": 2,
+        "auto_max_age_days": 30,
+        "auto_skip_bases": ["a1_power_on_branch"],
+        "auto_quiet_min": 20,
+        "auto_rereview": True,
+        "auto_rereview_author": True,
+        "auto_rereview_others": False,
+        "auto_timeout_s": 2400,
+        "auto_model": "",
+        "auto_max_attempts": 2,
+        # feedback on a report: the revising run also records its lessons in pr-review's KB
+        "auto_feedback_teach": True,
+        "auto_post_comments": False,
+        "auto_post_verdict": False,
+        "auto_post_max_impact": 2,
     },
     # Machines kept on a persistent SSH live-status link. Every registered
     # target gets a terminal; the old "terminal_targets" key is ignored.
@@ -137,9 +179,9 @@ INT_RANGES = {"snapshot_keep": (1, 60), "queue_retention_days": (7, 365),
               "review_learn_batches": (1, 20)}
 GROUP_INT_RANGES = {"automations": {"max_concurrent": (1, 8), "retention_days": (0, 365),
                                     "history_limit": (10, 500)},
-                    "ai": {"daily_cap": (0, 500), "interactive_daily_cap": (0, 1000),
-                           "timeout_s": (30, 1800),
-                           "review_timeout_s": (300, 7200)},
+                    "ai": {"daily_cap": (0, 500), "timeout_s": (30, 1800)},
+                    "maintenance": {"lock_lease_min": (5, 480),
+                                    "lock_dead_grace_min": (1, 120)},
                     "machines": {"live_interval_s": (5, 300),
                                  "power_grace_s": (0, 300),
                                  "power_retry_s": (5, 300),
@@ -147,6 +189,12 @@ GROUP_INT_RANGES = {"automations": {"max_concurrent": (1, 8), "retention_days": 
                                  "pilot_jobs_days": (1, 90),
                                  "pilot_poll_s": (2, 300),
                                  "job_retention_days": (0, 365)},
+                    "reviews": {"impact_full_from": (1, 5), "impact_skim_from": (1, 5),
+                                "auto_max_per_run": (1, 10), "auto_max_per_day": (0, 100),
+                                "auto_concurrency": (1, 4), "auto_quiet_min": (0, 1440),
+                                "auto_timeout_s": (300, 14400), "auto_max_attempts": (1, 5),
+                                "auto_post_max_impact": (1, 5),
+                                "auto_max_age_days": (0, 3650)},
                     "terminals": {"max_sessions": (8, 64), "idle_close_min": (0, 480)},
                     "live_updates": {"scan_interval_s": (1, 60), "quiet_ms": (0, 10000),
                                      "replay_events": (50, 2000), "keepalive_s": (5, 40),
@@ -183,7 +231,10 @@ class ApplyError(RuntimeError):
 
 
 # Retired keys still found in saved files; dropped instead of failing validation.
-LEGACY_KEYS = {"machines": {"terminal_targets"}}
+LEGACY_KEYS = {"machines": {"terminal_targets"},
+               "ai": {"interactive_daily_cap", "review_timeout_s"}}
+REVIEW_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
+REVIEW_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 
 
 def _merge(base: dict, extra: dict) -> dict:
@@ -261,7 +312,8 @@ def validate(data: Any) -> dict:
                 or any(not isinstance(v, bool) for v in steps.values()):
             raise SettingsError(f"routine.steps maps {', '.join(ROUTINE_STEPS)} to true/false")
     extra = {"routine": routine}
-    for group in ("ai", "machines", "terminals", "notify", "live_updates", "automations"):
+    for group in ("ai", "reviews", "machines", "terminals", "notify", "live_updates",
+                  "automations", "maintenance"):
         values = data.get(group, {})
         if isinstance(values, dict) and LEGACY_KEYS.get(group):
             values = {k: v for k, v in values.items() if k not in LEGACY_KEYS[group]}
@@ -281,6 +333,21 @@ def _validate_group(group: str, values: Any) -> dict:
         default = DEFAULTS[group][key]
         if group == "terminals" and key in ("launcher", "wt_window", "wt_distro", "presets"):
             continue
+        if (group, key) == ("reviews", "auto_repos"):
+            if not isinstance(value, list) or not 1 <= len(value) <= 20 \
+                    or len(set(value)) != len(value) \
+                    or any(not isinstance(r, str) or not REVIEW_REPO_RE.match(r) for r in value):
+                raise SettingsError("reviews.auto_repos must be 1-20 distinct owner/repo names")
+            continue
+        if (group, key) == ("reviews", "auto_skip_bases"):
+            if not isinstance(value, list) or len(value) > 20 or len(set(value)) != len(value) \
+                    or any(not isinstance(b, str) or not REVIEW_BRANCH_RE.match(b) for b in value):
+                raise SettingsError("reviews.auto_skip_bases must be up to 20 distinct branch names")
+            continue
+        if (group, key) == ("reviews", "auto_model"):
+            if not isinstance(value, str) or (value and not AI_MODEL_RE.match(value)):
+                raise SettingsError("reviews.auto_model must be a Claude model id or empty")
+            continue
         if isinstance(default, bool):
             if not isinstance(value, bool):
                 raise SettingsError(f"{group}.{key} must be true or false")
@@ -296,6 +363,11 @@ def _validate_group(group: str, values: Any) -> dict:
         if "model" in values and (not isinstance(values["model"], str)
                                   or not AI_MODEL_RE.match(values["model"])):
             raise SettingsError("ai.model must be a model id such as fusion")
+    if group == "maintenance":
+        lock = {**DEFAULTS[group], **values}
+        if lock["lock_dead_grace_min"] > lock["lock_lease_min"]:
+            raise SettingsError("maintenance.lock_dead_grace_min must not exceed "
+                                "maintenance.lock_lease_min")
     return values
 
 

@@ -39,7 +39,7 @@ class SettingsTests(unittest.TestCase):
     def test_defaults_when_no_file(self):
         self.assertEqual(ps.load(), ps.DEFAULTS)
         self.assertEqual(ps.load()["routine"]["time"], "08:00")
-        self.assertEqual(ps.load()["ai"]["interactive_daily_cap"], 150)
+        self.assertNotIn("interactive_daily_cap", ps.load()["ai"])
 
     def test_validation_rejects_bad_values(self):
         for bad in ({"routine": {"time": "8:00"}}, {"routine": {"time": "24:00"}},
@@ -50,8 +50,20 @@ class SettingsTests(unittest.TestCase):
                     {"routine": {"days": []}}, {"routine": {"days": ["Mon", "Mon"]}},
                     {"routine": {"days": ["Monday"]}}, {"routine": {"days": "Mon"}},
                     {"routine": {"weekdays_only": True}},
-                    {"ai": {"interactive_daily_cap": -1}},
-                    {"ai": {"interactive_daily_cap": 5000}}):
+                    {"reviews": {"auto_repos": ["not a repo"]}},
+                    {"reviews": {"auto_repos": []}},
+                    {"reviews": {"auto_skip_bases": ["bad branch"]}},
+                    {"reviews": {"auto_skip_bases": ["a", "a"]}},
+                    {"reviews": {"auto_skip_bases": "main"}},
+                    {"reviews": {"auto_max_age_days": -1}},
+                    {"reviews": {"auto_max_age_days": 3651}},
+                    {"reviews": {"auto_rereview_others": 1}},
+                    {"reviews": {"auto_concurrency": 0}},
+                    {"reviews": {"auto_max_per_day": 101}},
+                    {"reviews": {"auto_timeout_s": 60}},
+                    {"reviews": {"auto_post_max_impact": 6}},
+                    {"reviews": {"auto_post_verdict": "approve"}},
+                    {"reviews": {"auto_review": "yes"}}):
             with self.assertRaises(ps.SettingsError, msg=bad):
                 ps.save(bad, self.rev())
         self.assertFalse(ps.SETTINGS_PATH.exists())
@@ -81,6 +93,27 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertFalse(ps.load()["live_updates"]["enabled"])
         self.assertTrue(ps.load()["live_updates"]["tasks"])
+
+    def test_maintenance_lock_settings_validated_and_saved_without_touching_timer(self):
+        self.assertEqual(ps.load()["maintenance"],
+                         {"lock_lease_min": 45, "lock_dead_grace_min": 10})
+        for bad in ({"lock_lease_min": 4}, {"lock_lease_min": 481}, {"lock_lease_min": "45"},
+                    {"lock_dead_grace_min": 0}, {"lock_dead_grace_min": 121},
+                    {"lock_dead_grace_min": 46},                       # above the default lease
+                    {"lock_lease_min": 9},                             # below the default grace
+                    {"lock_lease_min": 20, "lock_dead_grace_min": 21}, {"unknown": 1}):
+            with self.assertRaises(ps.SettingsError, msg=bad):
+                ps.validate({"maintenance": bad})
+        self.dropin.parent.mkdir(parents=True)
+        self.dropin.write_text("x")
+        result = ps.save({"maintenance": {"lock_lease_min": 90, "lock_dead_grace_min": 90}},
+                         self.rev())
+        self.assertEqual(sorted(result["changed"]),
+                         ["maintenance.lock_dead_grace_min: 10 -> 90",
+                          "maintenance.lock_lease_min: 45 -> 90"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(ps.payload(include_status=False)["group_limits"]["maintenance"],
+                         {"lock_lease_min": [5, 480], "lock_dead_grace_min": [1, 120]})
 
     def test_power_schedule_settings_validated_without_touching_timer(self):
         for bad in ({"power_checks": "yes"}, {"power_grace_s": -1},

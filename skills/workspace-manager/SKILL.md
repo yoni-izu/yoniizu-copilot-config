@@ -38,6 +38,9 @@ touched it.
 The roster in `~/tasks/workspaces.db` is authoritative for tracked locations. Every
 entry has an immutable `id`: `WS-L-<uuid>` for local or `WS-R-<uuid>` for remote.
 The L/R field describes location relative to this controller, not an EC2 type.
+The controller is the personal VM (the main working machine), so its own
+workspaces are the `WS-L` entries, shown in the portal as **Main VM**; do not
+track them through the `vm` target.
 Existing local slot keys remain compatible; new remote/colliding entries use
 their ID as the slot key. APIs accept either the slot key or its ID. Labels,
 directory basenames and group names are not identities.
@@ -50,8 +53,8 @@ Use the same target name for a machine consistently; shared NFS paths may refer
 to the same physical checkout on several hosts.
 
 - **Refresh** at the top of the portal reads saved workspace data only.
-  **Check local status** checks tracked local workspaces; **Check VM status**
-  checks tracked remote workspaces only. Each card's check is scoped to that card.
+  **Check status** checks the tracked main-VM (local) workspaces; **Check other
+  machines** checks tracked remote workspaces only. Each card's check is scoped to that card.
   Live checks are read-only with respect to checkouts and persist owner readings.
   Remote operations run through `mctl workspace`, never a separate SSH config.
 - **Clean** means every manifest repository is at its declared revision, with
@@ -308,6 +311,6 @@ dashboard, and every other skill always agree on who holds what.
 - **task-manager** — owns tasks; delegates all slot holds here. Its `assign`,
   `release`, `workspaces` subcommands and auto-assign-on-add all route through
   `wm.py`.
-- **review-mgr / pr-monitor** — check and claim slots via `tm.py
+- **pr-review / pr-monitor** — check and claim slots via `tm.py
   workspaces`/`assign`/`release` (which now delegate here). Before occupying a
   slot for a review/feature, confirm it isn't already held (task *or* ad-hoc).

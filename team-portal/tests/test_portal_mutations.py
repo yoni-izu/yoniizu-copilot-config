@@ -601,6 +601,38 @@ class MutationTests(unittest.TestCase):
             self.assertEqual(jira.updates[-1], ("TEST-42", "Done"))
             self.assertEqual(len(jira.updates), 4)
 
+    def test_home_targets_are_the_targets_bound_to_the_portal_host(self):
+        bindings = {"vm": "i-0aaaaaaaaaaaaaaaa", "alias": "i-0aaaaaaaaaaaaaaaa",
+                    "vm-other": "i-0bbbbbbbbbbbbbbbb"}
+        with patch.object(portal.vd, "target_bindings", return_value=bindings):
+            with patch.object(portal, "_host_instance", return_value="i-0aaaaaaaaaaaaaaaa"):
+                self.assertEqual(portal.home_targets(), ["alias", "vm"])
+            with patch.object(portal, "_host_instance", return_value=""):
+                self.assertEqual(portal.home_targets(), [])
+
+    def test_workspace_track_refuses_the_portal_host_as_a_remote_target(self):
+        handler = self.handler("/api/ws-track", {"path": "~/projects/iridium/one", "target": "vm"})
+        with patch.object(portal, "home_targets", return_value=["vm"]), \
+                patch.object(portal.wm, "track") as track:
+            status, response = handler.do_POST()
+        self.assertEqual(status, 400)
+        self.assertIn("main VM", response["error"])
+        track.assert_not_called()
+
+    def test_workspace_track_passes_other_machines_and_the_main_vm_to_the_owner(self):
+        for target in ("", "srv17"):
+            with self.subTest(target=target):
+                handler = self.handler("/api/ws-track", {"path": "/w/one", "target": target})
+                with patch.object(portal, "home_targets", return_value=["vm"]), \
+                        patch.object(portal.wm, "track", return_value=(True, "tracking", "one")) as track, \
+                        patch.object(portal.wm, "load", return_value={"slots": {}}), \
+                        patch.object(portal.tm, "load", return_value={"tasks": []}), \
+                        patch.object(portal, "_annotate_tasks", return_value=[]), \
+                        patch.object(portal, "ws_ui_payload", return_value={"roster": []}):
+                    status, _response = handler.do_POST()
+                self.assertEqual(status, 200)
+                self.assertEqual(track.call_args.kwargs["target"], target)
+
     def test_vm_workspace_check_routes_to_remote_scope(self):
         handler = self.handler("/api/ws-check-vm", {})
         with patch.object(portal, "start_workspace_job", return_value="job-1") as start:

@@ -206,7 +206,7 @@
     const st=t=>consolidateReviewStatus(prs(t));
     const waiting=rvAll.filter(t=>!["approved","merged","waiting-for-author"].includes(st(t))).length;
     const sla=rule("sla").bad;
-    out.push({id:"reviews", label:"Reviews on me", icon:"✎", section:"work", value:waiting, sub:"waiting on me",
+    out.push({id:"reviews", label:"Reviews on me", icon:"✎", section:"reviews", value:waiting, sub:"waiting on me",
       tone:sla?"bad":waiting?"warn":"ok",
       stats:[stat("queue","In queue",rvAll.length,{better:null}),
              stat("author","Waiting on author",rvAll.filter(t=>st(t)==="waiting-for-author").length,{better:null}),

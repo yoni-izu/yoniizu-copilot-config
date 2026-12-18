@@ -39,7 +39,7 @@ function stepper(d){
   }).join("")+'</ol>';
 }
 function oamRows(d){
-  return '<table class="flash-oamtab"><thead><tr><th>OAM</th><th>State</th><th>Progress</th>'
+  return '<table class="flash-oamtab" data-table-key="flash-oam"><thead><tr><th>OAM</th><th>State</th><th>Progress</th>'
     +'<th>Before</th><th>After</th><th>Detail</th></tr></thead><tbody>'
     +(d.oams||[]).map(o=>{
       const tone=STATE_TONE[o.state]??"";

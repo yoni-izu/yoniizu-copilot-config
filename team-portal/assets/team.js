@@ -1039,7 +1039,7 @@
       +list("Warnings",(plan.warnings||[]).map(esc))
       +list("Missing for readiness (can be completed later in Edit profile)",(plan.gaps||[]).map(g=>`<b>${esc(g.label)}</b> — ${esc(g.impact)}`))
       +`<h4>Checklist that will be created (${plan.tasks.length} tasks, ${esc(plan.task_visibility==="shared"?"Presentation":"Private")})</h4>
-        <table class="team-onboarding-plan"><thead><tr><th>Stage</th><th>Due</th><th>Owner</th><th>Task</th></tr></thead><tbody>${rows}</tbody></table>`
+        <table class="team-onboarding-plan" data-table-key="team-onboarding-plan"><thead><tr><th>Stage</th><th>Due</th><th>Owner</th><th>Task</th></tr></thead><tbody>${rows}</tbody></table>`
       +list("Not done by registration",(plan.not_done||[]).map(esc));
   }
   function onboardMember(){

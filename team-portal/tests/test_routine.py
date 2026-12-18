@@ -200,30 +200,30 @@ class RoutineTests(unittest.TestCase):
         self.assertEqual(section["items"][0]["link"], {"k": "pr", "id": 7})
         self.assertIn("CI failing", section["items"][0]["text"])
 
-    def test_reviews_scans_all_and_lists_untracked_requests_without_adding(self):
+    def test_reviews_refreshes_tracked_reviews_and_leaves_discovery_to_the_automation(self):
         def api(method, path, body=None, **kw):
             self.assertEqual((path, body), ("/api/review-scan", {"scope": "all"}))
             return {"align_job": "r1"}
 
-        listing = {"candidates": [
-            {"repo": "x", "pr_number": 1, "url": "https://github.com/o/x/pull/1",
-             "title": "New", "author": "a", "tracked": None},
-            {"repo": "y", "pr_number": 2, "url": "https://github.com/o/y/pull/2",
-             "title": "Old", "author": "b", "tracked": "T-9"}]}
-        done = subprocess.CompletedProcess([], 0, json.dumps(listing), "")
         with patch.object(routine, "api", side_effect=api), \
                 patch.object(routine, "wait_job", return_value={
                     "status": "done", "message": "2 PR(s) checked",
                     "result": {"completed": ["T-3"]}}), \
-                patch.object(routine.subprocess, "run", return_value=done) as run:
+                patch.object(routine.subprocess, "run") as run:
             r = routine.Routine(NOW)
-            r.reviews()
-        self.assertIn("scan-reviews", run.call_args.args[0])
-        self.assertNotIn("add-review", " ".join(run.call_args.args[0]))
-        items = r.sections[0]["items"]
-        self.assertEqual(items[0]["link"], {"k": "task", "id": "T-3"})
-        self.assertEqual(items[1]["link"], {"href": "https://github.com/o/x/pull/1"})
-        self.assertEqual(len(items), 2)
+            self.assertEqual(r.reviews(), "2 PR(s) checked")
+        run.assert_not_called()   # no review discovery here any more
+        section = r.sections[0]
+        self.assertEqual(section["tone"], "ok")
+        self.assertEqual(section["items"], [{"text": "T-3 merged \u2192 done",
+                                             "link": {"k": "task", "id": "T-3"}}])
+        with patch.object(routine, "api", side_effect=api), \
+                patch.object(routine, "wait_job", return_value={
+                    "status": "error", "message": "gh failed", "result": {}}):
+            r = routine.Routine(NOW)
+            with self.assertRaises(routine.StepWarning):
+                r.reviews()
+        self.assertEqual(r.sections[0]["tone"], "bad")
 
     def test_team_scans_each_member_and_summarises_recent_activity(self):
         roster = {"members": [{"member_key": "m1", "display_name": "Ann"},
@@ -338,7 +338,7 @@ class RoutineTests(unittest.TestCase):
         r = routine.Routine(NOW)
         with patch.object(routine, "api", return_value={"roster": []}), \
                 patch.object(routine, "http", side_effect=AssertionError("posted")):
-            self.assertEqual(r.ref_sync(), "no local read-only workspace")
+            self.assertEqual(r.ref_sync(), "no read-only workspace on the main VM")
 
     def test_ref_sync_runs_before_workspaces_and_defaults_on_for_old_settings(self):
         cfg = routine.portal_settings.validate({"routine": {"steps": {"team": False}}})

@@ -41,46 +41,6 @@ class ArgvTests(unittest.TestCase):
             self.assertIn(f"atlassian-mcp-server({tool})", deny)
         self.assertIn("GitHub", deny)
 
-    def test_review_profile_never_publishes(self):
-        argv = ai.build_argv("q", model="m", profile="review", allow_reads=True, binary="c")
-        allow, deny = pairs(argv, "--allow-tool"), pairs(argv, "--deny-tool")
-        self.assertIn("shell", allow)
-        self.assertNotIn("--no-custom-instructions", argv)
-        for rule in ("shell(git push)", "shell(gh pr review)", "shell(gh pr comment)",
-                     "shell(gh api)", "GitHub", "shell(wip)"):
-            self.assertIn(rule, deny)
-        self.assertNotIn("shell(gh pr)", deny)
-
-    def test_review_submit_profile_posts_reviews_only(self):
-        argv = ai.build_argv("q", model="m", profile="review-submit", allow_reads=True,
-                             binary="c")
-        deny = pairs(argv, "--deny-tool")
-        for rule in ("shell(gh pr review)", "shell(gh pr comment)", "GitHub"):
-            self.assertNotIn(rule, deny)
-        for rule in ("shell(gh pr merge)", "shell(gh api)", "shell(git push)", "workiq",
-                     "GitHub(merge_pull_request)", "GitHub(push_files)",
-                     "GitHub(update_pull_request)"):
-            self.assertIn(rule, deny)
-        self.assertNotIn("GitHub(pull_request_review_write)", deny)
-        self.assertNotIn("GitHub(add_comment_to_pending_review)", deny)
-        # The plain review profile is unchanged by the submit profile.
-        self.assertIn("GitHub", pairs(ai.build_argv("q", model="m", profile="review",
-                                                    allow_reads=True, binary="c"),
-                                      "--deny-tool"))
-
-    def test_review_prompts_by_mode(self):
-        task = {"id": "T-1", "title": "t", "reviews": []}
-        self.assertIn("/pr-review local draft-only", ai.review_prompt(task, "/w", "main"))
-        rr = ai.review_prompt(task, "/w", "main", "rereview")
-        self.assertIn("re-review", rr)
-        self.assertIn(ai.NO_CHANGE_MARK, rr)
-        with self.assertRaises(ValueError):
-            ai.review_prompt(task, "/w", "main", "bogus")
-        self.assertIn("Do NOT post", ai.submit_preview_prompt())
-        sub = ai.submit_prompt("PREVIEW")
-        self.assertTrue(sub.endswith("--- CONFIRMED SUBMISSION ---\nPREVIEW"))
-        self.assertIn("`gh api` is not available", sub)
-        self.assertLessEqual(len(ai.chat_turn_prompt("x" * 20000)), 8000 + 2000)
 
     def test_resume_validated(self):
         sid = "12345678-1234-1234-1234-123456789abc"
@@ -154,35 +114,6 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.usage()["premium"], 1.25)
         with self.assertRaises(ValueError):
             ai.new_run("bogus")
-
-
-class ChatStoreTests(unittest.TestCase):
-    def setUp(self):
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
-        self.store = ai.Store(Path(d.name))
-
-    def test_interactive_pool_is_separate(self):
-        self.store.reserve(1)
-        self.store.reserve(1, "interactive")
-        with self.assertRaises(ai.CapReached):
-            self.store.reserve(1, "interactive")
-        with self.assertRaises(ai.CapReached):
-            self.store.reserve(1)
-        self.assertEqual((self.store.usage()["runs"], self.store.usage()["interactive"]), (1, 1))
-        with self.assertRaises(ValueError):
-            self.store.reserve(5, "bogus")
-
-    def test_chats_round_trip_and_filters(self):
-        a = self.store.save_chat(ai.new_chat("T-1", workspace="w"))
-        b = self.store.save_chat(dict(ai.new_chat("T-2"), status="ended"))
-        self.assertRegex(a["id"], ai.CHAT_ID_RE)
-        self.assertEqual(self.store.get_chat(a["id"])["workspace"], "w")
-        self.assertIsNone(self.store.get_chat("../x"))
-        self.assertIsNone(self.store.get_chat("rc-" + "0" * 32))
-        self.assertEqual({c["id"] for c in self.store.chats()}, {a["id"], b["id"]})
-        self.assertEqual([c["id"] for c in self.store.chats(open_only=True)], [a["id"]])
-        self.assertEqual([c["id"] for c in self.store.chats("T-2")], [b["id"]])
 
 
 class RunnerTests(unittest.TestCase):

@@ -12,7 +12,8 @@ a single page with a top-level section nav:
 | Section | Data source | Owning skill | State |
 |---------|-------------|--------------|-------|
 | **Overview** | all of the below (read-only, via each section's API) | `portal-maintainer` (aggregator) | live, **landing section** |
-| **Tasks** | `~/tasks/tasks.db` | `task-manager` | live |
+| **Tasks** | `~/tasks/tasks.db` (every record except code reviews) | `task-manager` | live |
+| **Reviews** | `~/tasks/tasks.db` (the `code-review` records of the same `/api/tasks` payload; no separate store or endpoint) + private `skills/pr-review/drafts/` | `task-manager` (records) + `pr-review` (drafts) | live |
 | **Workspaces** | `~/tasks/workspaces.db` | `workspace-manager` | live |
 | **Bugs** | `~/tasks/bugs.db` (bugs, families, phenomena) + `~/.copilot-private/skills/bug-triage/investigations/*.md` | `bug-monitor` + `bug-triage` | live |
 | **PRs** | `~/tasks/prs.db` | `pr-monitor` | live |
@@ -32,7 +33,7 @@ Three tiles:
 
 - **Daily maintenance routine** (server-side, `GET`/`POST /api/settings`):
   - on/off, run time and run days (Sun–Sat checkboxes with Every day / Sun–Thu / Mon–Fri presets)
-  - per-step toggles for reviews, PRs, bugs, reference sync (local read-only workspaces; default on), workspaces, team, review learning (default on) and the AI summary (a turned-off step shows as `off` and does not degrade the run)
+  - per-step toggles for reviews, PRs, bugs, reference sync (read-only workspaces on the main VM; default on), workspaces, team, review learning (default on) and the AI summary (a turned-off step shows as `off` and does not degrade the run)
   - review learning model runs per day (1–20, default 6). The step runs pr-review's `review_learn.py --json daily`: harvest settled colleague review threads, score the review drafts against them, distill a bounded number of batches (about one premium request each) into team precedents. The portal only reports the result as a brief section; the store and the KB belong to `pr-review`.
   - auto-restart on failed health
   - snapshot retention (1–60 days)
@@ -48,10 +49,44 @@ Three tiles:
   A schedule change rewrites the managed timer drop-in and restarts the timer. If the apply fails, the file and the timer are rolled back.
 - **Grouped settings** (same endpoint, same revision check), one tile per group:
   - **AI assistance**: allow AI runs, model (`fusion` = Copilot picks), runs per day
-    (hard cap across every AI kind; 0 disables), interactive-review messages per day
-    (separate cap, default 150, 0 disables), run timeout, review timeout and
-    whether Explain/Ask may *read* Jira/GitHub. The routine's `ai` step toggle sits with
-    the other step toggles.
+    (0–500, default 40; hard cap across every AI kind; 0 disables), run timeout
+    (30–1800 s, default 300) and whether Explain/Ask may *read* Jira/GitHub. The routine's
+    `ai` step toggle sits with the other step toggles. Automatic reviews are not AI runs:
+    they have their own settings under Reviews and do not count against this cap.
+  - **Reviews**: which finding severities **Post comments** / **Post verdict** send to
+    GitHub: blockers, suggestions, nits, questions (all on by default) and praise (off by
+    default). A severity that is off stays in the review draft only. Applies on Save, to the
+    next plan; with every severity off, Post comments is refused and Post verdict posts the
+    verdict alone. *Review every line from impact* (1-5, default 4) and *Skim from impact*
+    (1-5, default 3) map a review's impact score to the attention Reviews suggests; a score
+    below both is marked *Post as is*.
+
+    The same tile holds the [automatic HSI reviews](#automatic-hsi-reviews) settings
+    (`reviews.auto_*`; they apply on Save, to the next scan or review):
+
+    | Setting | Key | Range / default | Meaning |
+    |---|---|---|---|
+    | Automatic HSI reviews | `auto_review` | on/off, default **off** | master switch for the scheduled scan; **Find HSI reviews** and **Review now** work even when off |
+    | HSI repos | `auto_repos` | 1–20 distinct `owner/repo`; default `Elmnt-Internal/ip.d2d.sw.fw`, `ip.pcie.sw.fw.ep`, `ip.se.sw.fw` | watched repos: an open, ready PR here starts a review |
+    | Reviews per run | `auto_max_per_run` | 1–10, default 2 | most reviews one scan may start |
+    | Reviews per day | `auto_max_per_day` | 0–100, default 12 | most automatic reviews started in a day; 0 starts none |
+    | Reviews at once | `auto_concurrency` | 1–4, default 2 | reviews in flight together, one review workspace each (also capped at the queue's workers minus two) |
+    | Ignore PRs older than | `auto_max_age_days` | 0–3650 days, default 30 | a feature whose PRs were all opened longer ago is left out unless it is already tracked; 0 = no limit |
+    | Ignore target branches | `auto_skip_bases` | up to 20 distinct branch names; default `a1_power_on_branch` | a feature with a PR that targets one is left out, tracked or not |
+    | Quiet period after a push | `auto_quiet_min` | 0–1440 min, default 20 | a PR's last commit, and the last comment that asks for a re-review, must be at least this old |
+    | Re-review on new commits | `auto_rereview` | on/off, default on | review again when a reviewed PR's head moves |
+    | Re-review on author comments | `auto_rereview_author` | on/off, default on | review again when the author commented or replied since the review |
+    | Re-review on reviews by others | `auto_rereview_others` | on/off, default **off** | review again when someone else reviewed or commented since the review |
+    | Review timeout | `auto_timeout_s` | 300–14400 s, default 2400 | a Claude run over it is stopped and counts as failed |
+    | Review model | `auto_model` | Claude model id or empty (default) | empty = the default model of `ai-run` |
+    | Attempts per head | `auto_max_attempts` | 1–5, default 2 | failed attempts at the same heads before the review is left to **Review now** |
+    | Learn from feedback | `auto_feedback_teach` | on/off, default on | when you send [feedback on a report](#feedback-on-the-report), the revising run also records its reusable lessons in the pr-review knowledge base (memoir) |
+    | Post comments automatically | `auto_post_comments` | on/off, default **off** | post the findings without a click, when the impact allows |
+    | Post verdict automatically | `auto_post_verdict` | on/off, default **off** | also post a non-approval verdict (comment / request changes); needs *Post comments automatically* |
+    | Post automatically up to impact | `auto_post_max_impact` | 1–5, default 2 | only reviews whose highest impact score is at most this are posted without a click |
+
+    Automatic posting never includes an approval, whatever the settings: approvals are
+    always posted by hand with **Post verdict**.
   - **Machines**: live-status targets (persistent ssh link), live update interval
     (5–300 s), and deadline-driven EC2 power checks:
     - scheduled checks on/off (default on)
@@ -78,6 +113,12 @@ Three tiles:
       `⊞ Console`. Each is `{name, layout: grid|rows|columns, panes:[≤16]}`, a pane being
       `{kind:"shell", target, session?}`, `{kind:"bmc", target}` or `{kind:"uart", target, console}`.
       At most 30 presets; names are distinct, 1–40 characters.
+  - **Maintenance** (applies on Save, no restart; read by `maintenance.py lock` on every
+    call): edit lock lease (5–480 min, default 45): a maintenance session's edit lock
+    without a heartbeat for this long is stale and the next session takes it over; edit
+    lock grace when the holder is gone (1–120 min, default 10, not above the lease): the
+    shorter limit that applies once the holding session's agent process no longer exists.
+    See [Operations](operations.md#edit-lock-maintenance-sessions).
   - **Notifications**: master switch, the four kinds (action queue, machine jobs, AI,
     machine reachability), nonterminal status updates (default on), and the Windows toast fallback.
   - **Automatic updates**: master switch, per-resource watch toggles, watcher,
@@ -91,6 +132,9 @@ Three tiles:
     (`1.5s`, `90s`, `2m`, `1m30s`, a bare number = seconds) from 1 s to 24 h, or `off`;
     stored as whole ms; invalid input is flagged and the saved value is kept
   - nav order and visibility
+  - **Reset layout (tiles, sidebar, column widths)** and **Reset table column widths**; the
+    second only drops the saved widths of the [table standard](#table-standard) and keeps
+    sort order and every other preference
 
   Settings itself can never be hidden. These preferences are per browser and never reach the server.
 
@@ -103,6 +147,36 @@ are rejected with a validation message. The portal converts valid input to ISO
 `yyyy-mm-dd` before calling owner APIs, and keeps ISO dates in payloads,
 storage, sorting and date-range comparisons. Generated log titles retain their
 existing `YYYY-MM-DD` form for compatibility; they are titles, not date fields.
+
+### Table standard
+
+Every table with a header row follows one standard, implemented once in
+`assets/portal.js` (`applyTableStandards`, `wireTableResize`). New tables get it
+without extra code.
+
+- **Sort.** Header click sorts by that column and toggles asc/desc. Renderers wire
+  it by calling `PortalTableUI.apply(scope)` after drawing rows. Selection/action
+  columns (`th-nosort`) are not sortable.
+- **Column width.** Every header cell has a grip on its right edge. Dragging it
+  changes only that column: the other columns keep their width and the table grows
+  or shrinks, scrolling sideways inside its own frame (`.tbl-frame`) once wider than
+  the page. A table never ends short of its frame; the last column takes the slack.
+  Minimum width is 32 px. Double-click on a grip restores that column's automatic
+  width. Dragging or double-clicking a grip never triggers a sort.
+- **Coverage.** A page-wide observer wires the grips of any table added to the page,
+  so a renderer needs no call for resizing. Excluded: tables inside rendered Markdown
+  or AI answers (`.md`, `.ai-answer`), tables marked `data-no-resize`, and single
+  header cells marked `data-no-resize`. A table without a `<thead>` row has no grips.
+- **Identity.** Each table needs a stable `data-table-key` (or an `id`); a test fails
+  on an unkeyed table. Widths are stored per column: by `data-col-key`/`data-bkey`
+  where the column has a name (so a width follows the column through reordering or
+  hiding), otherwise by position. `data-std-index` pins a position for tables with
+  user-selectable columns.
+- **Storage.** Widths and sort are per browser, in `localStorage`
+  `portal-table-std-v1` as `{<table key>: {widths: {<column>: px}, sort: {index, dir}}}`,
+  and never reach the server. Untouched columns store nothing and keep sizing
+  automatically. **Reset table column widths** in Settings clears all saved widths;
+  **Reset layout** clears them as well.
 
 ### Team section
 
@@ -270,8 +344,10 @@ planning dashboard or target-hit forecast.
 ### Action queue
 
 All progress-popup jobs use one durable resource-aware queue: workspace status
-checks, Sync, occupy/free, automatic review alignment, PR/review scans, machine
-activity refreshes and PLDM submissions. Up to three independent actions execute at once.
+checks, Sync, occupy/free, manual review alignment, PR/review scans, automatic reviews
+and their scan, review posts (`review-post`: one per review at a time, serialized with
+task-store updates), machine activity refreshes and PLDM submissions. Up to four
+independent actions execute at once.
 Actions sharing a workspace, remote machine or affected owner domain wait in
 submission order; unrelated actions can bypass them. Whole-workspace scans claim
 every selected workspace. Shared task-store updates and PR operations remain
@@ -305,24 +381,25 @@ approval) or **Stop** (running AI work), always behind a confirm, posting
 `POST /api/actions/<id>/cancel` (same-origin; 404 unknown, 409 already finished
 or not interruptible, 200 `{status, job}` with status `cancelled` or
 `cancelling`). A queued/approval job never starts; its owner record is closed
-(AI run marked "cancelled before it started", a review chat that never opened
-becomes `interrupted`). A running job is only interruptible at a copilot call
-(`ai`, `online-review`, and `review-chat` turns/previews/opens — never a
-`submit`, which posts to GitHub): the process is killed, the job carries
+(AI run marked "cancelled before it started", an automatic review recorded
+`skipped` "cancelled before it started"). A running job is only interruptible
+while it waits on a model run: an `ai` run (the copilot process is killed) and an
+`auto-review` (its Claude run is stopped; the review is recorded `skipped`
+"cancelled by you" and its workspace is still freed). The job carries
 `cancel_requested`, shows *cancelling*, then announces `cancelled`, not failure.
-Every other running kind (scans, workspace actions,
-alignment, PLDM, auto-review, machine refresh) returns 409 because stopping it
-mid-way could leave external state half-applied. AI budget is not refunded.
+Every other running kind (scans, workspace actions, alignment, PLDM, review
+posts, machine refresh) returns 409 because stopping it mid-way could leave
+external state half-applied. AI budget is not refunded.
 Pending jobs survive server restarts in the private portal queue database.
 Interrupted running jobs become explicit errors, never automatic retries.
 Check the external state before submitting an interrupted action again.
 AI kinds join the same queue: `ai` (Explain/Ask/brief) claims only its own
 run id, so AI calls run in parallel with everything else; `auto-review` claims
 `auto-review:<workspace id>` and *not* the workspace itself, because it submits
-its own occupy/free workspace actions and waits for them (claiming the
-workspace would deadlock on its own sub-jobs). `review-chat` claims
-`review-chat:<chat id>` (one turn at a time per chat); its `open` operation also
-claims `auto-review:<workspace id>`.
+its own sync/occupy/free workspace actions and waits for them (claiming the
+workspace would deadlock on its own sub-jobs). `auto-review-scan` claims
+`auto-review-scan` and `domain:tasks`: it tracks features and queues their
+reviews, and never touches a workspace.
 Inline actions outside the popup (including Team member operations, Jira scans
 and `/ci` posting) retain their existing behavior. Remote workspace actions
 also acquire the VM owner lock to exclude VM controls and watchdog probes.
@@ -332,13 +409,20 @@ also acquire the VM owner lock to exclude VM controls and watchdog probes.
 Workspaces use the [workspace-manager lifecycle](../../skills/workspace-manager/SKILL.md#local-and-remote-workspace-lifecycle):
 stable `WS-L-…` / `WS-R-…` IDs, machine badges, machine selection in Track
 workspace, per-card status refresh, freshness/errors, mirror source IDs and
-append-only action history. Tracking remote workspaces uses registered `mctl`
-targets; it never starts a VM. The top **Refresh** reloads saved workspace
+append-only action history. The portal runs on the personal VM, which is the
+main working machine: its own workspaces are the controller-side (`WS-L-…`)
+entries and are presented as **Main VM**, never "Local". Tracking workspaces on
+other machines uses registered `mctl` targets; it never starts a VM. A target
+bound to the portal's own instance (`home_targets` in the roster payload, e.g.
+`vm`) is not offered in Track workspace and `POST /api/ws-track` refuses it, so
+main-VM workspaces are never reached through an ssh round trip to itself. The
+top **Refresh** reloads saved workspace
 information from the owner database only; it never checks workspace directories,
-runs Git/status commands or connects to machines. The toolbar's **Check local
-status** checks all tracked local workspaces. **Check VM status** checks all
-tracked remote workspaces through their registered machine targets, without
-checking locals or starting machines. These labels stay fixed while running
+runs Git/status commands or connects to machines. The toolbar's **Check
+status** checks all tracked main-VM workspaces and never connects to other
+machines. **Check other machines** is shown only while a workspace on another
+machine is tracked; it checks those through their registered machine targets,
+without checking main-VM workspaces or starting machines. These labels stay fixed while running
 (the clicked button is disabled). Per-card checks remain scoped to that card.
 Live checks save owner readings and reload the display after completion; errors
 remain explicit rather than making an old reading look freshly verified.
@@ -350,11 +434,11 @@ mirrored; purpose is also locked while held or mirrored. Label, badge and group 
 a checkout, Sync or status check. Paths, machine targets, IDs, occupancy and
 live readings are not editable in this form. Static exports remain read-only.
 
-Every served local or remote card also has a compact **>_** terminal button
+Every served main-VM or remote card also has a compact **>_** terminal button
 and a launcher-choice menu. The server resolves the stable ID through the
 workspace owner; the browser cannot choose the path or target. A separate tmux
 session starts at that card's displayed root and survives closing the terminal;
-reattaching preserves the session's current directory. Local and remote hosts
+reattaching preserves the session's current directory. The main VM and remote hosts
 need tmux. A remote launch never starts or renews a VM, so a stopped VM fails
 explicitly and an existing lease may expire during the session. Read-only cards
 require a warning confirmation for either launcher: this is a workspace policy,
@@ -378,7 +462,7 @@ compatibility at execution and never accept client-supplied permissions.
 
 Build root and Mirror retain distinct names but share a policy. Review and
 Development slots may source delegated builds, not execute them. Automatic PLDM
-workspace selection and its explicit choices include only build-compatible local
+workspace selection and its explicit choices include only build-compatible main-VM
 baseline slots. Forced use cannot bypass dedication. Free retains purpose.
 Changing purpose requires a free, non-mirrored workspace, no running operation,
 no matching running/unverified delegated job, and, for portal edits, no conflicting
@@ -386,7 +470,7 @@ queued portal action. Queued actions revalidate assignment/selection on executio
 workspace is reclassified automatically. Generic remote commands are refused
 on dedicated destinations; the metadata is not an OS sandbox.
 Read-only cards show the actual deployed project and manifest revision from
-the latest local/remote status, separately from the configured repository
+the latest main-VM/remote status, separately from the configured repository
 baseline. They offer Sync but no occupancy or Free controls.
 
 **Stop tracking** opens a confirmation dialog with an unchecked **Override
@@ -417,9 +501,10 @@ changed/unknown manifests block the operation. `octl ws sync --no-plugins` may
 rebase local commits if remote history changes. Ignored files are not stashed.
 
 Workspace actions run as background `/api/align/<id>` jobs. Endpoints:
-`POST /api/ws-refresh` (local only), `POST /api/ws-check-vm` (remote only),
-`POST /api/ws-refresh/<slot>` (one local or remote),
-`POST /api/ws-sync/<slot>`, `POST /api/workspace/<slot>` (occupy/free),
+`POST /api/ws-refresh` (main-VM workspaces only), `POST /api/ws-check-vm` (other machines only),
+`POST /api/ws-refresh/<slot>` (one workspace, main VM or remote),
+`POST /api/ws-sync/<slot>`, `POST /api/workspace/<slot>` (occupy/free; an occupy may
+carry `"sync": true` to sync the free workspace before it is held),
 `GET /api/workspaces` (cached), `GET /api/workspace-log/<slot>` (cached history).
 Roster payloads include `id`, `target`, `location`, `status` and registered
 `targets`. Re-read data after job completion; accepting a job is not success.
@@ -451,46 +536,156 @@ operation. The hold or mirror clears only after return, sync, and verification
 succeed; a partial failure reports saved stashes for recovery.
 
 The section badge counts are *attention* counts, not totals: **Overview** shows the number of
-visible Live pulse cards whose tone is bad, **Tasks** shows active tasks, **Workspaces** shows occupied
+visible Live pulse cards whose tone is bad, **Tasks** shows active tasks (reviews excluded),
+**Reviews** shows open reviews waiting on me (pending, re-review or in progress), **Workspaces** shows occupied
 slots, **Bugs** shows open bugs that
 are stalled, untriaged, or unassigned, **PRs** shows features with at least one blocked PR,
 **Machines** shows jobs running right now, and
 **RAID** shows open rows at Red or Orange.
 
 Each section keeps its own filters, sort and expandable detail rows, plus tabs where applicable.
-All table-based views follow one portal standard: header click sorts by that
-column (toggle asc/desc) and header-edge drag resizes column width. Width/sort
-preferences are remembered per table in browser local storage. Selection/action
-columns are not sortable.
+All table-based views follow one portal standard, the [table standard](#table-standard):
+header click sorts by that column (toggle asc/desc) and header-edge drag resizes the
+column. Selection/action columns are not sortable.
 **Tasks** is one unified table with no category tabs: use the multi-select **Category** filter
 to narrow it, and **Columns** to choose visible fields without category-specific layout resets.
 Task rows are lean single-line rows: the default-on columns are ID, Title, Category, Priority,
 Status and Age; Est, Jira and Worked are off by default but remain available through **Columns**.
 The title carries an expand caret (▸/▾, `aria-expanded`), and the expanded detail keeps the
 essentials in front — description (or the derived feature line when none exists), metadata
-including the hidden-column values (Jira link, Est, WS, Worked), and the PR list for review
-tasks — while **Notes (n)** and **Edit task** fold into collapsed disclosures (the editor
-disclosure only when served).
-Review status and author filters remain available in this view; **Scan reviews** is available
-when served and requires selected review tasks. Selecting a single category adds its specialised
-summary cards. Done/cancelled tasks remain hidden by default; its **Open only** checkbox controls
-that filter.
+including the hidden-column values (Jira link, Est, WS, Worked) — while **Notes (n)** and
+**Edit task** fold into collapsed disclosures (the editor disclosure only when served).
+Code-review records are not listed in Tasks: they have no rows, filters, columns, summary cards or
+scan button here, and `code-review` is not a Category choice. They live in **Reviews** (below).
+Selecting a single category adds its specialised summary cards. Done/cancelled tasks remain hidden
+by default; its **Open only** checkbox controls that filter.
 The Tasks table has row checkboxes plus **Select visible** and **Deselect**. Selection contains
 only currently filtered rows and hidden rows are pruned when filters change. **Edit selected**
 previews the affected tasks and can apply any combination of status, priority, category,
 complexity or estimated hours through one revision-checked task-owner transaction. Category
 changes cannot convert tasks to or from code-review; a terminal status change is rejected if a
-selected task still holds a workspace. Workspace assignment, manual review status, titles and
-notes remain per-task operations. **Scan selected reviews** probes unresolved PRs belonging only
-to selected active code-review tasks; it is disabled when no selected row qualifies and never
-scans unselected tasks. A completed scan clears the selection because review/task revisions may
-have changed. Static exports remain read-only.
+selected task still holds a workspace. Workspace assignment, titles and notes remain per-task
+operations. Static exports remain read-only.
+
+**Reviews** tracks feature reviews: one row per code-review record (a feature and all of its PRs),
+read from the same task-owner payload as Tasks (`/api/tasks`, `category == "code-review"`); the
+records, their T-ids, PR entries, drafts and history stay owned by `task-manager`. Columns are ID,
+Feature, PRs (links), Author, State, Impact, Verdict, Review, Jira, Added, Age and a last, unnamed
+column with the row's **⋯** actions menu. Every header carries a `data-col-key`, so a saved column
+width stays with its column when columns are added. Widths and the sort a browser saved while the
+table had nine unnamed columns are carried over to the same columns once, on load
+(`tableStdRename`; the preference is then marked `named`). **State** is the consolidated review
+status of an open record (pending, waiting-for-re-review, in-progress, commented,
+changes-requested, waiting-for-author, approved, merged) or the record status once it is
+done/cancelled; rows are ordered by that attention order, newest first within a state, and the
+header-click sort of the table standard applies. **Review** shows the day the newest registered
+review report was written, as a link to it (`/review-drafts/<task>/<draft>`, served only; a static
+export shows the day as text), a **pass N** badge from the second [review pass](#review-passes) on
+(tooltip: which pass of how many, its kind and why it ran) and, when the report has a findings
+file, the finding counts per severity; a review without a report shows `—`. It sorts by when the
+report was written. **Verdict** shows what the newest pass recommends (one badge per distinct
+verdict of its PRs) and below it what GitHub got: `✓ posted …` when that pass was posted,
+`on GitHub: … · pass N` when only an earlier pass was posted (the newest still waits), else
+*not posted*. It sorts by severity (request-changes, comment, approve, none); a review without a
+findings file shows `—`. **Added** is the day the review record was created and sorts by date;
+**Age** is the days since then. **Impact** is the review's own assessment of how much the
+change can affect overall project functionality: a score 1-5 (None, Low, Moderate, High, Critical)
+with a one-line reason per PR, written by `pr-review` into the findings file (rubric in its
+SKILL.md) and carried on the registered draft as `findings.impact`. The row shows the highest
+score of the newest draft's PRs and the attention it suggests: **Review every line** (score at or
+above Settings › Reviews *Review every line from impact*, default 4), **Skim** (at or above *Skim
+from impact*, default 3) or **Post as is** (below); a review without a findings file shows `—`
+(*Not assessed*). The per-PR scores and reasons are in the cell tooltip and in the expanded
+detail, the column sorts by score, and the post dialog repeats the score with the suggested
+attention. The score is advice only: it does not block or trigger a post. Filters: search
+(feature, PR, repo, author, Jira, notes), multi-select State, Impact (by suggested attention),
+Author and Repo, **Hide done/cancelled** (on by default), **Has review
+draft** and **Changed since review**. Summary cards count open reviews, those waiting on me, awaiting re-review, waiting on the
+author, approved, with a draft, and open PRs. The feature title expands the same detail as a task
+(PR list with per-PR state, drafts, notes) with an **Edit review** disclosure limited to status,
+priority, workspace, manual review status and a note. **Scan open reviews** (served only) probes
+the unresolved PRs of the listed open reviews through `POST /api/review-scan`; it is disabled when
+no listed review has an unresolved PR.
+
+**Changed since review.** For every open PR that was reviewed (a registered draft covers it, else
+a review posted from the portal), the task owner keeps `updates` on the PR entry: what happened
+on GitHub after that review. Three kinds: *code* (the head is no longer the reviewed one),
+*others* (reviews and conversation comments by other people) and *author* (comments by the PR
+author, including replies in review threads). My own reviews and comments and those of bots do
+not count. The record holds who and when only (`rtl_pr_guard.discussion_times`: logins, review
+states and times; never a body, a path or a diff hunk, so it is safe for RTL PRs). It is
+refreshed by **Scan open reviews** (the result line adds "N updated since the review" and lists a
+PR only when its updates changed) and by the automatic scan, and it starts again from zero when a
+new report of the PR is registered. A row with updates shows **● changed** beside its state
+(tooltip: per PR, what changed), the expanded detail lists them under *Since your review*, and
+the **Changed since review** chip filters on them. What a change triggers is a Settings choice,
+see [Automatic HSI reviews](#automatic-hsi-reviews). Beside it, **✦ Find HSI reviews** (served only) looks for
+open, ready HSI PRs and queues their reviews, and the expanded detail offers **✦ Review now**
+(**↻ Re-review now** once a draft exists), the state of the last automatic review and the related
+PRs that were not reviewed: see [Automatic HSI reviews](#automatic-hsi-reviews).
+
+**Actions menu.** Each row has one **⋯** button (*Actions*, as on the VM cards; served only, the
+cell is empty in a static export) instead of a button per action. It opens a menu under the button (above it when there is
+no room below), built by the portal's shared pop-up menu (`menuOpen`, also behind the terminal
+"open in" menu): appended to `<body>` so the table cannot clip it, arrow keys move between the
+enabled items, and it closes on a choice, Escape, Tab, a click outside or a second click on the
+button. The menu always lists the same actions; one that cannot run is disabled and its tooltip
+says why (no review written yet, no findings file, the review is closed, a review is already
+queued or running, the review is held by hand):
+
+- **View review** opens the newest report in a new tab.
+- **Post comments…** and **Post verdict…** open the posting dialog described below.
+- **↻ Re-review now** (**✦ Review now** before the first report) asks for a review pass, with the
+  same confirmation as the button in the expanded detail.
+- **✎ Give feedback…** expands the row and puts the caret in its
+  [feedback box](#feedback-on-the-report).
+- **⌂ Take on by hand…** expands the row and focuses the
+  [workspace picker](#taking-a-review-on-by-hand); while the review is held by hand it reads
+  **⌂ Manual review in <workspace>…** and focuses **Free workspace**.
+
+Nothing in the menu acts by itself beyond that: posting still goes through its dialog, a review
+through its confirmation, and feedback and a take-on through their own controls in the detail.
+
+**Posting a review.** When the newest draft was registered with a findings file (pr-review writes
+`<report>.findings.json` beside the report; `tm.py review-draft` records its counts and
+recommended verdicts on the draft as `findings`), it can be posted from the row's Actions menu
+(served only):
+
+- **Post comments…** posts the findings not posted yet as one comment-only GitHub review per PR.
+- **Post verdict…** posts a verdict per PR (approve / comment / request-changes / skip this PR,
+  preselected to the draft's recommendation); findings not posted yet go with it.
+
+Both open a confirmation dialog first. It asks `POST /api/reviews/post-plan`
+(`{task_id, draft_id, mode: "comments"|"verdict", events?: {pr_url: verdict|"skip"}}`), which only
+reads GitHub, and lists per PR what would be posted inline, what goes into the review body (a
+finding whose line is not part of the diff), thread replies, what was already posted, what Settings
+leave out, and what stops the post. Nothing is posted until the dialog's **Post to N PR(s)** is
+pressed. A PR whose head moved since the review is marked, and pressing Post then raises a second
+"are you sure" confirmation; declining posts nothing. `POST /api/reviews/post` takes the same
+fields plus `expect` (`{pr_url: head}` as shown in the plan, required) and `allow_stale` (set only
+by that second confirmation) and queues a `review-post` action. A head that moves between the
+dialog and the post is refused.
+
+The portal never builds a GitHub review itself: plan and post are pr-review's
+`scripts/review_post.py` (imported in-process), the only code that posts a review. It refuses a PR
+that is not classified as software from source-free metadata, is not open, or holds a pending
+review of mine, never posts a finding twice (`<report>.posted.json`), and saves the posted set as
+a `-submitted-` Markdown file beside the report. The action then records the post through
+`tm.record_review_post`: the draft gets a `posts` entry, the PR entry gets `my_review` (my last
+event, time, link, head) and its review status follows the verdict (a plain comment never
+downgrades an earlier verdict), and the record's status follows the usual consolidation. Buttons
+are disabled, with the reason as tooltip, for a draft without a findings file (older drafts:
+view only) and for a closed review. Both endpoints accept same-origin browser requests only.
+Approvals are never posted automatically; comments and non-approval verdicts are, only when
+the [automatic posting](#automatic-hsi-reviews) settings allow it.
 Status-bearing tables expose an independent **Open only** checkbox: outgoing PRs exclude merged
 and closed PR rows, member tasks exclude done and cancelled assignments, phenomena exclude
 closed/not-a-bug/not-ours/merged records, RAID excludes closed rows, and Machine job history shows
 only running jobs. Bugs already have an **Open only** filter. Each view preserves its existing
 default visibility; workspaces are an occupancy roster rather than a completed/closed record list
-and do not get this lifecycle filter. The existing `#work` and `#task/<id>` links still work.
+and do not get this lifecycle filter. The existing `#work` and `#task/<id>` links still work;
+`#review/<id>` opens a review in Reviews, and a `#task/<id>` link (or any `goItem` jump) that names
+a code-review record is redirected there.
 **Every filter dropdown is multi-select** (Tasks, PRs, Bugs, Phenomena, machine target): tick any
 number of values; a row passes when it matches **any** ticked value of that dropdown (OR within a
 field, AND across fields), and an empty dropdown means *All*. This is a **portal design
@@ -520,7 +715,7 @@ Pulse cards (ids in `PortalPulse.CARD_IDS`):
 | **Tasks** | open tasks, excluding code reviews | in progress, blocked, overdue, due ≤ 7 days, WIP without a workspace | bad on overdue, warn on blocked |
 | **Bugs** | open mirrored bugs | need attention, untriaged, new, open phenomena, escaped/regressed phenomena | bad on an alarm phenomenon or >25% needing attention, warn on any attention |
 | **My PRs** | features in flight | CI failing, needs rebase, approved-not-landed, idle 7d+, not PLDM-tested, hygiene score | bad on CI failing, warn on the other rules |
-| **Reviews on me** | reviews waiting on me | in queue, waiting on author, past 3-day turnaround | bad past turnaround, warn while any wait |
+| **Reviews on me** (opens **Reviews**) | reviews waiting on me | in queue, waiting on author, past 3-day turnaround | bad past turnaround, warn while any wait |
 | **Workspaces** | slots in use / total | free, with dirty repos, free but off baseline, not checked 26h+ | warn on dirty or stray |
 | **Machines** | jobs running now | passed 24h, failed 24h, stale, machines unreachable | warn on any failure, stale job or unreachable machine |
 | **RAID** | open rows | red/orange, overdue, risks | bad on red/orange, warn on overdue |
@@ -629,7 +824,7 @@ Server endpoints added for this section: `GET /api/bugs` (full payload), `GET /a
 ### PRs section
 
 Mirrors the [`pr-monitor`](../../skills/pr-monitor/SKILL.md) memoir — the feature PRs *I* have out, as
-opposed to the incoming review queue that lives under Tasks.
+opposed to the incoming review queue that lives under Reviews.
 
 - A KPI band (blocked features, CI failing, needs rebase, changes requested, approved,
   merge queue, merged) over a compact **feature table**. Each feature is a collapsible summary
@@ -1156,117 +1351,256 @@ checks, run URLs, siblings) plus recent sightings for those repos.
   A missing line or a failed note/sighting is kept as `note_error` and never fails
   the run.
 
-### AI review (draft / re-review / interactive)
+### Automatic HSI reviews
 
-An open code-review task with open PRs shows the AI review buttons **only in its
-expanded detail** (Pull Requests heading; served portal, AI enabled):
+The portal finds open, ready HSI PRs, bundles each feature delivery into one review
+and has Claude review it with the [`pr-review`](../../skills/pr-review/SKILL.md#automatic-reviews)
+skill in a prepared review workspace. The result is a registered review draft with a
+findings file, viewed and posted from **Reviews** like any other. Settings are the
+`reviews.auto_*` keys ([Settings](#settings-section)); the master switch and automatic
+posting ship off. These runs use Claude through `~/bin/ai-run`, not the Copilot AI
+profiles above, and do not count against the AI daily cap.
 
-- **✦ Create review draft** only while the task has no review draft, and **↻ Re-review**
-  only once it has one;
-- **🌐 Online review** (**🌐 Online re-review** once a draft exists);
-- **✦ Interactive review**, which becomes **✦ Resume interactive review** while a chat
-  for the task is open.
+**Entry points** (same-origin browser requests only; an `Origin` that is not the
+portal's own gets 403):
 
-The collapsed row carries no buttons, only a non-clickable marker: **✦ AI review open**
-while an interactive chat is open, else **✦ AI review running** while an `auto-review` or
-`online-review` action for the task is queued/running (read from the action queue; rows
-re-render when that set changes).
+- `POST /api/reviews/auto-run {manual?: bool, dry_run?: bool}` queues the scan
+  (`auto-review-scan`, titled "Find HSI reviews") and returns `{ok, align_job}`. With the
+  master switch off and neither flag set it returns `{ok, skipped: "automatic reviews
+  are off in Settings › Reviews"}`. A scan already queued or running is returned instead
+  of a second one. Non-boolean flags get 400. Callers: the **✦ Find HSI reviews** button
+  in Reviews (asks first, sends `manual: true`) and `review_auto.py`, the command of the
+  "Automatic HSI reviews" automation ([operations](operations.md#automatic-hsi-reviews)).
+- `POST /api/reviews/auto-review {task_id}` (`T-<n>`) queues one review of a tracked,
+  open review with open PRs and returns `{ok, job, workspace, slot, manifest}`; 404 for an
+  unknown review, 400 with the reason when it cannot start (closed, no open PRs, already
+  queued, no fitting or free workspace). Caller: **✦ Review now** / **↻ Re-review now**
+  in the review's expanded detail. It ignores the master switch and the per-run, per-day
+  and attempt limits (its start still counts toward the day's total).
 
-At most one AI review (queued draft run, online run or open chat) per task.
+**Scan** (`auto-review-scan`; GitHub metadata reads through `gh api graphql` only, never
+a diff, patch or review thread):
 
-**Online review** (`POST /api/ai/auto-review {task_id, mode, online: true}`) needs no
-workspace and so runs even while every review workspace is busy. It requires AI enabled
-and Settings > AI "Jira/GitHub reads". At click time a PR whose repo name is RTL
-(`rtl_pr_guard.is_rtl_repo`) is refused. The queued `online-review` action (resource
-`online-review:<task>`):
+1. *Reconcile* reviews left in flight by a restart (below). Skipped in a dry run.
+2. *Discover* (`review_auto.discover`): the open, non-draft PRs of `auto_repos` that are
+   not mine and not a bot's. Each becomes a feature bundled with the PRs delivered with
+   it: the same Jira key in the title, the same author and (non-generic) branch in
+   another repo, a PR its description names on a dependency line, or another PR of the
+   same author it mentions. One PR per repo per review: several open PRs of one feature
+   in a watched repo become one feature each, and in a sibling repo they are only listed.
+3. *Left out* (`review_auto.ignored`): a feature with a PR that targets a branch in
+   `auto_skip_bases`, and a feature that is not tracked yet whose PRs were all opened
+   more than `auto_max_age_days` ago. They get no row; the result line counts them
+   ("N opened more than 30 days ago left out · N on a1_power_on_branch left out").
+4. *Pending* (`review_auto.pending`), per feature: skipped silently when the review is
+   closed, already queued or running, or its heads were all reviewed and nothing that
+   Settings count happened since; skipped when new commits arrived and `auto_rereview` is
+   off; left to **Review now** when it was skipped, or failed `auto_max_attempts` times,
+   at the same heads; *waiting* while a PR's last commit, or the comment that asks for the
+   re-review, is younger than `auto_quiet_min`. For a reviewed feature the scan first
+   brings the PRs' `updates` up to date (`tm.refresh_review_updates`, only for a PR whose
+   GitHub `updatedAt` is newer than the last look; never in a dry run, which reads the
+   stored record).
+5. *Limits*: `auto_max_per_run`, `auto_max_per_day` (counted from the reviews started
+   today) and the reviews in flight against `auto_concurrency`, itself capped at the
+   queue's workers minus two so scans and workspace actions keep a worker. Features over
+   a limit are listed as *later*.
+6. *RTL gate* (`review_auto.classify` with `rtl_pr_guard.classify_pr_details`, source-free
+   metadata; unknown counts as RTL): only PRs classified as software are reviewed, each
+   pinned to the head SHA the classification read. Any other PR, and every draft, own or
+   bot PR and crowded sibling, is recorded on the review as a related PR and is never
+   fetched or reviewed. When a watched-repo PR is not software the review is tracked and
+   recorded `skipped` ("... review it through Neo").
+7. *Track* through `tm.ensure_feature_review` (one code-review record per feature,
+   `source: auto-hsi`, with `related_prs`), then queue the review as below.
 
-1. classifies every open PR with `rtl_pr_guard.classify_pr_details` and refuses unless
-   all are `software` (RTL and unknown alike), pinning each verified head SHA;
-2. re-review only: when every PR head equals the latest task draft's reviewed head it
-   finishes "draft unchanged" without running AI;
-3. runs Copilot with the **review-online profile**: `/pr-review` remote mode, shell
-   denied, GitHub MCP + Atlassian reads only, cwd = the drafts directory, which is the
-   only writable place (`write(<drafts>/**)`; the cwd is implicitly writable, so it must
-   be the drafts dir). `--add-dir` opens `~/.copilot/skills` and the private pr-review
-   directory (memoir) read-only. The prompt reviews all PRs as **one feature set**:
-   DEPENDS_ON graph and merge order, cross-PR API/consumer and Kconfig/DTS/CMake
-   consistency, then each PR; one report `T-NNN-<slug>-<stamp>.md` with a Feature
-   overview section first. Timeout `review_timeout_s`; daily cap applies;
-4. the AI ends with `PORTAL-REVIEW: {"report", "siblings"}` (hidden from displayed
-   answers). The **portal** registers the report via `tm.attach_review_draft` with the
-   pinned heads — only a `T-NNN-*.md` file directly in the drafts directory that was
-   created or rewritten during this run (snapshot comparison; falls back to the newest
-   such file); a re-review answering `PORTAL-RESULT: no-change` registers nothing;
-5. adds a task note naming the report; sibling PRs the AI found that are not on the task
-   are **proposed** in that note and kept as `proposed_prs` on the run (task-manager has
-   no add-PR-to-task API, so nothing is added); PRs whose head moved during the review are
-   flagged (`moved_prs`) with a re-review recommendation. Nothing is ever posted.
+Scan rows read *queued*, *would review* (dry run), *waiting*, *later*, *skipped*,
+*blocked* or *error*. A dry run changes nothing: no review is tracked, no workspace is
+touched, nothing is queued.
 
-**Draft runs** (`POST /api/ai/auto-review {task_id, mode: create|rereview}`) queue an
-`auto-review` action (title "AI review draft"):
+**Workspace choice** (`pick_review_workspace`). The manifest a review needs is the PRs'
+common base branch as revision and the `<name>` of any `project.<name>.*` repo as
+project (none = any project); PRs spanning several projects or base branches cannot
+share a workspace. Only local workspaces with purpose `review` whose *deployed*
+manifest (`.repo/metadata.json`, not the tracked label) matches are used, and only free
+ones, because the review syncs the workspace and that discards local work:
 
-1. derives the required manifest at click time: **revision** = the open PRs' common base
-   branch (`gh pr view`), **project** = the `<name>` of any `project.<name>.*` PR repo
-   (none for project-neutral `ip.*` repos = any project). Mixed bases or projects are
-   refused;
-2. picks a workspace whose **deployed** manifest matches — the project and
-   `manifest_revision` in its `.repo/metadata.json` (`wm.deployed_manifest`), not the
-   tracked `rev` label: the review-purpose workspace the task already holds, else the
-   first free local workspace with purpose `review` that matches, skipping occupied or
-   mismatched ones. Nothing else is borrowed; when none fits the 400 lists why each
-   review workspace was skipped. The deployed manifest is re-checked when the job
-   runs, before occupying;
-3. occupies the workspace for the task through the normal occupy/align action (unless
-   already held) and waits for it;
-4. runs Copilot in the workspace with the **review profile** — `/pr-review local
-   draft-only` (create) or `/pr-review local re-review draft-only` (re-review): shell/write
-   allowed, but `git push/reset/clean/stash`, `gh pr
-   comment/review/merge/edit/close/create/ready/reopen`, `gh api`, `wip`, `rm`, `sudo`,
-   the GitHub write server and Atlassian writes are denied. Custom instructions and
-   skills load. Timeout from Settings (default 40 min);
-5. requires a new/updated draft registered through `tm.py review-draft` and appends the
-   task note "initial auto review draft done (…)" or "AI re-review draft done (…)". A
-   re-review that finds no new commits answers `PORTAL-RESULT: no-change` and counts as
-   done with the draft unchanged;
-6. frees the workspace if this run occupied it (a failed release is reported, not hidden).
+- a fitting, free workspace is used;
+- fitting workspaces that are all occupied or already promised to another review of the
+  same scan: the feature *waits* for a later scan and nothing is recorded (**Review now**
+  answers 400 with the list);
+- no review workspace fits: the review is recorded `skipped` with the reason per
+  workspace;
+- a workspace the review already holds because it was
+  [taken on by hand](#taking-a-review-on-by-hand) is never synced away: the feature
+  *waits* like a busy one, nothing is recorded, and the scan reviews it once the
+  workspace is freed (**Review now** is disabled meanwhile and answers 400); one left
+  held by an interrupted automatic review of the same record is reused.
 
-Draft runs post nothing to GitHub.
+**Review** (`auto-review`, titled `Review|Re-review T-<n> · <workspace>`, six steps
+shown in Actions; the record's `auto_review` goes `queued` → `running` → `done`,
+`failed` or `skipped`, with the detail, pinned heads, attempt count, run name and slot):
 
-**Interactive review** (`POST /api/ai/review-chat {task_id}`) is a server-side
-`/pr-review local` conversation in a review workspace, shown in a right-side panel and
-detachable with **⧉** into `/ai-chat?chat=<id>`. The chat record lives in
-`state/ai/chats/rc-*.json`; each message is one queued `review-chat` action that resumes
-the same Copilot session.
+1. **Sync** the workspace to the latest revision (a queued workspace action), then
+   re-check its deployed manifest.
+2. **Occupy** it for the review with `"align": false`, so the manual-review alignment
+   does not run.
+3. **Check out** every PR at its pinned head: `git fetch origin +refs/pull/<n>/head`
+   (falling back to the SHA), then `git checkout --force -B <branch> <sha>`, verified
+   against `HEAD`. The local branch carries the PR's real branch name, or
+   `review/pr-<n>` when that name is empty, invalid or equals the revision, base, `main`
+   or `master`. A PR repo the workspace does not deploy fails the review.
+4. **Review**: `ai-run start -n hsi-review-<task>_<stamp> -C <workspace> -m dontAsk
+   -f <prompt> --deny <list>` (plus `--model` when `auto_model` is set). The prompt
+   names the PRs, their paths, local branches and pinned heads and the related PRs, and
+   points at the skill's *Automatic reviews* section. The deny list blocks `git push`,
+   `gh pr review|comment|merge|edit|close|create|ready|reopen`, `gh issue`, `gh release`,
+   `gh repo`, `gh workflow`, `gh api` with `-X`, `--method`, `--input` or a GraphQL
+   mutation, `wip`, `sudo` and `review_post.py post`. The run is polled until it ends,
+   and is stopped at `auto_timeout_s` or on cancel.
+5. **Verify** the registration: a draft registered during the run whose heads equal the
+   pinned heads. A report written but not registered is registered by the portal through
+   `tm.attach_review_draft`; a draft at other heads, or no report, fails the review
+   (the reason, the run's `BLOCKED.md` text and `see: ai-run log <name>`).
+6. **Free** the workspace (queued workspace action), on success, failure and cancel
+   alike. If the release fails the slot stays recorded on `auto_review.slot` and the
+   detail says to free it in Workspaces.
 
-- **open**: picks and checks the workspace exactly like a draft run, occupies it, then
-  starts pr-review in walkthrough style (summary, then findings one at a time; the draft
-  is kept up to date). A failed start ends the chat and frees the workspace.
-- **turn** (`…/<id>/turn {message}`): one user message (≤ 8000 chars), review profile,
-  nothing posted. One turn at a time; a busy chat refuses new messages.
-- **Submit** is two steps. `…/<id>/preview` asks for exactly what would be posted,
-  without posting it. The panel shows **Confirm & post** only while that preview is the
-  latest turn. `…/<id>/submit {preview_run}` then posts that confirmed preview with the
-  **review-submit profile**:
-  - `gh pr review` and `gh pr comment` are allowed, as are the GitHub MCP review tools;
-  - merge/edit/close, `gh api`, the GitHub MCP non-review write tools, pushes and
-    destructive git stay denied.
+The outcome is recorded with `tm.set_auto_review` and as a task note
+("automatic review: ..."). The action ends `done`, `error` (failed) or `cancelled`
+(skipped).
 
-  Submitting records a task note.
-- **End** (`…/<id>/end {free}`): ends the chat and, by default, releases the workspace
-  it occupied. The draft and the task note remain.
-- **Idle**: a chat idle for 24 h is ended and its workspace released, keeping the draft.
-- **Restart**: chats survive a portal restart. Chat jobs that were still queued resume with
-  the action queue. A turn cut off mid-answer is marked failed ("send the message again"),
-  and the chat stays open on its session. A start cut off mid-run becomes `interrupted`:
-  the workspace stays with the task (an occupy that had already happened is recorded) and
-  the panel offers **Retry start** (`…/<id>/retry`, which re-runs open without
-  re-occupying) or **End review**. Nothing is replayed automatically, and the 24 h idle
-  release still applies.
-- **Budget**: each message, preview, submit or start retry reserves against the separate interactive
-  daily cap, not the general one.
-- `GET /api/ai/review-chats?task=&open=1` lists chats; `GET /api/ai/review-chat/<id>`
-  returns the chat with its turns, busy state and usage. Deep link `#review-chat/<id>`.
-  A finished chat message is silent; start, submit, end and errors notify.
+**Re-review.** When a reviewed PR's head moves and `auto_rereview` is on, the next scan
+queues the review again at the new heads; the skill then reports only what changed
+since the reviewed heads. A review whose heads are unchanged is repeated only for what
+was said since (see *Changed since review* in the Reviews section): a comment or thread
+reply by the author when `auto_rereview_author` is on, a review or comment by someone
+else when `auto_rereview_others` is on. The scan row names the reason, and the prompt
+tells the run what GitHub shows since the last report ("bob approved · 1 author
+comment(s)") and asks it to read those reviews and replies, say what they change and
+answer a reply that needs one, without repeating another reviewer's point. The new
+report becomes the baseline, so the same comment never starts a second re-review; a
+re-review that fails `auto_max_attempts` times or is skipped at the same heads is left
+to **Review now**.
+[Feedback](#feedback-on-the-report) that waits on a reviewed feature is a reason of its
+own ("your feedback on the report"), whatever the re-review switches say.
+
+**Automatic posting** (`auto_post_requests`), after a successful review that has a
+findings file and only when the workspace was released:
+
+- nothing is posted unless `auto_post_comments` is on, every PR has an impact score and
+  the highest is at most `auto_post_max_impact`;
+- with `auto_post_verdict` on, a PR whose recommended verdict is comment or
+  request-changes gets that verdict (with its findings); a PR recommended for approval
+  is skipped in that pass and gets only its comments;
+- otherwise findings of the severities enabled under Settings › Reviews are posted as
+  comment-only reviews;
+- an approval is never posted automatically; a guard refuses any request carrying one.
+
+Posts go through the same `review-post` action as the buttons, with the reviewed heads
+as `expect`, so a head that moved since the review blocks the post.
+
+**Cancel** ([Action queue](#action-queue)). A queued review is recorded `skipped`
+"cancelled before it started". A running one is interruptible: the Claude run is
+stopped, the review is recorded `skipped` "cancelled by you" and the workspace is
+freed. A cancelled review is not retried at the same heads; use **Review now**.
+
+**Restart** (`reconcile_auto_reviews`, at portal start and at every scan that is not a
+dry run). A review recorded queued or running that no live action carries is settled:
+its detached Claude run is stopped, a workspace it still holds is queued to be freed,
+and it is recorded `failed` "interrupted by a portal restart", so a later scan may
+retry it within `auto_max_attempts`.
+
+**In Reviews.** A collapsed row shows a marker for a review that is queued, reviewing,
+failed or skipped. The expanded detail shows an **Automatic review** line (state,
+detail, time, attempts after a failure), the **Review now** button and **Related PRs
+(not reviewed)** with each PR's kind (RTL, not classified, draft, software) and the
+reason it is listed. Manual workspace assignment never starts a review.
+
+#### Taking a review on by hand
+
+Every open review can be reviewed by hand, whatever its automatic review did (never
+ran, reviewed, failed, skipped) and whether or not automatic reviews are switched on.
+The expanded detail carries a **Manual review** line above the automatic one:
+
+- **Free review:** a picker of the free workspaces whose purpose allows reviews, a
+  **sync first** box (on by default) and **⌂ Take on by hand**. After a confirmation it
+  posts `{"action": "occupy", "type": "task", "task_id", "sync"}` to
+  `POST /api/workspace/<slot>`: the workspace is synced when asked (a workspace with
+  local work that would need an approval fails the job instead), occupied by the review
+  and its PR branches are checked out by the
+  [manual-review alignment](#manual-review-alignment-on-workspace-assignment). No AI
+  runs and nothing is posted. The button is disabled while no such workspace is free.
+- **Held by hand:** the workspace and **Free workspace**, the same guarded free as in
+  Workspaces. The collapsed row shows a `⌂ <workspace>` marker.
+- **Held by its own automatic review:** the workspace, "held by the automatic review",
+  and no control.
+
+The two never cross: while an automatic review of the record is queued or running, a
+manual occupy of that record and a `workspace` edit of it (Edit review, `/api/task/<id>`)
+answer 400 "stop it in Actions or wait for it"; while the review is held by hand,
+automatic reviews of it wait (see workspace choice above). Review workspaces are shared
+with automatic reviews, so a review held by hand leaves one fewer for them.
+
+#### Feedback on the report
+
+The report of an open review takes quick feedback in plain words ("finding 2 is wrong,
+the caller holds the lock", "too many style nits", "you missed the error path"). The
+feedback **revises the report** in another pr-review run and **teaches the reviewer**.
+
+- **Where.** The expanded review on the Reviews page carries a **Feedback on the report**
+  box below the report: the feedback still waiting (each with ✕ to withdraw it), a text
+  box (4000 characters) and **↻ Revise with feedback**; applied feedback is kept under
+  **Applied feedback (n)** with what it taught. The collapsed row shows `✎ feedback`
+  while feedback waits. The report page (`/review-drafts/<task-id>/<id>`) of the newest
+  report ends with the same box as a plain form (the page runs no scripts); an earlier
+  report links to the newest one instead, a closed review takes no feedback.
+- **Record.** The task owner keeps the feedback on the review (`review_feedback`, via
+  `tm.add_review_feedback` / `drop_review_feedback` / `settle_review_feedback`): text,
+  time, the report it was written on, `pending` or `applied`, and once applied the
+  revised report and the lessons. The portal holds no copy of its own.
+- **Run.** Sending saves the feedback and starts a review of the feature exactly as
+  **Review now** does (free review workspace, synced to latest main, heads pinned;
+  queued as **Revise T-n · workspace** in Actions). When no review can start now (no
+  free review workspace, the review is held by hand, a review of it is already queued or
+  running, its PRs cannot be read) the feedback **stays saved**, the answer says why, and the
+  button reads **Save feedback** where that is known beforehand. Waiting feedback is
+  applied by the next review of the feature: the button again (empty text = apply what
+  waits), **Review now**, or the scan, which treats waiting feedback as a reason to
+  review whatever the re-review switches say (never while a review is in flight, never
+  past `auto_max_attempts` failures at the same heads, and only with automatic reviews
+  switched on).
+- **Prompt.** The run is given the earlier report and the feedback, quoted. The feedback
+  outranks the earlier report but not the code. The new report starts with what changed
+  because of the feedback; findings not yet posted are carried into the new findings
+  file (kept, corrected or dropped), findings already posted are never repeated, and a
+  posted finding the feedback proves wrong gets a follow-up reply (`reply_to`) rather
+  than a second comment. When the heads moved since the report, the run is also a
+  re-review. Posting follows the usual rules: nothing is posted unless automatic posting
+  is on in Settings, approvals never.
+- **Applied.** Feedback is marked applied only when the run registers a report at the
+  pinned heads; a failed, stopped or skipped run leaves it waiting. Feedback written
+  while the run is already under way was not shown to it and keeps waiting.
+- **Teaching** (*Learn from feedback*, `auto_feedback_teach`). The run also does the
+  memoir step of pr-review (Step 7) for the feedback alone, under that step's own rules
+  (reusable lessons only, sharpen an existing entry before adding one, nothing
+  feature-specific). The portal compares the reviewer's own knowledge-base topics before
+  and after the run (the generated team topics are left out) and records the new and
+  sharpened entries on the feedback and in a task note; "no reusable lesson recorded" is
+  a valid outcome. With the setting off, the run is told not to touch the knowledge
+  base. A knowledge base that cannot be read never fails the revision.
+
+`POST /api/reviews/feedback {task_id, action, text?, draft_id?, feedback_id?}`
+(same-origin; `action` is `add`, `apply` or `drop`; `drop` needs `feedback_id`) answers
+`{ok, saved, queued, waiting, job?, workspace?, reason?}`: `queued` false with a
+`reason` means the feedback is saved and no review started. Unknown review → 404;
+empty or over-long text, a closed review, a review without a report, nothing waiting to
+apply → 400. The report page's form posts
+`application/x-www-form-urlencoded` `text` to
+`POST /review-drafts/<task-id>/<id>/feedback` (same-origin only: a foreign `Origin` or
+`Sec-Fetch-Site` is refused with 403) and is answered with a 303 back to the page with
+a fixed outcome code (`?fb=queued|saved|empty|long|error`) that the page turns into a
+banner; no message text travels in the URL.
 
 ### Notifications
 
@@ -1320,9 +1654,10 @@ Windows toast through `powershell.exe` instead.
 **Nonterminal status updates** is on by default. Turn it off to suppress queued,
 started/running, cancelling and unknown/unconfirmed notifications while retaining
 outcomes and approval prompts under the existing master/category switches.
-Successful background machine refreshes and ordinary chat turns/previews remain
-quiet, including their queued/running updates; their failures and cancellations
-are still announced. Settings apply to new events on Save without a restart.
+Successful background machine refreshes remain quiet, including their
+queued/running updates; their failures and cancellations are still announced.
+Automatic reviews (`auto-review`) are announced under the AI kind. Settings apply
+to new events on Save without a restart.
 
 Queue results are announced after persistence and cancellation normalization.
 Machine jobs are deduplicated by stable job ID and observed status across live
@@ -1386,6 +1721,10 @@ crontab line `* * * * * python3 …/automations.py tick` installed with
   timeout, working directory, prompt + permission mode + model (ai) or command
   (shell), notes; Delete lives in the edit dialog and refuses while a run is
   live. Everything is re-validated server-side (`AutomationError` → 400).
+- The "Automatic HSI reviews" entry is a **shell** automation whose command is
+  `python3 ~/.copilot/team-portal/review_auto.py`: it only asks the served portal to
+  scan (`POST /api/reviews/auto-run`) and prints the result, so its schedule lives
+  here and its behaviour under [Automatic HSI reviews](#automatic-hsi-reviews).
 - Over `file://` the section is read-only (buttons disabled, note in the as-of
   line). Mutations publish domain event `automations` and journal
   create/update/delete under component `portal-automations`.
@@ -1464,14 +1803,15 @@ Styling rules worth keeping:
 A review task has **one report per review pass**, not one file per PR. Below the
 PR list, an expanded review task shows a single **Open review draft** button for
 the newest report, with its saved timestamp and every PR it covers with that PR's
-full reviewed head SHA (`repo#N <sha>`). Earlier passes, including legacy per-PR
-drafts (labelled *Per-PR draft*) and reports combined from them (labelled
-*Combined from per-PR drafts*), are under **Earlier drafts**. Tasks without an
-attachment show no button. Drafts are registered through task-manager's
+full reviewed head SHA (`repo#N <sha>`). From the second pass on, the passes are
+listed under [Review passes](#review-passes). Drafts that are not passes of the
+review, the legacy per-PR drafts (labelled *Per-PR draft*), are under **Earlier
+drafts**; a report combined from them is labelled *Combined from per-PR drafts*.
+Tasks without an attachment show no button. Drafts are registered through task-manager's
 `review-draft` CLI (one `--head PR_URL=SHA` per covered PR), never inferred from
 filenames or free-text notes. Review workflows must register the report before
-reporting success, and Auto-review counts task-level reports. Manual workspace
-assignment still runs no AI review.
+reporting success; an automatic review counts only a task-level report at the
+pinned heads. Manual workspace assignment runs no review.
 
 The served portal opens `/review-drafts/<task-id>/<attachment-id>` in a new tab.
 The viewer renders GitHub-flavored Markdown (including tables, fenced code,
@@ -1481,15 +1821,52 @@ escaped and unsafe link schemes are not made clickable. Content is loaded on
 demand through `tm.read_review_draft`, restricted to registered private Markdown
 documents; missing/unreadable files report errors. No arbitrary path-serving
 endpoint, browser cache or external rendering service is used.
+The page runs no scripts (`default-src 'none'`); its only active element is the
+[feedback form](#feedback-on-the-report) of the newest report of an open review, which
+may post to the portal itself (`form-action 'self'`).
+Under the title the page says which [pass](#review-passes) the report is
+("Pass 2 of 3 · re-review: new commits in repo#N") and links the pass before it,
+the pass after it and, from an older pass, the newest one.
+
+#### Review passes
+
+Every report registered on a review is one **pass**: the first review, and every
+re-review after it, whether the automatic scan started it (new commits, comments since
+the review, waiting feedback), the user did (**↻ Re-review now**, **↻ Revise with
+feedback**) or a review by hand registered it. The task owner derives the passes
+(`tm.review_passes`, nothing is stored but the reason below) and the portal attaches
+them to each `review_drafts[]` entry of every task payload as
+`pass: {n, of, kind, why, moved, feedback}`:
+
+- `kind` is `review` for the first pass, `revision` for a pass that applied the user's
+  feedback at unchanged heads, else `re-review`.
+- `why` joins what applies: *new commits in repo#N, …* (PRs whose reviewed head differs
+  from the pass before), *your feedback* (feedback this pass applied) and the stored
+  reason; *first review* for pass 1, *no new commits* when nothing is known.
+- The stored reason is `reason` on the draft, written through `tm.note_review_pass` when
+  an automatic review registers its report: the scan's reason (*author comments since
+  the review*, *reviews or comments by others since the review*) or *requested with
+  Review now*. New commits and feedback are derived, so they are not stored again.
+
+Where passes show: the **pass N** badge in the row's Review cell, the report page, and
+the expanded review, which from the second pass on prefixes the newest report's line
+with its pass and lists **Review passes** newest first: pass number (a link to that
+report, served only), kind, when it was written, why, the heads it reviewed, and what
+it found, recommended and posted. The Verdict column always speaks for the newest pass
+and says when GitHub still shows an earlier one.
 The static export shows metadata and a served-portal hint rather than a broken
 relative link. It does not embed private draft contents.
 
-### Auto-alignment on code-review assignment (manual-review checkout)
+### Manual-review alignment on workspace assignment
 
-When you assign a **`code-review`** task to a workspace slot from the served dashboard —
-either the **Workspaces** section's *Occupy with a task* control or the task editor's
-**workspace** field — the server automatically aligns that workspace for a **manual
-(no-AI, no-credit) review**, the dashboard equivalent of review-mgr `start --manual`:
+When you assign a **`code-review`** task to a workspace slot with the **Workspaces**
+section's *Occupy with a task* control, or with **⌂ Take on by hand** in
+[Reviews](#taking-a-review-on-by-hand), the server aligns that workspace for a **manual
+(no-AI) review**, the portal equivalent of pr-review's
+[Aligning a workspace by hand](../../skills/pr-review/SKILL.md#aligning-a-workspace-by-hand).
+The task and review editors no longer start an alignment, and an occupy request carrying
+`"align": false` opts out: an [automatic review](#automatic-hsi-reviews) sends it because
+it pins the PR heads itself.
 
 - It checks each PR-entry repo out to its `reviews[].branch` and switches every other
   git repo in `~/projects/<project>/<slot>` to its default branch (`main`).
@@ -1504,8 +1881,8 @@ either the **Workspaces** section's *Occupy with a task* control or the task edi
 - It is **non-destructive**: dirty repos are skipped and reported, never reset. Repos the
   task references but that aren't present in the workspace are reported as *not-found*.
 - **PR recognition requires upstream verification, not just checkout.** After dashboard,
-  CLI, or script alignment (including the saved-snapshot fast path), apply review-mgr's
-  [PR upstream and VS Code review detection](../../skills/review-mgr/SKILL.md#pr-upstream-and-vs-code-review-detection)
+  CLI, or script alignment (including the saved-snapshot fast path), apply pr-review's
+  [PR upstream and VS Code review detection](../../skills/pr-review/references/pr-upstream-detection.md)
   checklist to every PR repo. Resolve the PR's live head repository and branch to the
   correct remote-tracking ref and set/verify it; do not assume `origin`, use the PR base
   or workspace revision as the upstream, or treat a PR-ref fetch as tracking setup.
@@ -1517,13 +1894,13 @@ either the **Workspaces** section's *Occupy with a task* control or the task edi
 - On completion it appends a `workspace <slot> aligned for manual review` note to the task.
 - **It snapshots the aligned composite state** via the [wip-workspace](../../skills/wip-workspace/SKILL.md)
   CLI (`wip scan` + `wip save review-<task-id>`, best-effort) so re-aligning the same task
-  later — after a `stop`/free, or a re-review — is a single cheap `wip load review-<id> &&
+  later — after a free, or a re-review — is a single cheap `wip load review-<id> &&
   wip all checkout` instead of re-querying `gh` and re-parsing the manifest. Maximum token
   savings on repeat checkouts.
 - **It reuses that snapshot automatically on the next alignment:** if a `review-<task-id>`
   snapshot already exists and the slot is clean, the align job **restores the whole
   composite state through `wip`** (`wip load` + `wip all checkout`) instead of walking every
-  PR branch through `gh` — the same fast path as review-mgr `start`. It still repopulates the
+  PR branch through `gh`. It still repopulates the
   live per-repo banner from the restored git state, and falls back to the careful per-PR
   checkout loop whenever `wip`/the snapshot is missing or any repo is dirty.
 - Only `code-review` tasks trigger this; assigning any other category just occupies the slot.

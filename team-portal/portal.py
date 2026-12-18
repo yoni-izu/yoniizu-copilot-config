@@ -9,6 +9,7 @@ HTML template/rendering, payload aggregation, the HTTP server and its jobs.
     portal.py dashboard [-o PATH]
 """
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -24,7 +26,7 @@ from datetime import date, datetime
 from html import escape
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from urllib.parse import urlparse, parse_qs
 
 PORTAL_ROOT = Path(__file__).resolve().parent
@@ -61,6 +63,7 @@ import live_status  # noqa: E402
 import ai  # noqa: E402
 import jobs_view  # noqa: E402
 import automations  # noqa: E402
+import review_auto  # noqa: E402
 
 # bug-monitor owns the HSI bug store. The portal dashboard renders its Bugs
 # section from it; the portal never touches ~/tasks/bugs.json directly.
@@ -95,6 +98,18 @@ try:
     import pfa  # noqa: E402
 except ImportError:      # skill not installed -> triage runs, no sightings
     pfa = None
+
+# pr-review owns the findings format and the only code that posts a review to
+# GitHub; the portal plans and posts through it and never builds a review itself.
+sys.path.insert(0, os.path.expanduser("~/.copilot/skills/pr-review/scripts"))
+try:
+    import review_post  # noqa: E402
+except ImportError:      # pr-review not installed -> reviews stay view-only
+    review_post = None
+try:
+    import kb as review_kb  # noqa: E402
+except ImportError:      # no knowledge base -> feedback still revises, lessons are not listed
+    review_kb = None
 
 # team-planner owns the RAID log (database canonical); the portal uses the rd.py owner API only.
 sys.path.insert(0, os.path.expanduser("~/.copilot/skills/team-planner"))
@@ -291,30 +306,11 @@ __STYLES__
           <label class="chip on"><input type="checkbox" id="o-hidedone" checked> Hide done/cancelled</label>
           <label class="chip"><input type="checkbox" id="o-jira"> Has Jira</label>
           <label class="chip"><input type="checkbox" id="o-ws"> Has workspace</label>
-          <label class="chip"><input type="checkbox" id="o-review"> Code-review only</label>
-        </div>
-      </div>
-    </div>
-    <div class="row" id="row-review" style="margin-top:12px;">
-      <div class="grp">
-        <span class="lbl">Review status</span>
-        <div class="dd" id="dd-reviewstatus">
-          <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-          <div class="dd-panel" id="f-reviewstatus"></div>
-        </div>
-      </div>
-      <div class="grp">
-        <span class="lbl">Author</span>
-        <div class="dd" id="dd-author">
-          <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-          <div class="dd-panel" id="f-author"></div>
         </div>
       </div>
     </div>
     <div class="toolbar">
       <button id="task-bulk-edit" class="btn" style="display:none;" disabled>Edit selected…</button>
-      <button id="review-scan" class="btn" style="display:none;" disabled title="Scan unresolved PRs belonging only to selected active code-review tasks.">↻ Scan selected reviews</button>
-      <span class="ro-note" id="review-scan-note" style="display:none;"></span>
       <div class="grp" style="flex-direction:row; align-items:center; gap:8px;">
         <span class="lbl" style="color:var(--muted);font-size:11px;">Columns</span>
         <div class="dd" id="dd-cols">
@@ -334,6 +330,67 @@ __STYLES__
   </table>
   </div><!-- /sec-work -->
 
+  <div id="sec-reviews" style="display:none;">
+  <div class="stats" id="rv-stats"></div>
+
+  <div class="controls">
+    <div class="row">
+      <div class="grp search-wrap">
+        <span class="lbl">Search</span>
+        <input type="search" id="rv-q" placeholder="Search feature, PR, repo, author, jira, notes…">
+      </div>
+      <div class="grp">
+        <span class="lbl">State</span>
+        <select id="rv-state" data-filter><option value="">All</option></select>
+      </div>
+      <div class="grp">
+        <span class="lbl">Impact</span>
+        <select id="rv-impact" data-filter><option value="">All</option></select>
+      </div>
+      <div class="grp">
+        <span class="lbl">Author</span>
+        <select id="rv-author" data-filter><option value="">All</option></select>
+      </div>
+      <div class="grp">
+        <span class="lbl">Repo</span>
+        <select id="rv-repo" data-filter><option value="">All</option></select>
+      </div>
+      <div class="grp">
+        <span class="lbl">Options</span>
+        <div class="chips">
+          <label class="chip on"><input type="checkbox" id="rv-hidedone" checked> Hide done/cancelled</label>
+          <label class="chip"><input type="checkbox" id="rv-hasdraft"> Has review draft</label>
+          <label class="chip" title="New commits, reviews or comments since your last review"><input type="checkbox" id="rv-updated"> Changed since review</label>
+        </div>
+      </div>
+    </div>
+    <div class="toolbar">
+      <button id="review-auto-run" class="btn" style="display:none;" disabled title="Look for open, ready PRs in the HSI repos now and queue an automatic review for each new or updated feature.">✦ Find HSI reviews</button>
+      <button id="review-scan" class="btn" style="display:none;" disabled title="Probe GitHub for the unresolved PRs of the listed open reviews and re-derive their state.">↻ Scan open reviews</button>
+      <span class="ro-note" id="review-scan-note" style="display:none;"></span>
+      <button class="link" id="rv-reset" style="margin-left:auto;">Reset filters</button>
+    </div>
+  </div>
+
+  <div class="count" id="rv-count"></div>
+  <table id="rv-tbl">
+    <thead><tr>
+      <th scope="col" data-col-key="id">ID</th>
+      <th scope="col" data-col-key="feature">Feature</th>
+      <th scope="col" data-col-key="prs">PRs</th>
+      <th scope="col" data-col-key="author">Author</th>
+      <th scope="col" data-col-key="state" data-sort-type="number">State</th>
+      <th scope="col" data-col-key="impact" data-sort-type="number" title="Impact on overall project functionality, assessed by the review (1-5), and the attention it suggests">Impact</th>
+      <th scope="col" data-col-key="verdict" data-sort-type="number" title="What the newest review pass recommends, and what was posted to GitHub">Verdict</th>
+      <th scope="col" data-col-key="review" data-sort-type="date" title="When the newest review pass was written, which pass it is and what it found">Review</th>
+      <th scope="col" data-col-key="jira">Jira</th>
+      <th scope="col" data-col-key="added" data-sort-type="date" title="When the review was added to the portal">Added</th>
+      <th scope="col" data-col-key="age" data-sort-type="number">Age</th>
+      <th scope="col" data-col-key="actions" data-no-sort data-no-resize aria-label="Actions"></th>
+    </tr></thead>
+    <tbody id="rv-body"></tbody>
+  </table>
+  </div><!-- /sec-reviews -->
   <div id="sec-ws" style="display:none;">
     <div id="wsview"></div>
   </div>
@@ -658,6 +715,10 @@ def _annotate_tasks(tasks: list[dict], wd: dict | None = None) -> list[dict]:
         c = dict(t)
         c["revision"] = tm.task_revision(t)
         c["workspace"] = tid_slot.get(t["id"])
+        if t.get("review_drafts"):
+            # Which pass each registered report is: derived by the owner, never stored.
+            passes = {p["id"]: p for p in tm.review_passes(t)}
+            c["review_drafts"] = [dict(d, **{"pass": passes[d["id"]]}) for d in t["review_drafts"]]
         out.append(c)
     return out
 
@@ -845,6 +906,26 @@ def viable_slots() -> list[str]:
             and r["rev"] == "main" and r["exists"] and wm.allows(r, "build")]
 
 
+def _host_instance() -> str:
+    """EC2 instance id of the machine the portal runs on ("" off EC2)."""
+    try:
+        return Path("/sys/class/dmi/id/board_asset_tag").read_text().strip()
+    except OSError:
+        return ""
+
+
+def home_targets() -> list[str]:
+    """mctl targets bound to the portal's own machine (the main VM).
+
+    Its workspaces are tracked without a target; reaching them through one of
+    these would be an ssh round trip to itself.
+    """
+    host = _host_instance()
+    if not host or vd is None:
+        return []
+    return sorted(name for name, iid in vd.target_bindings().items() if iid == host)
+
+
 def ws_ui_payload(wd: dict, *, cached_only: bool = False) -> dict:
     """Workspace state plus the tracked roster and its groups.
 
@@ -857,7 +938,8 @@ def ws_ui_payload(wd: dict, *, cached_only: bool = False) -> dict:
                  if cached_only else viable_slots())
     return dict(wd, canonical=canonical, purposes=wm.PURPOSES, workspace_terminals=True,
                 purpose_uses={p: wm.purpose_uses(p) for p in wm.PURPOSES},
-                roster=roster, groups=wm.groups(wd), targets=wm.machine_targets())
+                roster=roster, groups=wm.groups(wd), targets=wm.machine_targets(),
+                home_targets=home_targets())
 
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -1308,7 +1390,72 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
-def render_review_draft(draft: dict) -> str:
+REVIEW_FEEDBACK_FLASH = {
+    "queued": ("ok", "Feedback saved. The report is being revised with it; the new report "
+                     "appears in Reviews when the run is done (progress is in Actions)."),
+    "saved": ("warn", "Feedback saved. The revision could not start right now (no free review "
+                      "workspace, the review is held by hand, or a review of it is already "
+                      "running). It is applied by the next review; Reviews shows why and can "
+                      "start it."),
+    "empty": ("bad", "Write the feedback first."),
+    "long": ("bad", f"Feedback is limited to {tm.REVIEW_FEEDBACK_MAX} characters."),
+    "error": ("bad", "The feedback could not be saved; see Reviews."),
+}
+
+
+def review_feedback_form(draft: dict, task: dict | None, flash: str = "") -> str:
+    """The feedback box of a report page: a plain form, the page runs no script."""
+    if task is None or draft.get("kind") == "legacy-pr":
+        return ""
+    latest = _latest_report(task)
+    waiting = tm.pending_review_feedback(task)
+    tone, message = REVIEW_FEEDBACK_FLASH.get(flash, ("", ""))
+    banner = f'<p class="fb-flash fb-{tone}" role="status">{escape(message)}</p>' if message else ""
+    listed = "".join(f'<li>{escape(item["text"])} <span class="review-meta">'
+                     f'waiting since {escape(item["at"])}</span></li>' for item in waiting)
+    listed = (f'<p class="review-meta">Waiting for the next review of {escape(task["id"])}:</p>'
+              f'<ul class="fb-list">{listed}</ul>') if listed else ""
+    if task.get("status") in ("done", "cancelled"):
+        body = '<p class="review-meta">The review is closed; feedback is no longer taken.</p>'
+    elif latest is None or latest["id"] != draft["id"]:
+        link = (f'/review-drafts/{escape(task["id"], quote=True)}/{escape(latest["id"], quote=True)}'
+                if latest else "")
+        body = ('<p class="review-meta">A newer report replaced this one; '
+                f'<a href="{link}#feedback">give feedback on the latest report</a>.</p>')
+    else:
+        action = f'/review-drafts/{escape(task["id"], quote=True)}/{escape(draft["id"], quote=True)}/feedback'
+        body = (
+            '<p class="review-meta">Say what should change: a finding that is wrong, something '
+            'that was missed, too much or too little of a kind of comment. pr-review revises the '
+            'report with it'
+            + (' and keeps the reusable lesson for later reviews'
+               if portal_settings.load()["reviews"]["auto_feedback_teach"] else '')
+            + '. Nothing is posted to GitHub.</p>'
+            f'<form method="post" action="{action}">'
+            f'<textarea name="text" rows="4" maxlength="{tm.REVIEW_FEEDBACK_MAX}" required '
+            'aria-label="Feedback on this report"></textarea>'
+            '<button type="submit">Revise with feedback</button></form>')
+    return f'<section class="review-feedback" id="feedback"><h2>Feedback</h2>{banner}{listed}{body}</section>'
+
+
+def review_pass_nav(draft: dict, task: dict | None) -> str:
+    """The report page's line on which pass this report is, linking its neighbours."""
+    passes = tm.review_passes(task) if task else []
+    at = next((i for i, item in enumerate(passes) if item["id"] == draft.get("id")), None)
+    if at is None:
+        return ""
+    this, tid = passes[at], quote(str(draft["task_id"]), safe="")
+    link = lambda item, text: f'<a href="/review-drafts/{tid}/{item["id"]}">{text}</a>'  # noqa: E731
+    parts = [f'<b>Pass {this["n"]} of {this["of"]}</b> · {escape(this["kind"])}: {escape(this["why"])}']
+    if at:
+        parts.append(link(passes[at - 1], f'← Pass {this["n"] - 1}'))
+    if at + 1 < len(passes):
+        parts.append(link(passes[at + 1], f'Pass {this["n"] + 1} →'))
+        parts.append(link(passes[-1], "newest"))
+    return f'<p class="review-meta review-pass">{" · ".join(parts)}</p>'
+
+
+def render_review_draft(draft: dict, feedback: str = "", passes: str = "") -> str:
     heads = draft.get("heads") or []
     if draft.get("kind") == "legacy-pr" and heads:
         title = escape(f'{draft["task_id"]} - {heads[0]["repo"]}#{heads[0]["pr_number"]}')
@@ -1358,16 +1505,31 @@ def render_review_draft(draft: dict) -> str:
         '.review-content img{max-width:100%;height:auto}'
         '.task-list-item{list-style:none}'
         '.task-list-item-checkbox{margin:0 .45rem 0 -1.15rem}'
+        '.review-feedback{margin-top:1.5rem;padding:1rem clamp(1rem,4vw,2rem);'
+        'border:1px solid var(--border);border-radius:12px;background:var(--panel)}'
+        '.review-feedback h2{margin:0 0 .5rem;font-size:1.1rem}'
+        '.review-feedback textarea{display:block;width:100%;margin:.5rem 0;padding:.6rem;'
+        'font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--border);'
+        'border-radius:8px;resize:vertical}'
+        '.review-feedback button{padding:.45rem .9rem;font:inherit;font-weight:600;cursor:pointer;'
+        'color:var(--bg);background:var(--accent);border:0;border-radius:8px}'
+        '.fb-list{margin:.25rem 0 .75rem 1.2rem;padding:0;overflow-wrap:anywhere}'
+        '.fb-flash{margin:.25rem 0 .75rem;padding:.5rem .75rem;border-radius:8px;'
+        'border:1px solid var(--border)}'
+        '.fb-ok{border-color:#3f9d6b}.fb-warn{border-color:#c79a3a}.fb-bad{border-color:#d0606a}'
         '@media(max-width:600px){body{padding:1rem .75rem}}'
         '</style>'
         f'<body><a href="/#task/{escape(draft["task_id"], quote=True)}">'
         'Back to review task</a>'
         f'<header class="review-header"><h1>Review draft: {title}</h1>'
+        f'{passes}'
         '<p class="review-meta">Local draft only - not submitted to GitHub.</p>'
         f'<p class="review-meta">Saved: {escape(draft["updated_at"])}</p>'
         f'<p class="review-meta">Heads reviewed:</p><ul class="review-meta">{covered}</ul>'
+        + ('<p class="review-meta"><a href="#feedback">Give feedback on this report</a></p>'
+           if feedback else '') +
         '</header>'
-        f'<main class="review-content">{content}</main></body></html>'
+        f'<main class="review-content">{content}</main>{feedback}</body></html>'
     )
 
 
@@ -1378,6 +1540,10 @@ PID_FILE = STATE_DIR / ".dashboard.pid"
 
 def apply_task_edit(ident: str, payload: dict) -> tuple[bool, str]:
     """Delegate task mutations to the task-manager domain owner."""
+    if isinstance(payload, dict) and "workspace" in payload:
+        busy = _review_busy(ident)
+        if busy:
+            return False, f"{busy}; stop it in Actions or wait for it"
     return tm.apply_task_edit(ident, payload)
 
 
@@ -1459,7 +1625,7 @@ def apply_workspace_edit(slot: str, payload: dict, *, validated: bool = False) -
 # When a code-review task is assigned to a workspace slot from the dashboard,
 # the server checks the slot's repos out to the PR branches (everything else to
 # the default branch) so the user can review by hand — the no-AI/no-credit
-# equivalent of review-mgr `start --manual`. This runs as a background job so
+# equivalent of an automatic review's checkout. This runs as a background job so
 # the request returns immediately; the UI polls ``/api/align/<job>`` for a
 # progress/done indicator. Non-destructive: dirty repos are skipped and
 # reported, never reset.
@@ -1480,8 +1646,9 @@ def enqueue_action(job: dict) -> str:
 
 
 # Running actions that can be stopped safely: job id -> cancel event. Only
-# pure-AI work registers (its copilot process is killed); workspace, PR, PLDM
-# and auto-review runs are never interrupted mid-flight.
+# AI work registers: a copilot run is killed, an automatic review stops its
+# Claude run and still frees its workspace. Workspace, PR and PLDM actions are
+# never interrupted mid-flight.
 AI_CANCEL: dict[str, _threading.Event] = {}
 AI_CANCEL_LOCK = _threading.Lock()
 
@@ -1529,18 +1696,17 @@ def cancel_action(ident: str) -> dict:
 def _settle_cancelled(job: dict) -> None:
     """A job cancelled before it ran: close the owner records it was holding open."""
     kind = job.get("kind")
-    if kind in {"ai", "auto-review", "online-review", "review-chat"} and job.get("run_id"):
+    if kind == "ai" and job.get("run_id"):
         run = AI_STORE.get(job["run_id"])
         if run and run.get("status") in {"queued", "running"}:
-            again = "; send the message again" if kind == "review-chat" else ""
-            run.update(status="error", error="cancelled before it started" + again,
+            run.update(status="error", error="cancelled before it started",
                        finished=ai.now_iso())
             AI_STORE.save(run)
-    if kind == "review-chat" and job.get("op") == "open":
-        chat = AI_STORE.get_chat(job.get("chat_id") or "")
-        if chat and chat.get("status") == "starting":
-            _chat_update(chat["id"], status=CHAT_INTERRUPTED,
-                         interrupted="start cancelled before it ran")
+    if kind == "auto-review" and job.get("task_id"):
+        try:
+            tm.set_auto_review(job["task_id"], "skipped", "cancelled before it started")
+        except (LookupError, ValueError):
+            pass
 
 
 def action_resources(job: dict) -> set[str]:
@@ -1551,6 +1717,9 @@ def action_resources(job: dict) -> set[str]:
     if kind == "review-scan":
         # Completion can release any review's workspace hold.
         return {"domain:tasks", "workspace:*"}
+    if kind == "review-post":
+        # One post per review at a time; recording it can release the workspace hold.
+        return {"review-post:" + job["task_id"], "domain:tasks", "workspace:*"}
     if kind == "vm-refresh":
         # The delegation owner and VM_REFRESH_LOCK still serialize fleet probes.
         return {"domain:delegation", "vm:*"}
@@ -1559,20 +1728,13 @@ def action_resources(job: dict) -> set[str]:
     if kind == "ai":
         return {"ai:" + job["run_id"]}
     if kind == "auto-review":
-        # Only the run itself: its occupy/free steps are separate queued
+        # Only the run itself: its sync/occupy/free steps are separate queued
         # workspace actions with their own claims (claiming the workspace
         # here would deadlock them).
         return {"auto-review:" + job["ws_id"]}
-    if kind == "online-review":
-        # No workspace: only one online pass per task at a time.
-        return {"online-review:" + job["task_id"]}
-    if kind == "review-chat":
-        # One message at a time per chat; opening also serialises with any
-        # auto-review on the same workspace.
-        claims = {"review-chat:" + job["chat_id"]}
-        if job.get("op") == "open":
-            claims.add("auto-review:" + job["ws_id"])
-        return claims
+    if kind == "auto-review-scan":
+        # Tracks features and queues their reviews; never touches a workspace.
+        return {"auto-review-scan", "domain:tasks"}
     if kind not in {"workspace-action", "align", "pldm"}:
         return {"*"}
     if kind == "pldm":
@@ -1630,6 +1792,8 @@ def _execute_action(job: dict, store_lock=None) -> None:
     if kind == "review-scan":
         REVIEW_SCAN_LOCK.acquire()
         return run_review_scan(job)
+    if kind == "review-post":
+        return run_review_post(job)
     if kind == "vm-refresh":
         VM_REFRESH_LOCK.acquire()
         return run_vm_refresh(job)
@@ -1642,10 +1806,8 @@ def _execute_action(job: dict, store_lock=None) -> None:
         return run_ai_job(job)
     if kind == "auto-review":
         return run_auto_review(job)
-    if kind == "online-review":
-        return run_online_review(job)
-    if kind == "review-chat":
-        return run_review_chat_job(job)
+    if kind == "auto-review-scan":
+        return run_auto_review_scan(job)
     if kind == "pldm":
         with PLDM_LOCK:
             feature = next((f for f in pm.records() if f["id"] == job["feature_id"]), None)
@@ -1792,8 +1954,8 @@ def _try_snapshot_restore(ws_dir: Path, worktrees: list, pr_by_repo: dict,
                           name: str, upd, add_repo):
     """Re-align a slot from a saved `wip` snapshot instead of re-querying gh.
 
-    Mirrors the review-mgr `start` snapshot fast path so the dashboard uses the
-    same `wip` tool as the skills: if a `review-<task-id>` snapshot exists (saved
+    The snapshot fast path, so the dashboard uses the same `wip` tool as the
+    skills: if a `review-<task-id>` snapshot exists (saved
     by a prior alignment) and the slot is clean, restore the whole composite
     state with `wip load <name> && wip all checkout`. Returns the set of matched
     review-repo keys when it handled the alignment, or ``None`` to fall back to
@@ -2763,9 +2925,7 @@ def ai_usage_payload() -> dict:
     cfg = portal_settings.load()["ai"]
     use = AI_STORE.usage()
     return {"enabled": bool(cfg["enabled"]), "used": use["runs"], "cap": cfg["daily_cap"],
-            "premium": use.get("premium", 0), "model": cfg["model"],
-            "interactive_used": use.get("interactive", 0),
-            "interactive_cap": cfg.get("interactive_daily_cap", 150)}
+            "premium": use.get("premium", 0), "model": cfg["model"]}
 
 
 def _recent_tasks(tasks: list[dict]) -> list[dict]:
@@ -2826,12 +2986,12 @@ def ai_render(markdown: str) -> str:
 
 def _strip_machine_line(text: str) -> str:
     return "\n".join(line for line in (text or "").splitlines()
-                     if not line.strip().startswith(("PORTAL-TRIAGE:", ai.REVIEW_MARK))).rstrip()
+                     if not line.strip().startswith("PORTAL-TRIAGE:")).rstrip()
 
 
 def ai_public(run: dict) -> dict:
     out = {k: v for k, v in run.items() if k not in {"prompt", "context"}}
-    if run.get("kind") in {"ci-triage", "online-review"} or run.get("profile") == "ci-triage":
+    if run.get("kind") == "ci-triage" or run.get("profile") == "ci-triage":
         out["answer"] = _strip_machine_line(run.get("answer") or "")
         run = out
     out["answer_html"] = ai_render(run.get("answer") or "") if run.get("answer") else ""
@@ -3121,7 +3281,33 @@ def _ci_triage_record(run: dict) -> None:
 
 
 # ------------------------------------------------------------ auto-review ----
+# Automatic feature reviews. The portal prepares a review workspace (synced to
+# the latest base, each PR checked out at its pinned head), Claude runs
+# pr-review there through ai-run (local workspace mode, draft-only), and the
+# portal checks the registered report, records the outcome through tm.py and
+# frees the workspace. Nothing here posts to GitHub except the optional
+# auto-post, which queues the same review-post action as the Reviews buttons
+# and never approves.
 AUTO_REVIEW_WAIT = 3600
+AUTO_REVIEW_POLL = 5
+# What the unattended review may not run, on top of ai-run's dontAsk mode. The
+# skill needs GraphQL reads, so `gh api` is denied only where it can write.
+AUTO_REVIEW_DENY = (
+    "Bash(git push:*)", "Bash(gh pr review:*)", "Bash(gh pr comment:*)", "Bash(gh pr merge:*)",
+    "Bash(gh pr edit:*)", "Bash(gh pr close:*)", "Bash(gh pr create:*)", "Bash(gh pr ready:*)",
+    "Bash(gh pr reopen:*)", "Bash(gh issue:*)", "Bash(gh release:*)", "Bash(gh repo:*)",
+    "Bash(gh workflow:*)", "Bash(wip:*)", "Bash(sudo:*)", "Bash(gh api * -X *)",
+    "Bash(gh api * --method *)", "Bash(gh api *--input*)", "Bash(gh api graphql *mutation*)",
+    "Bash(*review_post.py post*)",
+)
+
+
+class WorkspaceBusy(ValueError):
+    """A fitting review workspace exists but none is free right now."""
+
+
+class HeldByHand(WorkspaceBusy):
+    """The review was taken on by hand: automatic reviews wait until it is freed."""
 
 
 def _task(tid: str) -> dict | None:
@@ -3150,38 +3336,6 @@ def _open_reviews(task: dict) -> list[dict]:
             if r.get("pr_url") and not r.get("merged") and not r.get("closed")]
 
 
-def _pr_repo(review: dict) -> str:
-    if review.get("repo"):
-        return review["repo"]
-    parts = urlparse(review.get("pr_url") or "").path.strip("/").split("/")
-    return parts[1] if len(parts) > 1 else ""
-
-
-def review_requirement(task: dict) -> dict:
-    """The manifest a workspace must have deployed to review this task's PRs.
-
-    ``revision`` is the PRs' common base branch (read from GitHub);
-    ``project`` comes from ``project.<name>.*`` repos and is empty when every
-    PR is in a project-neutral repo (``ip.*``), which any project can host.
-    Mixed projects or bases cannot share one workspace and are refused.
-    """
-    open_reviews = _open_reviews(task)
-    projects = set()
-    for r in open_reviews:
-        parts = _pr_repo(r).split(".")
-        if len(parts) > 2 and parts[0] == "project":
-            projects.add(parts[1])
-    if len(projects) > 1:
-        raise ValueError("the PRs span several projects (" + ", ".join(sorted(projects))
-                         + "); one workspace cannot review them together")
-    bases = _pr_bases(task)
-    if len(bases) != 1:
-        raise ValueError("the PRs target different base branches (" + ", ".join(sorted(bases))
-                         + "); one workspace cannot review them together" if bases
-                         else "could not determine the PRs' base branch")
-    return {"project": projects.pop() if projects else "", "revision": bases.pop()}
-
-
 def _need_text(need: dict) -> str:
     return f"{need['project'] or 'any project'} @ {need['revision']}"
 
@@ -3189,7 +3343,7 @@ def _need_text(need: dict) -> str:
 def review_workspace_mismatch(rec: dict, need: dict) -> str:
     """Why ``rec`` cannot host a review needing ``need`` ('' when it can)."""
     if rec.get("target"):
-        return "remote workspace (auto-review runs locally)"
+        return "remote workspace (automatic reviews run locally)"
     dep = wm.deployed_manifest(rec["slot"])
     if dep.get("error"):
         return dep["error"]
@@ -3200,41 +3354,46 @@ def review_workspace_mismatch(rec: dict, need: dict) -> str:
     return ""
 
 
-def pick_review_workspace(tid: str, need: dict) -> tuple[dict, bool]:
-    """(workspace record, already held by this task) or ValueError.
+def pick_review_workspace(tid: str, need: dict, exclude: set[str] | None = None) -> tuple[dict, bool]:
+    """(workspace record, left held by an interrupted automatic review of this task).
 
     Only review-purpose workspaces whose *deployed* manifest (project and
-    revision from ``.repo/metadata.json``) matches the PRs are used: the
-    task's own one if it holds it, else the first free match. Nothing else is
-    borrowed; when nothing fits, the refusal says why each candidate was
-    skipped.
+    revision from ``.repo/metadata.json``) matches the PRs are used, and only
+    free ones: the review syncs the workspace, which discards local work.
+    ``exclude`` are slots already promised to another review. Raises
+    WorkspaceBusy when a fitting workspace is merely occupied (HeldByHand when
+    the review itself was taken on by hand) and ValueError when none can host
+    the review; both say why each candidate was passed over.
     """
-    held = wm.slot_of_task(tid)
+    held = wm.slot_of_task(tid) if tid else None
     if held:
         rec = wm.record(held)
-        if rec.get("purpose") != "review":
-            raise ValueError(f"{tid} already holds {rec['label']}, which is not a review "
-                             "workspace; free it first")
+        left = ((_task(tid) or {}).get("auto_review") or {}).get("slot") == rec["slot"]
+        if rec.get("purpose") != "review" or not left:
+            raise HeldByHand(f"{tid} holds {rec['label']} (assigned by hand); an automatic review "
+                             "syncs its workspace and would discard that work - free it first")
         why = review_workspace_mismatch(rec, need)
         if why:
             raise ValueError(f"{tid} holds {rec['label']}, which cannot review "
-                             f"{_need_text(need)}: {why}; free it first")
+                             f"{_need_text(need)}: {why}; free it in Workspaces first")
         return rec, True
-    skipped = []
+    busy, unfit = [], []
     for rec in wm.roster(cached_only=True):
         if rec.get("purpose") != "review":
             continue
-        if not wm.is_free(rec["slot"]):
-            skipped.append(f"{rec['label']}: occupied")
-            continue
         why = review_workspace_mismatch(rec, need)
         if why:
-            skipped.append(f"{rec['label']}: {why}")
-            continue
-        return rec, False
-    raise ValueError(f"no free review workspace with {_need_text(need)} deployed ("
-                     + ("; ".join(skipped) if skipped else "no workspace has purpose 'review'")
-                     + "); free one or add one in Workspaces")
+            unfit.append(f"{rec['label']}: {why}")
+        elif rec["slot"] in (exclude or ()) or not wm.is_free(rec["slot"]):
+            busy.append(rec["label"])
+        else:
+            return rec, False
+    if busy:
+        raise WorkspaceBusy(f"every review workspace with {_need_text(need)} is busy ("
+                            + ", ".join(busy) + ")")
+    raise ValueError(f"no review workspace deploys {_need_text(need)} ("
+                     + ("; ".join(unfit) if unfit else "no workspace has purpose 'review'")
+                     + "); add or re-sync one in Workspaces")
 
 
 def has_review_draft(task: dict) -> bool:
@@ -3242,64 +3401,123 @@ def has_review_draft(task: dict) -> bool:
         r.get("drafts") for r in task.get("reviews") or [])
 
 
-REVIEW_MODE_LABELS = {"create": "Review draft", "rereview": "Re-review"}
-
-
 def _review_task(tid: str) -> dict:
-    """The open code-review task ``tid`` with open PRs, or ValueError."""
+    """The open review ``tid`` with open PRs, or ValueError."""
     task = _task(tid)
     if task is None or task.get("category") != "code-review":
-        raise ValueError("AI review needs a code-review task")
+        raise ValueError("an automatic review needs a review")
     if task.get("status") in {"done", "cancelled"}:
-        raise ValueError("the review task is closed")
+        raise ValueError("the review is closed")
     if not _open_reviews(task):
-        raise ValueError("the task has no open PRs to review")
+        raise ValueError("the review has no open PRs")
     return task
 
 
-def _review_busy(tid: str) -> str:
-    """Why another AI review of ``tid`` cannot start now ('' when it can)."""
+def _live_auto_reviews() -> dict[str, dict]:
+    """Task id -> queued or running automatic review action."""
     with ALIGN_LOCK:
-        for other in ALIGN_JOBS.values():
-            if (other.get("kind") in {"auto-review", "online-review"} and other.get("task_id") == tid
-                    and other.get("status") in {"queued", "running"}):
-                return f"an AI review draft of {tid} is already queued"
-    if AI_STORE.chats(tid, open_only=True):
-        return f"an interactive review of {tid} is open; resume or end it first"
-    return ""
+        return {job.get("task_id"): job for job in ALIGN_JOBS.values()
+                if job.get("kind") == "auto-review" and job.get("status") in {"queued", "running"}}
 
 
-def start_auto_review(tid: str, mode: str = "create") -> dict:
-    cfg = portal_settings.load()["ai"]
-    if not cfg["enabled"]:
-        raise ValueError("AI is turned off in Settings")
-    if mode not in ai.REVIEW_MODES:
-        raise ValueError("mode must be create or rereview")
+def _review_busy(tid: str) -> str:
+    """Why another automatic review of ``tid`` cannot start now ('' when it can)."""
+    return f"an automatic review of {tid} is already queued" if tid in _live_auto_reviews() else ""
+
+
+def review_feature(task: dict) -> dict:
+    """The open PRs of a review as one feature: live metadata, classified, heads pinned.
+
+    Returns ``{"prs", "related"}`` like ``review_auto.classify``; a PR that is
+    not plain software is only listed as related (its content never comes to a
+    workspace). ValueError when nothing is left to review here.
+    """
+    prs = []
+    for review in _open_reviews(task):
+        owner, repo, number = tm.parse_pr_url(review["pr_url"])
+        try:
+            pr = review_auto.pr_facts(owner, repo, number)
+        except review_auto.DiscoveryError as error:
+            raise ValueError(f"cannot read {repo}#{number}: {error}") from error
+        if pr and pr["open"]:
+            prs.append(pr)
+    if not prs:
+        raise ValueError("none of the review's PRs is open on GitHub; scan the review first")
+    known = {pr["pr_url"] for pr in prs}
+    related = [r for r in task.get("related_prs") or [] if r.get("pr_url") not in known]
+    result = review_auto.classify({"prs": prs, "related": related},
+                                  rtl_pr_guard.classify_pr_details)
+    if not result["prs"]:
+        raise ValueError(result["blocked"] or "no PR of the review can be reviewed in a workspace")
+    return result
+
+
+def start_auto_review(tid: str, prs: list[dict] | None = None,
+                      exclude: set[str] | None = None, why: str = "") -> dict:
+    """Queue one automatic review of ``tid``; ValueError says why it cannot start.
+
+    ``prs`` are the classified, head-pinned PRs when the caller (the scan)
+    already has them; a manual start reads and classifies them here. ``why`` is
+    what asked for the pass; it is kept on the report the pass registers.
+    """
     task = _review_task(tid)
-    if mode == "create" and has_review_draft(task):
-        raise ValueError(f"{tid} already has a review draft; use Re-review")
-    if mode == "rereview" and not has_review_draft(task):
-        raise ValueError(f"{tid} has no review draft yet; use Create review draft")
     busy = _review_busy(tid)
     if busy:
         raise ValueError(busy)
-    need = review_requirement(task)
-    rec, held = pick_review_workspace(tid, need)
-    AI_STORE.reserve(cfg["daily_cap"])
-    label = REVIEW_MODE_LABELS[mode]
-    run = ai.new_run("auto-review", section="work", task_id=tid, mode=mode,
-                     question=f"{label} {tid}: {task.get('title', '')}",
-                     workspace=rec["label"])
-    AI_STORE.save(run)
-    title = f"{label} {tid} \u00b7 {rec['label']}"
-    job_id = enqueue_action({"kind": "auto-review", "task_id": tid, "run_id": run["id"],
-                             "ws_id": rec["id"], "ws_slot": rec["slot"], "held": held,
-                             "mode": mode,
-                             "need": need, "title": title, "slot": title, "current": "queued",
-                             "message": "", "repos": [], "steps": [], "total": 4,
-                             "link": f"task/{tid}"})
-    return {"run_id": run["id"], "job": job_id, "workspace": rec["label"],
-            "manifest": _need_text(need), "mode": mode}
+    if prs is None:
+        prs = review_feature(task)["prs"]
+    need = review_auto.requirement(prs)
+    rec, held = pick_review_workspace(tid, need, exclude)
+    heads = {pr["pr_url"]: pr["head"] for pr in prs}
+    again = has_review_draft(task)
+    revise = bool(_latest_report(task) and tm.pending_review_feedback(task))
+    title = f"{'Revise' if revise else 'Re-review' if again else 'Review'} {tid} · {rec['label']}"
+    tm.set_auto_review(tid, "queued", f"queued for {rec['label']}", heads=heads)
+    try:
+        job_id = enqueue_action({
+            "kind": "auto-review", "task_id": tid, "ws_id": rec["id"], "ws_slot": rec["slot"],
+            "held": held, "need": need, "heads": heads, "why": why,
+            "prs": [{key: pr.get(key) for key in ("pr_url", "owner", "repo", "pr_number", "title",
+                                                   "author", "branch", "base", "head")}
+                    for pr in prs],
+            "title": title, "slot": title, "current": "queued", "message": "", "repos": [],
+            "steps": [], "total": 6, "link": f"review/{tid}"})
+    except Exception as error:
+        tm.set_auto_review(tid, "failed", f"could not be queued: {error}")
+        raise
+    return {"job": job_id, "workspace": rec["label"], "slot": rec["slot"],
+            "manifest": _need_text(need)}
+
+
+def review_feedback(tid: str, action: str, text: str = "", draft_id: str = "",
+                    feedback_id: str = "") -> dict:
+    """Feedback on a review's report: save it and revise the report with it.
+
+    ``add`` stores the feedback through the task owner and starts a review pass
+    that is shown it; ``apply`` starts that pass for feedback already waiting;
+    ``drop`` withdraws waiting feedback. A pass that cannot start now (no free
+    workspace, held by hand, a review in flight) leaves the feedback saved:
+    ``queued`` is False and ``reason`` says why, and the next review applies it.
+    """
+    if action == "drop":
+        tm.drop_review_feedback(tid, feedback_id)
+        return {"saved": False, "queued": False,
+                "waiting": len(tm.pending_review_feedback(_task(tid) or {}))}
+    if action == "add":
+        tm.add_review_feedback(tid, text, draft_id)
+    elif action != "apply":
+        raise ValueError("action must be add, apply or drop")
+    waiting = len(tm.pending_review_feedback(_task(tid) or {}))
+    if not waiting:
+        raise ValueError("no feedback is waiting on this review")
+    try:
+        started = start_auto_review(tid)
+    except Exception as error:                                   # noqa: BLE001
+        if not isinstance(error, (ValueError, RuntimeError)):
+            logging.exception("revision of %s with feedback could not start", tid)
+        return {"saved": action == "add", "queued": False, "waiting": waiting,
+                "reason": str(error) or "the review could not be started"}
+    return {"saved": action == "add", "queued": True, "waiting": waiting, **started}
 
 
 def _wait_action(job_id: str, timeout: int = AUTO_REVIEW_WAIT) -> dict:
@@ -3313,26 +3531,346 @@ def _wait_action(job_id: str, timeout: int = AUTO_REVIEW_WAIT) -> dict:
     raise TimeoutError(f"action {job_id} did not finish in {timeout}s")
 
 
-def _pr_bases(task: dict) -> set[str]:
-    bases = set()
-    for r in _open_reviews(task):
-        out = subprocess.run(["gh", "pr", "view", r["pr_url"], "--json", "baseRefName",
-                              "-q", ".baseRefName"], capture_output=True, text=True,
-                             timeout=60, check=False)
-        if out.returncode != 0:
-            raise ValueError(f"cannot read the base branch of {r['pr_url']}: "
-                             f"{(out.stderr or '').strip()[:200]}")
-        bases.add(out.stdout.strip())
-    return bases
+def _pin_heads(ws_dir: Path, prs: list[dict], revision: str) -> list[dict]:
+    """Check each PR out at its pinned head in the prepared workspace.
+
+    Returns the PRs with their workspace ``path`` and ``local_branch``;
+    ValueError when a repo is not deployed there or the pinned commit cannot be
+    checked out. The head comes from ``refs/pull/<n>/head``, never from a
+    branch name, so a fork or a branch that moved cannot change what is reviewed.
+    """
+    trees: dict[tuple[str, str], Path] = {}
+    for repo_dir in _discover_worktrees(ws_dir):
+        key = _worktree_remote_key(repo_dir)
+        if key:
+            trees.setdefault(key, repo_dir)
+    placed = []
+    for pr in prs:
+        label, sha = f"{pr['repo']}#{pr['pr_number']}", pr["head"]
+        repo_dir = trees.get((pr["owner"].lower(), pr["repo"].lower()))
+        if repo_dir is None:
+            raise ValueError(f"{pr['repo']} is not deployed in this workspace")
+        _git(repo_dir, "fetch", "origin", f"+refs/pull/{int(pr['pr_number'])}/head", timeout=300)
+        if _git(repo_dir, "cat-file", "-e", sha + "^{commit}", timeout=30).returncode != 0 \
+                and _git(repo_dir, "fetch", "origin", sha, timeout=300).returncode != 0:
+            raise ValueError(f"cannot fetch {label} at {sha[:12]}")
+        branch = pr.get("branch") or ""
+        if (not branch or branch in {revision, pr.get("base"), "main", "master"}
+                or _git(repo_dir, "check-ref-format", "--branch", branch, timeout=15).returncode != 0):
+            branch = f"review/pr-{int(pr['pr_number'])}"
+        out = _git(repo_dir, "checkout", "--force", "-B", branch, sha, timeout=180)
+        if out.returncode != 0 or _git(repo_dir, "rev-parse", "HEAD", timeout=15).stdout.strip() != sha:
+            raise ValueError(f"cannot check out {label} at {sha[:12]}: "
+                             + ((out.stderr or "").strip().splitlines() or ["checkout failed"])[-1])
+        placed.append(dict(pr, path=str(repo_dir.relative_to(ws_dir)), local_branch=branch))
+    return placed
+
+
+def _latest_report(task: dict) -> dict | None:
+    drafts = sorted(task.get("review_drafts") or [], key=lambda d: d.get("updated_at") or "")
+    return drafts[-1] if drafts else None
+
+
+def _kb_marks() -> dict[str, tuple[str, str]] | None:
+    """Entry id -> (title, digest) of the reviewer's own KB entries; None when unreadable.
+
+    pr-review owns the knowledge base; this only reads it, to tell what a
+    feedback run added or sharpened. The generated ``team/`` topics are left out.
+    """
+    if review_kb is None:
+        return None
+    try:
+        topics = [topic for topic in review_kb.load(review_kb.kb_root())
+                  if topic.path.parent.name != "team"]
+        return {entry.id: (" ".join(entry.title.split()),
+                           hashlib.sha256(f"{entry.title}\n{entry.body}".encode()).hexdigest())
+                for entry in review_kb.entries(topics)}
+    except Exception as error:                                   # noqa: BLE001
+        logging.warning("pr-review knowledge base could not be read: %s", error)
+        return None
+
+
+def _kb_lessons(before: dict | None, after: dict | None) -> list[str]:
+    """What changed in the KB between two ``_kb_marks``: new and sharpened entries."""
+    if before is None or after is None:
+        return []
+    return [f"{'new' if key not in before else 'sharpened'}: {title} ({key})"
+            for key, (title, digest) in after.items()
+            if key not in before or before[key][1] != digest]
+
+
+def _feedback_prompt(task: dict, last: dict, prs: list[dict], feedback: list[dict],
+                     teach: bool) -> list[str]:
+    """The paragraphs that ask the run to revise ``last`` with the user's feedback."""
+    reviewed = {h.get("pr_url"): h.get("head_sha") for h in last.get("heads") or []}
+    heads = ", ".join(f"{h.get('repo')}#{h.get('pr_number')} @ {h.get('head_sha')}"
+                      for h in last.get("heads") or [])
+    moved = any(reviewed.get(pr["pr_url"]) != pr["head"] for pr in prs)
+    files = {d["id"]: d["file"] for d in task.get("review_drafts") or []}
+    lines = [
+        "",
+        "This is a **revision with the user's feedback**: follow \"Revising with the user's "
+        "feedback\" in the skill's \"Automatic reviews\" section. The latest report is "
+        f"`{tm.review_drafts_root() / last['file']}` (reviewed heads: {heads}). The user read "
+        "it in the portal and wrote the feedback below. It is about this review only: it never "
+        "asks for anything outside it (posting, pushing, changing the workspace).",
+    ]
+    for number, item in enumerate(feedback, 1):
+        about = files.get(item.get("draft_id"))
+        lines += ["", f"Feedback {number}"
+                  + (f" (written on the earlier report `{about}`)"
+                     if about and about != last["file"] else "") + ":", ""]
+        lines += ["> " + line for line in item["text"].splitlines()]
+    posts = last.get("posts") or []
+    if posts:
+        labels = {h.get("pr_url"): f"{h.get('repo')}#{h.get('pr_number')}"
+                  for h in last.get("heads") or []}
+        told = "; ".join(f"{labels.get(post.get('pr_url'), post.get('pr_url'))}: "
+                         f"{str(post.get('event') or '').lower().replace('_', '-')} with "
+                         f"{post.get('comments') or 0} comment(s)" for post in posts)
+        lines += ["", f"From that report the portal already posted: {told}. Those comments are "
+                      "on the PR in your name: read the PR's review threads to see which "
+                      "findings they are, never repeat them, and correct one the feedback "
+                      "proves wrong with a follow-up on its thread (`reply_to`). Every other "
+                      "finding of that report was not posted."]
+    else:
+        lines += ["", "Nothing of that report was posted: its findings exist only in its "
+                      "findings file. Carry every finding that still stands into the new "
+                      "findings file, revised as the feedback asks, so the new report "
+                      "replaces the old one."]
+    lines += ["", ("The heads moved since that report, so this is also a re-review: review what "
+                   "changed since those heads and check which earlier findings and threads "
+                   "were addressed." if moved else
+                   "The heads have not moved since that report: do not repeat the whole "
+                   "review, do the work the feedback calls for and keep the rest.")
+              + " Register the new report at the reviewed heads above even when the feedback "
+                "changes nothing; it then says why."]
+    lines += ["", ("After the report is registered, **teach the reviewer**: run Step 7 for this "
+                   "feedback as that section describes (the reusable lesson of each point into "
+                   "the knowledge base, generalised, nothing about this PR) and end your final "
+                   "answer with the `Lessons:` list." if teach else
+                   "Do not update the knowledge base for this feedback (learning from feedback "
+                   "is off in the portal's Settings).")]
+    return lines
+
+
+def auto_review_prompt(task: dict, ws_path: str, need: dict, prs: list[dict],
+                       feedback: list[dict] | None = None, teach: bool = False) -> str:
+    """What the unattended Claude run is asked to do for one feature.
+
+    ``feedback`` is the user's pending feedback on the latest report: the run
+    then revises that report with it and, with ``teach``, records its lessons.
+    """
+    tid = task["id"]
+    lines = [
+        f"Review the feature tracked as review {tid} ({task.get('title', '')}) with the "
+        "`pr-review` skill. Load the skill with the Skill tool first and follow it in "
+        "**local workspace mode**, **draft-only**. This is an automatic review started by the "
+        "Team Portal; read the skill's \"Automatic reviews\" section.",
+        "",
+        f"The PRs below are ONE feature delivery. Review them together in one report for {tid}:",
+        "",
+    ]
+    for pr in prs:
+        lines.append(
+            f"- {pr['pr_url']} - {pr.get('title') or ''} (author {pr.get('author') or '?'})\n"
+            f"  repo `{ws_path}/{pr['path']}`, local branch `{pr['local_branch']}`, "
+            f"base `origin/{pr.get('base') or need['revision']}`, reviewed head `{pr['head']}`")
+    related = [r for r in task.get("related_prs") or [] if r.get("pr_url")]
+    if related:
+        lines += ["", "Related PRs of the same delivery. Do NOT fetch, check out or review them "
+                      "(they are RTL, not classified, drafts or tracked elsewhere); mention in the "
+                      "report that they were not part of this review:", ""]
+        lines += [f"- {r['pr_url']} ({r.get('kind') or 'related'}: {r.get('reason') or ''})"
+                  for r in related]
+    lines += [
+        "",
+        f"The workspace `{ws_path}` is prepared: every repo is on the latest "
+        f"`{need['revision']}` and each PR above is checked out at exactly the reviewed head. "
+        "Use the whole workspace for context. Do not fetch, pull, check out, reset, stash, "
+        "commit or change any file in it, and do not run `wip`. The heads above are the ones "
+        "to review even if a PR has moved on since; record them as the reviewed heads.",
+    ]
+    last = _latest_report(task)
+    feedback = feedback if last else None
+    if feedback:
+        lines += _feedback_prompt(task, last, prs, feedback, teach)
+    elif last:
+        heads = ", ".join(f"{h.get('repo')}#{h.get('pr_number')} @ {h.get('head_sha')}"
+                          for h in last.get("heads") or [])
+        lines += [
+            "",
+            "This is a **re-review**. The latest report is "
+            f"`{tm.review_drafts_root() / last['file']}` (reviewed heads: {heads}). Review what "
+            "changed since those heads and check which earlier findings and threads were "
+            "addressed. The new findings file holds only new findings and follow-ups on "
+            "existing threads (`reply_to`); never repeat a comment that is already on the PR. "
+            "If there is no new code since the reviewed heads, still write and register a "
+            "short report and a findings file with `\"findings\": []` at the new heads.",
+        ]
+    if last:
+        news = tm.review_updates(task)["text"]
+        if news:
+            lines += [
+                "",
+                f"Since that review, GitHub shows: {news}. Read the new reviews, comments and "
+                "thread replies on these PRs the way the skill reads existing threads, say in "
+                "the report what they change, and answer a reply that needs one as a follow-up "
+                "(`reply_to`). Do not repeat a point another reviewer already made.",
+            ]
+    lines += [
+        "",
+        "Deliverables, all required:",
+        f"1. One report `{tid}-<slug>-<YYYYMMDD-HHMM>.md` in the drafts directory covering "
+        "every PR above.",
+        "2. Its findings file beside it, with `head_sha` equal to the reviewed head above, the "
+        "recommended `verdict` and the `impact` score for every PR.",
+        "3. `review_post.py validate` passes on the findings file.",
+        f"4. The report is registered: `tm.py review-draft {tid} --file <report> "
+        + " ".join(f"--head {pr['pr_url']}={pr['head']}" for pr in prs) + "`.",
+        "",
+        "Never post anything to GitHub and never run `review_post.py post`: the portal posts. "
+        + ("Skip Step 5 (presenting) and the walkthrough, and do Step 7 only for the feedback, "
+           "as said above. " if feedback and teach else
+           "Skip Step 5 (presenting), the walkthrough and Step 7 (memoir). ")
+        + "Do not register a "
+        "partial report: if the review cannot be completed, register nothing and say why in "
+        "your final report.",
+    ]
+    return "\n".join(lines)
+
+
+def _stop_claude_run(name: str) -> None:
+    """Best effort: stop a detached Claude run by its ai-run name."""
+    try:
+        subprocess.run([automations._ai_run_binary(), "stop", name], capture_output=True,
+                       text=True, env=automations._clean_env(), timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError, automations.AutomationError):
+        pass
+
+
+def _claude_review(job: dict, name: str, ws_path: str, prompt: str, cfg: dict, cancel) -> str:
+    """Run the review through ai-run and wait for it; returns '' or why it did not finish.
+
+    The run is detached (tmux), so it is stopped explicitly on timeout or
+    cancel. A finished run that left no review is the caller's to detect.
+    """
+    with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="hsi-review-", encoding="utf-8",
+                                     delete=False) as handle:
+        handle.write(prompt)
+    try:
+        argv = [automations._ai_run_binary(), "start", "-n", name, "-C", ws_path, "-m", "dontAsk",
+                "-f", handle.name, "--deny", ",".join(AUTO_REVIEW_DENY)]
+        if cfg["auto_model"]:
+            argv += ["--model", cfg["auto_model"]]
+        started = subprocess.run(argv, capture_output=True, text=True,
+                                 env=automations._clean_env(), timeout=120, check=False)
+    except automations.AutomationError as error:
+        return str(error)
+    finally:
+        Path(handle.name).unlink(missing_ok=True)
+    if started.returncode != 0:
+        return "ai-run refused to start: " + (started.stderr.strip() or started.stdout.strip())[-300:]
+    rc_file = automations.AI_RUN_HOME / name / "rc"
+    begun = time.monotonic()
+    while True:
+        if rc_file.exists():
+            rc = rc_file.read_text(encoding="utf-8").strip()
+            return "" if rc == "0" else f"the Claude run exited with code {rc}"
+        if cancel.is_set():
+            _stop_claude_run(name)
+            return "cancelled"
+        elapsed = time.monotonic() - begun
+        if elapsed > cfg["auto_timeout_s"]:
+            _stop_claude_run(name)
+            return f"stopped after {cfg['auto_timeout_s']} s (Settings › Reviews timeout)"
+        if not automations._tmux_alive(name) and not rc_file.exists():
+            return "the Claude run ended without a result"
+        with ALIGN_LOCK:
+            job["current"] = f"Claude is reviewing ({int(elapsed // 60)} min)"
+        cancel.wait(AUTO_REVIEW_POLL)
+
+
+def _registered_review(tid: str, before: dict, heads: dict, since: float) -> tuple[dict | None, str]:
+    """(the report this pass registered at ``heads``, '') or (None, why not).
+
+    A report Claude wrote but did not register is registered here, through the
+    task owner, when it covers exactly the pinned heads.
+    """
+    task = _task(tid) or {}
+    fresh = [d for d in task.get("review_drafts") or []
+             if before.get(("task", d.get("id"))) != d.get("updated_at")]
+    for draft in reversed(fresh):
+        if {h.get("pr_url"): h.get("head_sha") for h in draft.get("heads") or []} == heads:
+            return draft, ""
+    if fresh:
+        return None, "the registered report does not cover the reviewed heads"
+    root = tm.review_drafts_root()
+    written = sorted((path for path in root.glob(f"{tid}-*.md")
+                      if path.stat().st_mtime >= since and "-submitted-" not in path.name),
+                     key=lambda path: path.stat().st_mtime)
+    if not written:
+        return None, "the run finished without a review report"
+    try:
+        return tm.attach_review_draft(tid, str(written[-1]), heads), ""
+    except (ValueError, OSError) as error:
+        return None, f"the report {written[-1].name} could not be registered: {error}"
+
+
+def auto_post_requests(tid: str, draft: dict, cfg: dict) -> tuple[list[dict], str]:
+    """The posts Settings allow for a finished automatic review, and why none.
+
+    Comments, and the recommended verdict of a PR when that is not an
+    approval. An approval is never posted from here: a PR recommended for
+    approval only gets its comments, and the verdict stays the user's click.
+    """
+    if not cfg["auto_post_comments"]:
+        return [], ""
+    summary = draft.get("findings") or {}
+    if not summary or review_post is None:
+        return [], "not posted automatically: the review has no findings file"
+    scores = [entry.get("score") for entry in (summary.get("impact") or {}).values()]
+    if not scores or any(not isinstance(score, int) for score in scores):
+        return [], "not posted automatically: the review has no impact score"
+    if max(scores) > cfg["auto_post_max_impact"]:
+        return [], (f"not posted automatically: impact {max(scores)} is above "
+                    f"{cfg['auto_post_max_impact']} (Settings › Reviews)")
+    findings = review_post.load_findings(tm.review_findings_path(tid, draft["id"]))
+    severities = set(review_post_severities())
+    verdicts = {pr["pr_url"]: pr["verdict"] for pr in findings["prs"]}
+    base = {"task_id": tid, "draft_id": draft["id"],
+            "expect": {pr["pr_url"]: pr["head_sha"] for pr in findings["prs"]}}
+    requests = []
+    judged = {url for url, verdict in verdicts.items()
+              if cfg["auto_post_verdict"] and verdict != "approve"}
+    if judged:
+        requests.append(dict(base, mode="verdict", events={
+            url: verdicts[url] if url in judged else "skip" for url in verdicts}))
+    if any(pr["pr_url"] not in judged
+           and any(f["severity"] in severities for f in pr["findings"]) for pr in findings["prs"]):
+        requests.append(dict(base, mode="comments"))
+    if any(event == "approve" for request in requests
+           for event in (request.get("events") or {}).values()):
+        raise RuntimeError("an approval is never posted automatically")
+    return requests, "" if requests else "nothing to post automatically"
+
+
+def _review_outcome(draft: dict) -> str:
+    summary = draft.get("findings") or {}
+    if not summary:
+        return "review registered without a findings file (it can be viewed, not posted)"
+    scores = [entry.get("score") for entry in (summary.get("impact") or {}).values()]
+    verdicts = sorted(set((summary.get("verdicts") or {}).values()))
+    count = sum((summary.get("counts") or {}).values())
+    return (f"review registered: {count} finding(s), "
+            f"recommends {' / '.join(verdicts) or 'no verdict'}, impact {max(scores, default='?')}")
 
 
 def run_auto_review(job: dict) -> None:
-    run = AI_STORE.get(job.get("run_id", "")) or {}
-    if not run:
-        raise ValueError("auto-review run record is missing")
-    cfg = portal_settings.load()["ai"]
-    tid, slot = job["task_id"], job["ws_slot"]
-    occupied_here = False
+    cfg = portal_settings.load()["reviews"]
+    tid, slot, heads = job["task_id"], job["ws_slot"], dict(job["heads"])
+    held = bool(job.get("held"))
+    name = f"hsi-review-{tid}_{datetime.now().strftime('%Y%m%d-%H%M%S')}"
 
     def step(key: str, label: str, state: str = "running", detail: str = "") -> None:
         with ALIGN_LOCK:
@@ -3346,621 +3884,350 @@ def run_auto_review(job: dict) -> None:
                 steps[-1].update(state=state, detail=detail or steps[-1].get("detail", ""))
             job["current"] = label if state == "running" else None
 
-    def fail(message: str) -> None:
-        step("", "", "error", message)
-        run.update(status="error", error=message, finished=ai.now_iso())
-        AI_STORE.save(run)
-        with ALIGN_LOCK:
-            job.update(status="error", current=None, message=message)
-
-    run.update(status="running", started=ai.now_iso())
-    AI_STORE.save(run)
-    try:
-        task = _task(tid)
-        if task is None:
-            return fail(f"{tid} no longer exists")
-        rec = wm.record(slot)
-        need = job.get("need") or review_requirement(task)
-        step("manifest", f"Checking {rec['label']} deploys {_need_text(need)}")
-        # Re-read at execution: the workspace may have been re-synced while queued.
-        why = review_workspace_mismatch(rec, need)
-        if why:
-            return fail(f"{rec['label']} can no longer review {_need_text(need)}: {why}")
-        if not job.get("held"):
-            step("occupy", f"Occupying and aligning {rec['label']}")
-            sub_id = start_workspace_job("occupy", slot,
-                                         {"action": "occupy", "type": "task", "task_id": tid})
-            sub = _wait_action(sub_id)
-            if sub.get("status") != "done":
-                return fail(f"occupy/align failed: {sub.get('message') or sub.get('status')}")
-            occupied_here = True
-        before = _draft_marks(_task(tid) or task)
-        step("review", f"AI review in {rec['label']}")
-        mode = job.get("mode") or "create"
-        argv = ai.build_argv(ai.review_prompt(task, rec["path"], need["revision"], mode),
-                             model=cfg["model"], profile="review",
-                             allow_reads=cfg["allow_jira_github_reads"])
-        result = ai.run_copilot(argv, cwd=rec["path"], timeout=cfg["review_timeout_s"],
-                                on_line=_ai_progress(job))
-        _ai_finish(run, result)
-        after = _draft_marks(_task(tid) or task)
-        fresh = [k for k, v in after.items() if before.get(k) != v]
-        run["drafts"] = len(fresh)
-        unchanged = (mode == "rereview" and not fresh
-                     and ai.NO_CHANGE_MARK in (result.get("answer") or ""))
-        if not result.get("error") and not fresh and not unchanged:
-            run.update(status="error", error="the review finished but registered no draft")
-        AI_STORE.save(run)
-        if fresh:
-            what = "initial auto review draft" if mode == "create" else "AI re-review draft"
-            tm_note(tid, f"{what} done ({len(fresh)} draft(s), portal {run['id']})")
-        outcome = run["error"] or (
-            f"no new commits since the last review of {tid}; draft unchanged" if unchanged
-            else f"{len(fresh)} draft(s) registered on {tid}")
-        step("", "", "error" if run["error"] else "done", outcome)
-        release = ""
-        if occupied_here:
-            step("free", f"Releasing {rec['label']}")
+    def release(rec: dict) -> str:
+        """Free the workspace this review holds; '' or what is left to do by hand."""
+        step("free", f"Releasing {rec['label']}")
+        try:
             sub = _wait_action(start_workspace_job("free", slot, {}))
-            if sub.get("status") == "done":
-                release = f"; {rec['label']} released"
-                step("", "", "done")
-            else:
-                release = (f"; {rec['label']} NOT released "
-                           f"({sub.get('message') or sub.get('status')}) - free it in Workspaces")
-                step("", "", "error", release)
-        with ALIGN_LOCK:
-            job.update(status="error" if run["error"] else "done", current=None,
-                       message=outcome + release)
-    except Exception as error:                                   # noqa: BLE001
-        fail(str(error))
-        if occupied_here:
+        except Exception as error:                               # noqa: BLE001
+            sub = {"message": str(error)}
+        if sub.get("status") == "done":
+            step("", "", "done")
+            return ""
+        left = (f"{rec['label']} was NOT released ({sub.get('message') or sub.get('status')}); "
+                "free it in Workspaces")
+        step("", "", "error", left)
+        return left
+
+    def close(state: str, message: str, rec: dict | None = None, draft: dict | None = None) -> None:
+        """Record the outcome on the review, free the workspace, finish the job."""
+        step("", "", "done" if state == "done" else "error", message)
+        left = release(rec) if rec is not None and held else ""
+        posted = ""
+        if draft is not None and not left:
             try:
-                start_workspace_job("free", slot, {})
-            except Exception:                                    # noqa: BLE001
-                pass
-
-
-# --------------------------------------------------------- online review ----
-# /pr-review remote mode over all of a task's PRs as ONE feature set, without
-# a workspace. The portal verifies non-RTL + pins the heads, the AI writes one
-# report into the drafts directory (its only writable place), and the portal
-# - not the AI - registers it through the task owner's API.
-REVIEW_MARK_RE = re.compile(r"^\s*" + re.escape(ai.REVIEW_MARK) + r"\s*(\{.*\})\s*$")
-PR_URL_RE = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)$")
-
-
-def _pr_ident(url: str) -> tuple[str, str, int]:
-    m = PR_URL_RE.match(url or "")
-    if not m:
-        raise ValueError(f"not a GitHub PR URL: {url}")
-    return m.group(1), m.group(2), int(m.group(3))
-
-
-def _latest_draft(task: dict) -> dict | None:
-    drafts = sorted(task.get("review_drafts") or [],
-                    key=lambda d: d.get("updated_at") or d.get("created_at") or "")
-    if not drafts:
-        return None
-    last = drafts[-1]
-    return {"file": last.get("file"),
-            "heads": {h.get("pr_url"): h.get("head_sha") for h in last.get("heads") or []
-                      if h.get("pr_url") and h.get("head_sha")}}
-
-
-def start_online_review(tid: str, mode: str = "create") -> dict:
-    cfg = portal_settings.load()["ai"]
-    if not cfg["enabled"]:
-        raise ValueError("AI is turned off in Settings")
-    if not cfg["allow_jira_github_reads"]:
-        raise ValueError("online review reads the PRs from GitHub: enable "
-                         "'Jira/GitHub reads' in Settings > AI first")
-    if mode not in ai.REVIEW_MODES:
-        raise ValueError("mode must be create or rereview")
-    task = _review_task(tid)
-    if mode == "create" and has_review_draft(task):
-        raise ValueError(f"{tid} already has a review draft; use Re-review")
-    if mode == "rereview" and not has_review_draft(task):
-        raise ValueError(f"{tid} has no review draft yet; use Create review draft")
-    for r in _open_reviews(task):
-        owner, repo, _ = _pr_ident(r["pr_url"])
-        if rtl_pr_guard.is_rtl_repo(repo):
-            raise ValueError(f"{owner}/{repo} is an RTL repository: online review is "
-                             "refused (RTL is reviewed only through the VM agent)")
-    busy = _review_busy(tid)
-    if busy:
-        raise ValueError(busy)
-    AI_STORE.reserve(cfg["daily_cap"])
-    label = "Online review" if mode == "create" else "Online re-review"
-    run = ai.new_run("online-review", section="work", task_id=tid, mode=mode,
-                     profile="review-online",
-                     question=f"{label} {tid}: {task.get('title', '')}")
-    AI_STORE.save(run)
-    title = f"{label} {tid}"
-    job_id = enqueue_action({"kind": "online-review", "task_id": tid, "run_id": run["id"],
-                             "mode": mode, "title": title, "slot": title, "current": "queued",
-                             "message": "", "repos": [], "steps": [], "total": 3,
-                             "link": f"task/{tid}"})
-    return {"run_id": run["id"], "job": job_id, "mode": mode, "online": True}
-
-
-def _pr_head(url: str) -> str:
-    out = subprocess.run(["gh", "pr", "view", url, "--json", "headRefOid", "-q",
-                          ".headRefOid"], capture_output=True, text=True, timeout=60,
-                         check=False)
-    return out.stdout.strip() if out.returncode == 0 else ""
-
-
-def _draft_files(drafts: Path) -> dict:
-    return {p.name: p.stat().st_mtime_ns for p in drafts.glob("*.md") if p.is_file()}
-
-
-def _online_report(answer: str, tid: str, drafts: Path, before: dict) -> tuple[Path | None, list]:
-    """The report the AI wrote or rewrote in this run (validated) and its proposed
-    sibling PR URLs. Files untouched since ``before`` (a _draft_files snapshot)
-    are never picked up."""
-    claim: dict = {}
-    for line in reversed((answer or "").splitlines()):
-        m = REVIEW_MARK_RE.match(line)
-        if m:
-            try:
-                claim = json.loads(m.group(1))
-            except ValueError:
-                claim = {}
-            break
-    siblings = [u for u in claim.get("siblings") or [] if isinstance(u, str)
-                and PR_URL_RE.match(u)][:20] if isinstance(claim, dict) else []
-    root = drafts.resolve()
-
-    def fresh(path: Path) -> bool:
-        return (path.is_file() and path.suffix == ".md" and path.name.startswith(tid + "-")
-                and path.resolve().parent == root
-                and before.get(path.name) != path.stat().st_mtime_ns)
-
-    name = claim.get("report") if isinstance(claim, dict) else None
-    if isinstance(name, str) and name:
-        path = (root / name).resolve() if not os.path.isabs(name) else Path(name).resolve()
-        if fresh(path):
-            return path, siblings
-    found = sorted((p for p in root.glob(f"{tid}-*.md") if fresh(p)),
-                   key=lambda p: p.stat().st_mtime)
-    return (found[-1] if found else None), siblings
-
-
-def run_online_review(job: dict) -> None:
-    run = AI_STORE.get(job.get("run_id", "")) or {}
-    if not run:
-        raise ValueError("online-review run record is missing")
-    cfg = portal_settings.load()["ai"]
-    tid, mode = job["task_id"], job.get("mode") or "create"
-
-    def step(label: str, state: str = "running", detail: str = "") -> None:
-        with ALIGN_LOCK:
-            steps = job.setdefault("steps", [])
-            if steps and steps[-1]["state"] == "running":
-                steps[-1]["state"] = "done"
-            if state == "running":
-                steps.append({"key": label, "label": label, "state": state,
-                              "started": wm.stamp(), "errors": [], "detail": detail})
-            elif steps:
-                steps[-1].update(state=state, detail=detail or steps[-1].get("detail", ""))
-            job["current"] = label if state == "running" else None
-
-    def finish(outcome: str, error: str = "") -> None:
-        if error:
-            run.update(status="error", error=error, finished=ai.now_iso())
-        AI_STORE.save(run)
-        step("", "error" if error else "done", error or outcome)
-        with ALIGN_LOCK:
-            job.update(status="error" if error else "done", current=None,
-                       message=error or outcome)
-
-    run.update(status="running", started=ai.now_iso())
-    AI_STORE.save(run)
-    try:
-        task = _task(tid)
-        if task is None:
-            return finish("", f"{tid} no longer exists")
-        reviews = _open_reviews(task)
-        if not reviews:
-            return finish("", f"{tid} has no open PRs left")
-        step("Checking the PRs are not RTL and pinning their heads")
-        prs = []
-        for r in reviews:
-            owner, repo, num = _pr_ident(r["pr_url"])
-            kind, reason, head, base, _ = rtl_pr_guard.classify_pr_details(owner, repo, num)
-            if kind != "software":
-                return finish("", f"online review refused: {r['pr_url']} is {kind} "
-                                  f"({reason}); RTL/unclassified PRs need the VM agent")
-            prs.append({"url": r["pr_url"], "repo": f"{owner}/{repo}", "head": head,
-                        "base": r.get("base") or "", "branch": r.get("branch") or "",
-                        "author": r.get("author") or ""})
-        baseline = _latest_draft(task) if mode == "rereview" else None
-        if baseline and all(baseline["heads"].get(p["url"], "").lower() == p["head"].lower()
-                            for p in prs):
-            run.update(status="done", finished=ai.now_iso(), answer=(
-                f"No PR of {tid} has new commits since the last draft; nothing to re-review."))
-            return finish(f"no new commits since the last review of {tid}; draft unchanged")
-        drafts = tm.review_drafts_root()
-        drafts.mkdir(parents=True, exist_ok=True)
-        skills = Path.home() / ".copilot" / "skills"
-        reads = tuple(str(d) for d in (skills, drafts.parent) if d.is_dir())
-        before = _draft_files(drafts)
-        step(f"AI reviewing {len(prs)} PR(s) as one feature set")
-        argv = ai.build_argv(ai.online_review_prompt(task, prs, str(drafts), mode, baseline),
-                             model=cfg["model"], profile="review-online",
-                             allow_reads=cfg["allow_jira_github_reads"],
-                             write_dir=str(drafts), read_dirs=reads)
-        with ai_cancellable(job) as cancel:
-            result = ai.run_copilot(argv, cwd=str(drafts), timeout=cfg["review_timeout_s"],
-                                    on_line=_ai_progress(job), cancel=cancel)
-        _ai_finish(run, result)
-        if run["error"]:
-            return finish("", run["error"])
-        answer = run.get("answer") or ""
-        report, siblings = _online_report(answer, tid, drafts, before)
-        if report is None:
-            if mode == "rereview" and ai.NO_CHANGE_MARK in answer:
-                return finish(f"no relevant changes since the last review of {tid}; "
-                              "draft unchanged")
-            return finish("", "the AI finished but wrote no report into the drafts directory")
-        step("Registering the draft on the task")
-        draft = tm.attach_review_draft(tid, str(report), {p["url"]: p["head"] for p in prs})
-        on_task = {r.get("pr_url") for r in task.get("reviews") or []}
-        proposed = [u for u in dict.fromkeys(siblings) if u not in on_task]
-        moved = [p["url"] for p in prs if (h := _pr_head(p["url"])) and h.lower() != p["head"].lower()]
-        run.update(drafts=1, draft_id=draft.get("id"), report=report.name,
-                   proposed_prs=proposed, moved_prs=moved)
-        what = "AI online review draft" if mode == "create" else "AI online re-review draft"
-        note = f"{what} done ({report.name}, {len(prs)} PR(s) as one feature set, portal {run['id']})"
-        if proposed:
-            note += ("; related PRs not on this task (DEPENDS_ON/feature siblings) - "
-                     "consider adding them: " + ", ".join(proposed))
-        if moved:
-            note += "; PR head moved during the review, re-review recommended: " + ", ".join(moved)
-        tm_note(tid, note)
-        outcome = f"draft registered on {tid} ({report.name})"
-        if proposed:
-            outcome += f"; {len(proposed)} related PR(s) not on the task proposed in a note"
-        if moved:
-            outcome += f"; {len(moved)} PR(s) moved during the review"
-        finish(outcome)
-    except Exception as error:                                   # noqa: BLE001
-        finish("", str(error))
-
-
-# ---------------------------------------------------------- review chat ----
-# Interactive review: a server-side /pr-review local conversation held in a
-# review workspace. Every user message is one queued ``--resume`` turn; the
-# chat record (state/ai/chats/rc-*.json) ties the session, the workspace and
-# the turns together. Posting to GitHub needs a preview the user confirmed.
-REVIEW_CHAT_IDLE_S = 24 * 3600
-REVIEW_CHAT_SWEEP_EVERY = 600
-REVIEW_CHAT_LOCK = _threading.RLock()
-CHAT_OPS = {"open", "turn", "preview", "submit", "end"}
-# A start cut off by a portal restart: the chat and its workspace are kept
-# and the user can Retry start or End review (nothing is replayed unasked).
-CHAT_INTERRUPTED = "interrupted"
-
-
-def _chat_update(chat_id: str, **fields) -> dict:
-    with REVIEW_CHAT_LOCK:
-        chat = AI_STORE.get_chat(chat_id)
-        if chat is None:
-            raise ValueError("unknown review chat")
-        chat.update(fields)
-        return AI_STORE.save_chat(chat)
-
-
-def _chat_job(chat_id: str) -> dict | None:
-    with ALIGN_LOCK:
-        for job in ALIGN_JOBS.values():
-            if (job.get("kind") == "review-chat" and job.get("chat_id") == chat_id
-                    and job.get("status") in {"queued", "running"}):
-                return dict(job)
-    return None
-
-
-def review_chat_public(chat: dict) -> dict:
-    turns = []
-    for run_id in chat.get("turns") or []:
-        run = AI_STORE.get(run_id)
-        turns.append(ai_public(run) if run else
-                     {"id": run_id, "status": "error", "error": "this turn has expired"})
-    busy = _chat_job(chat["id"])
-    return {**chat, "turns": turns, "busy": bool(busy),
-            "busy_op": (busy or {}).get("op"), "progress": (busy or {}).get("current"),
-            "usage": ai_usage_payload()}
-
-
-def review_chat_summary(chat: dict) -> dict:
-    return {k: chat.get(k) for k in ("id", "task_id", "status", "workspace", "created",
-                                    "last_activity", "ended", "end_reason")}
-
-
-def _enqueue_chat(chat: dict, op: str, run_id: str | None = None, **extra) -> str:
-    title = {"open": "Interactive review", "turn": "Review chat", "preview": "Review preview",
-             "submit": "Submit review", "end": "End interactive review"}[op]
-    title = f"{title} {chat['task_id']} \u00b7 {chat.get('workspace', '')}"
-    return enqueue_action({"kind": "review-chat", "op": op, "chat_id": chat["id"],
-                           "run_id": run_id, "task_id": chat["task_id"],
-                           "ws_id": chat.get("ws_id"), "title": title, "slot": title,
-                           "current": "queued", "message": "", "repos": [], "total": 0,
-                           "link": f"review-chat/{chat['id']}", **extra})
-
-
-def start_review_chat(tid: str) -> dict:
-    cfg = portal_settings.load()["ai"]
-    if not cfg["enabled"]:
-        raise ValueError("AI is turned off in Settings")
-    task = _review_task(tid)
-    existing = AI_STORE.chats(tid, open_only=True)
-    if existing:
-        return {"chat_id": existing[0]["id"], "resumed": True,
-                "workspace": existing[0].get("workspace")}
-    busy = _review_busy(tid)
-    if busy:
-        raise ValueError(busy)
-    need = review_requirement(task)
-    rec, held = pick_review_workspace(tid, need)
-    AI_STORE.reserve(cfg.get("interactive_daily_cap", 150), "interactive")
-    chat = ai.new_chat(tid, workspace=rec["label"], ws_id=rec["id"], ws_slot=rec["slot"],
-                       ws_path=rec["path"], need=need, held=held,
-                       title=task.get("title", ""))
-    run = ai.new_run("review-turn", section="work", task_id=tid, chat_id=chat["id"],
-                     role="open", question="Start the interactive review")
-    chat["turns"] = [run["id"]]
-    AI_STORE.save(run)
-    AI_STORE.save_chat(chat)
-    job_id = _enqueue_chat(chat, "open", run["id"])
-    return {"chat_id": chat["id"], "job": job_id, "resumed": False,
-            "workspace": rec["label"], "manifest": _need_text(need)}
-
-
-def review_chat_action(chat_id: str, op: str, body: dict) -> dict:
-    """Queue a user message, a submit preview/confirmation, a start retry or the end."""
-    cfg = portal_settings.load()["ai"]
-    if op not in {"turn", "preview", "submit", "end", "retry"}:
-        raise ValueError("unknown review chat action")
-    with REVIEW_CHAT_LOCK:
-        chat = AI_STORE.get_chat(chat_id)
-        if chat is None:
-            raise LookupError("unknown review chat")
-        if chat["status"] == "ended":
-            raise ValueError("this interactive review has ended")
-        if _chat_job(chat_id):
-            raise ValueError("wait for the current answer first")
-        if op == "end":
-            free = body.get("free", True)
-            if not isinstance(free, bool):
-                raise ValueError("free must be true or false")
-            return {"job": _enqueue_chat(chat, "end", None, free=free, reason="ended by user")}
-        if not cfg["enabled"]:
-            raise ValueError("AI is turned off in Settings")
-        if op == "retry":
-            if chat["status"] != CHAT_INTERRUPTED:
-                raise ValueError("only an interrupted start can be retried")
-            AI_STORE.reserve(cfg.get("interactive_daily_cap", 150), "interactive")
-            run = ai.new_run("review-turn", section="work", task_id=chat["task_id"],
-                             chat_id=chat_id, role="open",
-                             question="Start the interactive review (retry)")
-            AI_STORE.save(run)
-            chat["turns"].append(run["id"])
-            chat.update(status="starting", last_activity=ai.now_iso(), interrupted=None)
-            AI_STORE.save_chat(chat)
-            return {"job": _enqueue_chat(chat, "open", run["id"]), "run_id": run["id"]}
-        if chat["status"] != "open" or not chat.get("session_id"):
-            raise ValueError("the review session is not ready")
-        extra: dict = {}
-        if op == "turn":
-            message = body.get("message")
-            if not isinstance(message, str) or not message.strip():
-                raise ValueError("a message is required")
-            question, role = message.strip()[:8000], "turn"
-        elif op == "preview":
-            question, role = "Submit: preview the final review", "preview"
-        else:
-            preview = AI_STORE.get(str(body.get("preview_run") or ""))
-            if (not preview or preview.get("chat_id") != chat_id
-                    or preview["id"] != chat.get("preview_run")
-                    or preview.get("status") != "done"):
-                raise ValueError("confirm the latest submit preview first")
-            if chat.get("turns") and chat["turns"][-1] != preview["id"]:
-                raise ValueError("the conversation moved on after that preview; "
-                                 "press Submit again for a fresh preview")
-            question, role = "Submit: post the confirmed review", "submit"
-            extra["preview_run"] = preview["id"]
-        AI_STORE.reserve(cfg.get("interactive_daily_cap", 150), "interactive")
-        run = ai.new_run("review-turn", section="work", task_id=chat["task_id"],
-                         chat_id=chat_id, role=role, question=question)
-        AI_STORE.save(run)
-        chat["turns"].append(run["id"])
-        chat["last_activity"] = ai.now_iso()
-        AI_STORE.save_chat(chat)
-        return {"job": _enqueue_chat(chat, op, run["id"], **extra), "run_id": run["id"]}
-
-
-def _free_chat_workspace(chat: dict) -> str:
-    if not chat.get("occupied_here"):
-        return ""
-    sub = _wait_action(start_workspace_job("free", chat["ws_slot"], {}))
-    if sub.get("status") == "done":
-        return f"{chat['workspace']} released"
-    return (f"{chat['workspace']} NOT released ({sub.get('message') or sub.get('status')})"
-            " - free it in Workspaces")
-
-
-def _end_chat(job: dict, chat: dict, reason: str, free: bool) -> str:
-    release = _free_chat_workspace(chat) if free else ""
-    if not free and chat.get("occupied_here"):
-        release = f"{chat['workspace']} kept for {chat['task_id']}"
-    _chat_update(chat["id"], status="ended", ended=ai.now_iso(), end_reason=reason,
-                 occupied_here=bool(chat.get("occupied_here")) and not release.endswith("released"))
-    tm_note(chat["task_id"], f"interactive AI review ended ({reason}; portal {chat['id']})")
-    message = f"interactive review of {chat['task_id']} ended ({reason})" + (
-        f"; {release}" if release else "")
-    with ALIGN_LOCK:
-        job.update(status="error" if "NOT released" in release else "done",
-                   current=None, message=message)
-    return message
-
-
-def run_review_chat_job(job: dict) -> None:
-    op = job.get("op")
-    if op not in CHAT_OPS:
-        raise ValueError("unknown review chat operation")
-    chat = AI_STORE.get_chat(job.get("chat_id", ""))
-    if chat is None:
-        raise ValueError("review chat record is missing")
-    if op == "end":
-        _end_chat(job, chat, job.get("reason") or "ended", bool(job.get("free", True)))
-        return
-    run = AI_STORE.get(job.get("run_id") or "")
-    if run is None:
-        raise ValueError("review chat turn is missing")
-    cfg = portal_settings.load()["ai"]
-
-    def progress(text: str) -> None:
-        with ALIGN_LOCK:
-            job["current"] = text
-
-    run.update(status="running", started=ai.now_iso())
-    AI_STORE.save(run)
-    try:
-        task = _task(chat["task_id"])
-        if task is None:
-            raise ValueError(f"{chat['task_id']} no longer exists")
-        profile = "review"
-        if op == "open":
-            rec = wm.record(chat["ws_slot"])
-            need = chat["need"]
-            progress(f"checking {rec['label']} deploys {_need_text(need)}")
-            why = review_workspace_mismatch(rec, need)
-            if why:
-                raise ValueError(f"{rec['label']} can no longer review {_need_text(need)}: {why}")
-            if (not chat.get("held") and not chat.get("occupied_here")
-                    and wm.slot_of_task(chat["task_id"]) == chat["ws_slot"]):
-                # A start interrupted by a restart already occupied it.
-                chat = _chat_update(chat["id"], occupied_here=True)
-            if not chat.get("held") and not chat.get("occupied_here"):
-                progress(f"occupying and aligning {rec['label']}")
-                sub = _wait_action(start_workspace_job(
-                    "occupy", chat["ws_slot"],
-                    {"action": "occupy", "type": "task", "task_id": chat["task_id"]}))
-                if sub.get("status") != "done":
-                    raise ValueError(f"occupy/align failed: "
-                                     f"{sub.get('message') or sub.get('status')}")
-                chat = _chat_update(chat["id"], occupied_here=True)
-            prompt = ai.chat_open_prompt(task, chat["ws_path"], need["revision"])
-            resume = None
-        elif op == "turn":
-            prompt, resume = ai.chat_turn_prompt(run["question"]), chat["session_id"]
-        elif op == "preview":
-            prompt, resume = ai.submit_preview_prompt(), chat["session_id"]
-        else:
-            preview = AI_STORE.get(job.get("preview_run") or "") or {}
-            if not preview.get("answer"):
-                raise ValueError("the confirmed preview is no longer available")
-            prompt, resume = ai.submit_prompt(preview["answer"]), chat["session_id"]
-            profile = "review-submit"
-        progress("AI is working")
-        argv = ai.build_argv(prompt, model=cfg["model"], profile=profile,
-                             allow_reads=cfg["allow_jira_github_reads"], resume=resume)
-        # Opening, chatting and previewing only talk to the model; a submit
-        # posts to GitHub and must not be cut off half-way.
-        with (ai_cancellable(job) if op != "submit"
-              else _contextlib.nullcontext(None)) as cancel:
-            result = ai.run_copilot(argv, cwd=chat["ws_path"], timeout=cfg["review_timeout_s"],
-                                    on_line=_ai_progress(job), cancel=cancel)
-        _ai_finish(run, result)
-    except Exception as error:                                   # noqa: BLE001
-        run.update(status="error", error=str(error), finished=ai.now_iso())
-        AI_STORE.save(run)
-    fields: dict = {"last_activity": ai.now_iso()}
-    ok = run.get("status") == "done"
-    if op == "open":
-        if ok and run.get("session_id"):
-            fields.update(status="open", session_id=run["session_id"])
-        else:
-            chat = AI_STORE.get_chat(chat["id"]) or chat
-            _end_chat(job, chat, f"failed to start: {run.get('error') or 'no session'}",
-                      free=True)
-            with ALIGN_LOCK:
-                job.update(status="error")
-            return
-    elif ok and run.get("session_id"):
-        fields["session_id"] = run["session_id"]
-    if op == "preview" and ok:
-        fields["preview_run"] = run["id"]
-    if op == "submit" and ok:
-        fields.update(submitted_run=run["id"], preview_run=None)
-        tm_note(chat["task_id"], f"interactive AI review submitted to GitHub "
-                                 f"(portal {chat['id']})")
-    _chat_update(chat["id"], **fields)
-    first = (run.get("answer") or "").strip().splitlines() or [""]
-    with ALIGN_LOCK:
-        job.update(status="done" if ok else "error", current=None,
-                   message=run.get("error") or first[0][:200])
-
-
-def sweep_review_chats(now: float | None = None) -> list[str]:
-    """End chats idle past REVIEW_CHAT_IDLE_S (workspace freed, draft kept)."""
-    now = time.time() if now is None else now
-    ended = []
-    for chat in AI_STORE.chats(open_only=True):
+                requests, posted = auto_post_requests(tid, draft, cfg)
+                for request in requests:
+                    start_review_post_job(request)
+                if requests:
+                    posted = "queued for automatic posting (" + " + ".join(
+                        r["mode"] for r in requests) + ")"
+            except Exception as error:                           # noqa: BLE001
+                posted = f"automatic posting failed: {error}"
+        detail = "; ".join(part for part in (message, posted, left) if part)
         try:
-            last = datetime.fromisoformat(chat.get("last_activity") or chat["created"])
-        except (KeyError, ValueError):
-            continue
-        if now - last.timestamp() < REVIEW_CHAT_IDLE_S:
-            continue
-        with REVIEW_CHAT_LOCK:
-            if _chat_job(chat["id"]):
-                continue
-            _enqueue_chat(chat, "end", None, free=True,
-                          reason="idle 24 h - workspace released, draft kept")
-        ended.append(chat["id"])
-    return ended
-
-
-def recover_review_chats() -> None:
-    """After a restart, keep every chat (the conversation survives a restart).
-
-    Chat jobs still queued are resumed by the action queue and are left alone.
-    A turn whose job was cut off mid-run is marked failed ("send it again");
-    the chat stays open on its session. A start cut off mid-run becomes
-    ``interrupted``: the workspace stays with the task (an occupy that already
-    happened is recorded) and the panel offers Retry start / End review. The
-    24 h idle release still applies.
-    """
-    with ALIGN_LOCK:
-        pending = {job.get("run_id") for job in ALIGN_JOBS.values()
-                   if job.get("kind") == "review-chat"
-                   and job.get("status") in {"queued", "running"}}
-    for chat in AI_STORE.chats(open_only=True):
-        for run_id in chat.get("turns") or []:
-            run = AI_STORE.get(run_id)
-            if run and run.get("status") in {"queued", "running"} and run_id not in pending:
-                run.update(status="error", error="interrupted by a portal restart; "
-                                                 "send the message again",
-                           finished=ai.now_iso())
-                AI_STORE.save(run)
-        if chat.get("status") != "starting" or _chat_job(chat["id"]):
-            continue
-        fields: dict = {"status": CHAT_INTERRUPTED,
-                        "interrupted": "start interrupted by a portal restart"}
-        if (not chat.get("held") and not chat.get("occupied_here")
-                and wm.slot_of_task(chat["task_id"]) == chat.get("ws_slot")):
-            fields["occupied_here"] = True
-        _chat_update(chat["id"], **fields)
-
-
-def run_review_chat_sweeper(stop: _threading.Event) -> None:
-    while not stop.wait(REVIEW_CHAT_SWEEP_EVERY):
-        try:
-            sweep_review_chats()
-        except Exception:                                      # noqa: BLE001
+            tm.set_auto_review(tid, state, detail, slot=slot if left else "")
+            if state != "skipped":
+                tm_note(tid, f"automatic review: {detail}")
+        except (LookupError, ValueError):
             pass
+        with ALIGN_LOCK:
+            job.update(status={"done": "done", "skipped": "cancelled"}.get(state, "error"),
+                       current=None, message=detail)
+
+    rec = None
+    try:
+        with ai_cancellable(job) as cancel:
+            task = _task(tid)
+            if task is None:
+                return close("failed", f"{tid} no longer exists")
+            tm.set_auto_review(tid, "running", "preparing the workspace", heads=heads, run=name,
+                               slot=slot, started=True)
+            target = wm.record(slot)
+            need = job["need"]
+            if not held and not wm.is_free(slot):
+                return close("failed", f"{target['label']} was taken while the review was queued")
+            step("sync", f"Syncing {target['label']} to the latest {need['revision']}")
+            sub = _wait_action(start_workspace_job("sync", slot, {}))
+            if sub.get("status") != "done":
+                return close("failed", f"sync of {target['label']} failed: "
+                                       f"{sub.get('message') or sub.get('status')}",
+                             target if held else None)
+            # Re-read after the sync: it may have moved the deployed manifest.
+            why = review_workspace_mismatch(target, need)
+            if why:
+                return close("failed", f"{target['label']} cannot review {_need_text(need)}: {why}",
+                             target if held else None)
+            if not held:
+                step("occupy", f"Occupying {target['label']}")
+                sub = _wait_action(start_workspace_job("occupy", slot, {
+                    "action": "occupy", "type": "task", "task_id": tid, "align": False}))
+                if sub.get("status") != "done":
+                    return close("failed", f"{target['label']} could not be occupied: "
+                                           f"{sub.get('message') or sub.get('status')}")
+                held = True
+            rec = target
+            if cancel.is_set():
+                return close("skipped", "cancelled by you", rec)
+            step("checkout", "Checking the PRs out at the reviewed heads")
+            prs = _pin_heads(Path(rec["path"]), job["prs"], need["revision"])
+            with ALIGN_LOCK:
+                job["repos"] = [{"name": f"{pr['repo']}#{pr['pr_number']}", "role": "review",
+                                 "action": "checked-out",
+                                 "detail": f"{pr['local_branch']} @ {pr['head'][:12]}"} for pr in prs]
+            task = _task(tid) or task
+            before, since = _draft_marks(task), time.time()
+            feedback = tm.pending_review_feedback(task) if _latest_report(task) else []
+            teach = bool(feedback) and cfg["auto_feedback_teach"]
+            learned = _kb_marks() if teach else None
+            step("review", f"Claude {'revision with your feedback' if feedback else 'review'} "
+                           f"in {rec['label']}", detail=f"ai-run {name}")
+            trouble = _claude_review(job, name, rec["path"],
+                                     auto_review_prompt(task, rec["path"], need, prs, feedback,
+                                                        teach), cfg, cancel)
+            if trouble == "cancelled":
+                return close("skipped", "cancelled by you", rec)
+            step("verify", "Checking the registered review")
+            draft, missing = _registered_review(tid, before, heads, since)
+            if draft is None:
+                blocked = automations.AI_RUN_HOME / name / "BLOCKED.md"
+                note = (" ".join(blocked.read_text(encoding="utf-8", errors="replace").split())[:300]
+                        if blocked.is_file() else "")
+                return close("failed", "; ".join(filter(None, (
+                    trouble or missing, note, f"see: ai-run log {name}"))), rec)
+            outcome = _review_outcome(draft)
+            # Applied feedback tells its own part of why; keep the rest on the report.
+            reason = "; ".join(part for part in (job.get("why") or "").split("; ")
+                               if part and part != "your feedback on the report")
+            if reason:
+                try:
+                    tm.note_review_pass(tid, draft["id"], reason)
+                except (LookupError, ValueError) as error:
+                    logging.warning("pass reason of %s not recorded: %s", tid, error)
+            if feedback:
+                lessons = _kb_lessons(learned, _kb_marks()) if teach else []
+                try:
+                    tm.settle_review_feedback(tid, [item["id"] for item in feedback],
+                                              draft["id"], lessons)
+                    outcome += (f"; revised with {len(feedback)} feedback note(s)"
+                                + (f", {len(lessons)} lesson(s) for the reviewer"
+                                   if lessons else ""))
+                except (LookupError, ValueError) as error:
+                    outcome += f"; the feedback could not be marked applied: {error}"
+            return close("done", outcome, rec, draft if draft.get("findings") else None)
+    except Exception as error:                                   # noqa: BLE001
+        logging.exception("automatic review of %s failed", tid)
+        close("failed", str(error), rec or (wm.record(slot) if held else None))
+
+
+def reconcile_auto_reviews() -> list[str]:
+    """Settle automatic reviews recorded as in flight that no queued action carries.
+
+    A portal restart interrupts them: the detached Claude run is stopped, the
+    review is marked failed (the next scan may retry it) and a workspace the
+    review still holds is freed. Returns the review ids settled.
+    """
+    live = _live_auto_reviews()
+    settled = []
+    for task in tm.load()["tasks"]:
+        auto = task.get("auto_review") or {}
+        if auto.get("state") not in ("queued", "running") or task["id"] in live:
+            continue
+        if auto.get("run") and automations._tmux_alive(auto["run"]):
+            _stop_claude_run(auto["run"])
+        left, holds = auto.get("slot") or "", wm.slot_of_task(task["id"])
+        if left and holds and wm.record(holds)["slot"] == left:
+            try:
+                start_workspace_job("free", left, {})
+                left = ""
+            except Exception:                                    # noqa: BLE001
+                logging.exception("cannot free %s after an interrupted review", left)
+        tm.set_auto_review(task["id"], "failed", "interrupted by a portal restart", slot=left)
+        settled.append(task["id"])
+    return settled
+
+
+AUTO_SCAN_ICONS = {"queued": ("✦", "ok"), "would review": ("✦", "ok"),
+                   "waiting": ("…", "warn"), "later": ("…", "warn"),
+                   "skipped": ("·", "warn"), "blocked": ("✕", "bad"),
+                   "error": ("⚠", "bad")}
+
+
+def _review_activity(task: dict, prs: list[dict], dry: bool) -> dict:
+    """``tm.review_updates`` of a reviewed task, re-read from GitHub when a PR moved.
+
+    ``prs`` are the discovered PRs: one whose ``updated_at`` is newer than the
+    stored look is read again (who reviewed or commented and when, nothing
+    else). A dry run only reads the store.
+    """
+    seen = {pr["pr_url"]: pr.get("updated_at") or "" for pr in prs}
+    stale = False
+    for entry in tm.pr_entries(task):
+        since = tm.review_baseline(task, entry)[0]
+        if not since or entry.get("pr_url") not in seen:
+            continue
+        stored = entry.get("updates") or {}
+        looked = stored.get("checked_at") if stored.get("since") == since else ""
+        stale = stale or not looked or seen[entry["pr_url"]] > looked
+    if stale and not dry:
+        try:
+            return tm.refresh_review_updates(task["id"])
+        except Exception as error:                               # noqa: BLE001
+            logging.warning("updates of %s could not be read: %s", task["id"], error)
+    return tm.review_updates(task)
+
+
+def start_auto_review_scan(manual: bool = False, dry_run: bool = False) -> dict:
+    """Queue the search for HSI features to review (the Automations entry and the button)."""
+    if not (manual or dry_run or portal_settings.load()["reviews"]["auto_review"]):
+        return {"skipped": "automatic reviews are off in Settings › Reviews"}
+    with ALIGN_LOCK:
+        running = next((ident for ident, job in ALIGN_JOBS.items()
+                        if job.get("kind") == "auto-review-scan"
+                        and job.get("status") in {"queued", "running"}), None)
+    if running:
+        return {"align_job": running}
+    return {"align_job": enqueue_action({
+        "kind": "auto-review-scan", "slot": "HSI reviews", "manual": manual, "dry_run": dry_run,
+        "title": "Find HSI reviews" + (" (dry run)" if dry_run else ""),
+        "current": None, "total": 0, "message": "", "repos": [], "link": "reviews"})}
+
+
+def run_auto_review_scan(job: dict) -> None:
+    """Background worker: find open, ready HSI features and queue their reviews.
+
+    Reads GitHub metadata only. A dry run lists what would happen and changes
+    nothing: no review is tracked, no workspace is touched, nothing is queued.
+    """
+    cfg = portal_settings.load()["reviews"]
+    dry = bool(job.get("dry_run"))
+    tally: dict[str, int] = {}
+    left_out: dict[str, int] = {}
+
+    def upd(**kw):
+        with ALIGN_LOCK:
+            job.update(kw)
+
+    def row(feature: dict, action: str, detail: str) -> None:
+        icon, tone = AUTO_SCAN_ICONS.get(action, ("·", "warn"))
+        tally[action] = tally.get(action, 0) + 1
+        with ALIGN_LOCK:
+            job["repos"].append({"name": feature["key"], "action": action, "icon": icon,
+                                 "tone": tone, "detail": detail})
+
+    try:
+        if not dry:
+            reconcile_auto_reviews()
+        upd(current="reading open PRs of " + ", ".join(cfg["auto_repos"]))
+        found = review_auto.discover(cfg["auto_repos"])
+        upd(total=len(found["features"]))
+        data = tm.load()
+        index = tm.tracked_pr_index(data)
+        tasks = {task["id"]: task for task in data["tasks"]}
+        slots = max(1, min(cfg["auto_concurrency"],
+                           (ACTION_QUEUE.max_workers if ACTION_QUEUE else 4) - 2))
+        running, started, claimed = len(_live_auto_reviews()), 0, set()
+        day_left = cfg["auto_max_per_day"] - tm.auto_review_starts()
+        for number, feature in enumerate(found["features"], 1):
+            upd(current=f"{feature['key']} ({number}/{len(found['features'])})", scanned=number)
+            tracking = [tasks[tid] for tid in dict.fromkeys(
+                index.get((pr["owner"], pr["repo"], pr["pr_number"])) for pr in feature["prs"])
+                if tid in tasks]
+            task = next((t for t in tracking if t.get("status") not in ("done", "cancelled")),
+                        tracking[0] if tracking else None)
+            kind, _ = review_auto.ignored(feature, cfg)
+            if kind == "base" or (kind == "old" and task is None):
+                left_out[kind] = left_out.get(kind, 0) + 1
+                continue
+            committed = [pr["committed_at"] for pr in feature["prs"]]
+            updates = None
+            if (task is not None and task.get("status") not in ("done", "cancelled")
+                    and task.get("review_drafts")):
+                updates = _review_activity(task, feature["prs"], dry)
+            waiting = bool(task is not None and task.get("review_drafts")
+                           and tm.pending_review_feedback(task))
+            verdict, why = review_auto.pending(
+                task, {pr["pr_url"]: pr["head"] for pr in feature["prs"]}, cfg,
+                committed=committed, updates=updates, feedback=waiting)
+            if verdict != "review":
+                if why:
+                    row(feature, "waiting" if verdict == "wait" else "skipped", why)
+                continue
+            if started >= cfg["auto_max_per_run"]:
+                row(feature, "later", f"this run already started {started} review(s)")
+                continue
+            if day_left - started <= 0:
+                row(feature, "later", f"daily limit of {cfg['auto_max_per_day']} reached")
+                continue
+            if running + started >= slots:
+                row(feature, "later", f"{running + started} automatic review(s) already in flight")
+                continue
+            classified = review_auto.classify(feature, rtl_pr_guard.classify_pr_details)
+            prs = classified["prs"]
+            if prs and task is not None:
+                # The cheap check above counted PRs that are not reviewed here.
+                verdict, why = review_auto.pending(
+                    task, {pr["pr_url"]: pr["head"] for pr in prs}, cfg, committed=committed,
+                    updates=updates, feedback=waiting)
+                if verdict != "review":
+                    continue
+            if not prs:
+                row(feature, "blocked", classified["blocked"])
+                continue
+            if dry:
+                try:
+                    need = review_auto.requirement(prs)
+                    rec, _ = pick_review_workspace(task["id"] if task else "", need, claimed)
+                except WorkspaceBusy as error:
+                    row(feature, "waiting", str(error))
+                    continue
+                except ValueError as error:
+                    row(feature, "skipped", str(error))
+                    continue
+                claimed.add(rec["slot"])
+                started += 1
+                row(feature, "would review", f"{len(prs)} PR(s) in {rec['label']}"
+                    + (f" ({task['id']})" if task else " (new review)")
+                    + (f"; {why}" if why else "")
+                    + (f"; {classified['blocked']}" if classified["blocked"] else ""))
+                continue
+            tracked = tm.ensure_feature_review(prs, jira=feature["jira"] or None,
+                                               related=classified["related"])
+            if tracked["closed"]:
+                continue
+            tid = tracked["task_id"]
+            prs = [pr for pr in prs if pr["pr_url"] in tracked["prs"]]
+            heads = {pr["pr_url"]: pr["head"] for pr in prs}
+            if classified["blocked"] or not prs:
+                reason = classified["blocked"] or "its PRs are tracked by another review"
+                tm.set_auto_review(tid, "skipped", reason, heads=heads)
+                row(feature, "blocked", f"{tid}: {reason}")
+                continue
+            try:
+                queued = start_auto_review(tid, prs, claimed, why)
+            except WorkspaceBusy as error:
+                row(feature, "waiting", f"{tid}: {error}")
+                continue
+            except ValueError as error:
+                tm.set_auto_review(tid, "skipped", str(error), heads=heads)
+                row(feature, "skipped", f"{tid}: {error}")
+                continue
+            claimed.add(queued["slot"])
+            started += 1
+            row(feature, "queued", f"{tid}: {len(prs)} PR(s) in {queued['workspace']}"
+                + (f"; {why}" if why else ""))
+    except Exception as error:                                   # noqa: BLE001
+        logging.exception("the search for HSI reviews failed")
+        upd(status="error", finished=tm.NOW, current=None, message=str(error))
+        return
+    done = tally.get("would review" if dry else "queued", 0)
+    parts = [f"{len(found['features'])} open feature(s)",
+             f"{done} review(s) " + ("would start" if dry else "started")]
+    for action, text in (("waiting", "waiting"), ("later", "left for a later run"),
+                         ("skipped", "skipped"), ("blocked", "blocked")):
+        if tally.get(action):
+            parts.append(f"{tally[action]} {text}")
+    if left_out.get("old"):
+        parts.append(f"{left_out['old']} opened more than {cfg['auto_max_age_days']} days ago "
+                     "left out")
+    if left_out.get("base"):
+        parts.append(f"{left_out['base']} on " + ", ".join(cfg["auto_skip_bases"]) + " left out")
+    for problem in found["errors"]:
+        row({"key": "GitHub"}, "error", problem)
+    upd(status="error" if found["errors"] and not found["features"] else "done",
+        finished=tm.NOW, current=None, message=" · ".join(parts),
+        result={"features": len(found["features"]), "started": done, "dry_run": dry,
+                "left_out": left_out})
 
 
 def live_payload() -> dict:
@@ -3968,10 +4235,10 @@ def live_payload() -> dict:
 
 
 ACTION_TITLES = {"pr-scan": "Scan PRs", "review-scan": "Scan reviews", "align": "Align workspace",
+                 "review-post": "Post review",
                  "pldm": "Submit PLDM test", "vm-refresh": "Refresh machine activity",
-                 "ai": "AI", "auto-review": "AI review draft",
-                 "online-review": "AI online review",
-                 "review-chat": "Interactive review",
+                 "ai": "AI", "auto-review": "Automatic review",
+                 "auto-review-scan": "Find HSI reviews",
                  "vm-cancel": "Cancel machine job"}
 
 
@@ -3995,13 +4262,8 @@ def notify_action(job: dict) -> None:
         return
     if job.get("kind") == "vm-refresh" and status not in {"error", "cancelled"}:
         return
-    # Chat replies show up in the open panel; only failures pop up.
-    if (status not in {"error", "cancelled"} and job.get("kind") == "review-chat"
-            and job.get("op") in {"turn", "preview"}):
-        return
     label = action_title(job)
-    kind = "ai" if job.get("kind") in {"ai", "auto-review", "online-review",
-                                       "review-chat"} else "queue"
+    kind = "ai" if job.get("kind") in {"ai", "auto-review"} else "queue"
     text = {"queued": "queued", "running": "started", "cancelling": "cancelling",
             "cancelled": "cancelled", "done": "finished", "error": "failed",
             "approval_required": "needs approval"}[status]
@@ -4285,6 +4547,7 @@ REVIEW_SCAN_ICONS = {
     "commented": ("\U0001f4ac", "warn"),
     "waiting-for-re-review": ("\u21bb", "warn"),
     "changes-requested": ("\u2715", "bad"), "closed": ("\u2715", "bad"),
+    "updated": ("\u25cf", "warn"),
     "error": ("\u26a0", "bad"),
 }
 
@@ -4325,6 +4588,8 @@ def run_review_scan(job: dict) -> None:
     parts = [f"{result['scanned']} PR(s) checked"]
     if result["changed"]:
         parts.append(f"{len(result['changed'])} changed")
+    if result.get("updated"):
+        parts.append(f"{len(result['updated'])} updated since the review")
     if result.get("removed"):
         parts.append(f"{len(result['removed'])} closed→removed")
     if result["completed"]:
@@ -4345,6 +4610,132 @@ def start_review_scan_job(task_ids: list[str] | None) -> str:
         "current": None, "total": 0, "scanned": 0, "message": "", "repos": [],
     }
     return enqueue_action(job)
+
+
+# ---- posting a review -------------------------------------------------------
+# The Reviews section's Post comments / Post verdict buttons. pr-review's
+# review_post.py decides what may be posted and does the posting; the task
+# owner records it. Nothing here writes a comment of its own.
+
+REVIEW_POST_ICONS = {"posted": ("\u2713", "ok"), "skipped": ("\u00b7", "warn"),
+                     "blocked": ("\u2715", "bad"), "failed": ("\u26a0", "bad")}
+
+
+def review_post_severities() -> list[str]:
+    """Finding severities the Settings allow to be posted."""
+    chosen = portal_settings.load()["reviews"]
+    return [name for name in review_post.SEVERITIES if chosen.get("post_" + name)]
+
+
+def review_post_request(payload: dict) -> dict:
+    """Validate a browser request to plan or post a review; never trusts paths."""
+    if review_post is None:
+        raise RuntimeError("pr-review is not installed")
+    task_id, draft_id, mode = (payload.get(key) for key in ("task_id", "draft_id", "mode"))
+    if not isinstance(task_id, str) or not re.fullmatch(r"T-[0-9]+", task_id) \
+            or not isinstance(draft_id, str) or not re.fullmatch(r"[0-9a-f]{32}", draft_id):
+        raise ValueError("task_id and draft_id of a registered review are required")
+    if mode not in review_post.MODES:
+        raise ValueError("mode must be comments or verdict")
+    events = payload.get("events") or {}
+    if not isinstance(events, dict) or any(
+            not isinstance(url, str) or event not in {*review_post.VERDICTS, "skip"}
+            for url, event in events.items()):
+        raise ValueError("events maps a PR URL to approve, comment, request-changes or skip")
+    if events and mode != "verdict":
+        raise ValueError("events only apply to a verdict")
+    expect = payload.get("expect") or {}
+    if not isinstance(expect, dict) or any(
+            not isinstance(url, str) or not isinstance(sha, str)
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) for url, sha in expect.items()):
+        raise ValueError("expect maps a PR URL to the head commit the plan showed")
+    if not isinstance(payload.get("allow_stale", False), bool):
+        raise ValueError("allow_stale must be true or false")
+    severities = review_post_severities()
+    if not severities and mode == "comments":
+        raise ValueError("every finding severity is switched off in Settings \u203a Reviews")
+    return {"task_id": task_id, "draft_id": draft_id, "mode": mode, "events": events,
+            "expect": expect, "allow_stale": payload.get("allow_stale", False),
+            "severities": severities}
+
+
+def review_post_plan(payload: dict) -> dict:
+    """What posting would do, for the confirmation dialog. Reads GitHub; posts nothing."""
+    request = review_post_request(payload)
+    path = tm.review_findings_path(request["task_id"], request["draft_id"])
+    plan = review_post.build_plan(
+        review_post.load_findings(path), review_post.load_ledger(review_post.ledger_for(path)),
+        review_post.GitHub(), request["mode"], request["events"], tuple(request["severities"]))
+    return review_post.public(plan)
+
+
+def start_review_post_job(payload: dict) -> str:
+    """Queue the post the user confirmed in the dialog."""
+    request = review_post_request(payload)
+    if not request["expect"]:
+        raise ValueError("confirm the plan first: expect is required")
+    tm.review_findings_path(request["task_id"], request["draft_id"])
+    return enqueue_action(dict(
+        request, kind="review-post", slot=request["task_id"],
+        title=("Post verdict" if request["mode"] == "verdict" else "Post comments")
+        + " \u00b7 " + request["task_id"],
+        link="review/" + request["task_id"],
+        current=None, total=0, message="", repos=[]))
+
+
+def run_review_post(job: dict) -> None:
+    """Background worker: post through review_post.py, then record it on the review."""
+    def upd(**kw):
+        with ALIGN_LOCK:
+            job.update(kw)
+
+    try:
+        path = tm.review_findings_path(job["task_id"], job["draft_id"])
+        upd(current="posting to GitHub")
+        result = review_post.post(
+            path, review_post.GitHub(), job["mode"], job.get("events") or None,
+            tuple(job["severities"]), job.get("expect") or None, bool(job.get("allow_stale")))
+    except Exception as e:
+        upd(status="error", finished=tm.NOW, current=None, message=str(e))
+        return
+    posted = [pr for pr in result["prs"] if pr["status"] == "posted"]
+    trouble = [pr for pr in result["prs"] if pr["status"] in ("blocked", "failed")]
+    record_error = ""
+    if posted:
+        try:
+            tm.record_review_post(job["task_id"], job["draft_id"], [
+                {"pr_url": pr["pr_url"], "event": pr["event"], "at": pr.get("at"),
+                 "review_url": pr["review_url"], "head_sha": pr["head_reviewed"],
+                 "stale": pr["stale"],
+                 "comments": len(pr["inline"]) + len(pr["in_body"]) + len(pr["replies"])}
+                for pr in posted])
+        except Exception as e:
+            record_error = f"posted to GitHub, but the review record was not updated: {e}"
+    for pr in result["prs"]:
+        icon, tone = REVIEW_POST_ICONS.get(pr["status"], ("\u00b7", "warn"))
+        detail = pr["reason"]
+        if pr["status"] == "posted":
+            parts = [f"{len(pr['inline'])} inline"] if pr["inline"] else []
+            if pr["in_body"]:
+                parts.append(f"{len(pr['in_body'])} in the review body")
+            if pr["replies"]:
+                parts.append(f"{len(pr['replies'])} thread repl" + ("y" if len(pr["replies"]) == 1 else "ies"))
+            detail = (pr["event"].lower().replace("_", " ") + ": "
+                      + (", ".join(parts) or "no comments")
+                      + ("; head had moved" if pr["stale"] else "")
+                      + ("; " + "; ".join(pr["errors"]) if pr["errors"] else ""))
+        with ALIGN_LOCK:
+            job["repos"].append({"name": pr["label"], "action": pr["status"], "icon": icon,
+                                 "tone": tone, "detail": detail})
+    parts = [f"{len(posted)} review(s) posted"]
+    if trouble:
+        parts.append(f"{len(trouble)} not posted")
+    for note in (result.get("backup_error"), record_error):
+        if note:
+            parts.append(note)
+    upd(status="error" if trouble or record_error or not posted else "done", finished=tm.NOW,
+        current=None, message=" \u00b7 ".join(parts),
+        result={"posted": len(posted), "backup": result.get("backup")})
 
 
 def start_alignment_job(task_id: str, slot_root: str, store_lock=None) -> str:
@@ -4394,6 +4785,14 @@ def start_workspace_job(action: str, slot: str | None = None,
                  if bool(r["target"]) == (scope == "remote")]
     else:
         raise ValueError("a workspace is required")
+    if action == "occupy":
+        payload = payload or {}
+        if not isinstance(payload.get("sync", False), bool):
+            raise ValueError("sync must be a boolean")
+        by_hand = alignment_target_for_ws_payload(slots[0], payload)
+        busy = _review_busy(by_hand[0]) if by_hand else ""
+        if busy:
+            raise ValueError(f"{busy}; stop it in Actions or wait for it")
     if action in {"free", "sync"}:
         payload = payload or {}
         force = payload.get("force", False)
@@ -4422,7 +4821,8 @@ def start_workspace_job(action: str, slot: str | None = None,
         payload = {"action": action, "force": force, "approved": approved}
     job_id = enqueue_action({
         "kind": "workspace-action", "action": action,
-        "slot": slots[0] if slot else f"{scope} workspaces", "current": None,
+        "slot": slots[0] if slot else ("remote workspaces" if scope == "remote"
+                                        else "main VM workspaces"), "current": None,
         "total": len(slots), "message": "", "repos": [], "steps": [],
         "request": {"slots": slots, "payload": payload or {}},
     })
@@ -4461,6 +4861,12 @@ def run_workspace_job(job: dict, store_lock=None) -> None:
         def progress(event: dict) -> None:
             step(event, current)
         if action == "occupy":
+            if payload.get("sync"):
+                # Before the hold: the owner refuses to sync an occupied workspace.
+                reading = wm.workspace_request(current, "sync", progress=progress,
+                                               portal_sync={"approved": None})
+                if reading.get("approval_required"):
+                    raise ValueError("the workspace has local work; sync it in Workspaces first")
             wm.require_clean(current)
             with (store_lock or _threading.Lock()):
                 ok, msg = apply_workspace_edit(current, payload or {}, validated=True)
@@ -4577,8 +4983,11 @@ def finish_job_steps(job: dict, state: str) -> None:
 
 
 def alignment_target_for_ws_payload(slot: str, payload: dict) -> tuple[str, str] | None:
-    """Return (task_id, slot_root) if a workspace occupy assigns a code-review task."""
-    if payload.get("action", "occupy") != "occupy":
+    """Return (task_id, slot_root) if a workspace occupy assigns a code-review task.
+
+    ``"align": False`` (an automatic review, which pins the heads itself) opts out.
+    """
+    if payload.get("action", "occupy") != "occupy" or payload.get("align") is False:
         return None
     if payload.get("type", "task") != "task":
         return None
@@ -4589,18 +4998,6 @@ def alignment_target_for_ws_payload(slot: str, payload: dict) -> tuple[str, str]
     if not t or t.get("category") != "code-review":
         return None
     root = wm.normalize_slot(slot)
-    return (t["id"], root) if root else None
-
-
-def alignment_target_for_task_payload(ident: str, payload: dict) -> tuple[str, str] | None:
-    """Return (task_id, slot_root) if a task edit assigns a code-review task to a slot."""
-    ws = (payload.get("workspace") or "").strip()
-    if not ws:
-        return None
-    t = tm.find_task(tm.load(), ident)
-    if not t or t.get("category") != "code-review":
-        return None
-    root = wm.normalize_slot(ws)
     return (t["id"], root) if root else None
 
 
@@ -4664,7 +5061,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Security-Policy",
                                  "default-src 'none'; style-src 'unsafe-inline'; "
-                                 "frame-ancestors 'none'; base-uri 'none'")
+                                 "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             self.end_headers()
             self.wfile.write(data)
 
@@ -4756,7 +5153,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 try:
                     with lock:
                         draft = tm.read_review_draft(*match.groups())
-                    return self._send(200, render_review_draft(draft), "text/html; charset=utf-8")
+                    flash = parse_qs(urlparse(self.path).query).get("fb", [""])[0]
+                    task = _task(match.group(1))
+                    form = review_feedback_form(draft, task, flash)
+                    return self._send(200, render_review_draft(draft, form,
+                                                               review_pass_nav(draft, task)),
+                                      "text/html; charset=utf-8")
                 except FileNotFoundError:
                     return self._send(404, json.dumps({"error": "Saved draft file is missing"}))
                 except ValueError as exc:
@@ -4856,17 +5258,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 return self._send(200, json.dumps(ai_public(run), ensure_ascii=False))
             if route == "/ai-chat":
                 return self._send(200, render_aichat_page(), "text/html; charset=utf-8")
-            if route == "/api/ai/review-chats":
-                query = parse_qs(urlparse(self.path).query)
-                chats = AI_STORE.chats(query.get("task", [None])[0],
-                                       open_only=query.get("open", ["0"])[0] == "1")
-                return self._send(200, json.dumps({"chats": [review_chat_summary(c)
-                                                             for c in chats[:50]]}))
-            if route.startswith("/api/ai/review-chat/"):
-                chat = AI_STORE.get_chat(route.rsplit("/", 1)[-1])
-                if chat is None:
-                    return self._send(404, json.dumps({"error": "unknown review chat"}))
-                return self._send(200, json.dumps(review_chat_public(chat), ensure_ascii=False))
             if route == "/api/term/active":
                 return self._send(200, json.dumps({"sessions": terminal.active()}))
             if route == "/api/sso-login":
@@ -4976,8 +5367,40 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 return self._send(200, body)
             return self._send(404, json.dumps({"error": "not found"}))
 
+        def _review_feedback_form_post(self, tid, draft_id):
+            """The feedback form of a report page: save, start the revision, go back."""
+            origin, site = self.headers.get("Origin"), self.headers.get("Sec-Fetch-Site")
+            if ((origin and origin != f"http://{self.headers.get('Host')}")
+                    or (site and site not in ("same-origin", "none"))):
+                return self._send(403, json.dumps({"error": "cross-origin request rejected"}))
+            code = "error"
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                # A character is at most 12 bytes once UTF-8 is percent-encoded.
+                if not 0 <= size <= 12 * tm.REVIEW_FEEDBACK_MAX + 64:
+                    code = "long"
+                else:
+                    fields = parse_qs(self.rfile.read(size).decode("utf-8"),
+                                      keep_blank_values=True)
+                    result = review_feedback(tid, "add", fields.get("text", [""])[0], draft_id)
+                    code = "queued" if result["queued"] else "saved"
+            except (LookupError, ValueError, RuntimeError, OSError) as exc:
+                code = ("empty" if "is empty" in str(exc)
+                        else "long" if "limited to" in str(exc) else "error")
+                if code == "error":
+                    print(f"[portal/review-feedback] {tid}: {exc}", file=sys.stderr)
+            self.send_response(303)
+            self.send_header("Location", f"/review-drafts/{tid}/{draft_id}?fb={code}#feedback")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
         def do_POST(self):
             from urllib.parse import unquote
+
+            posted = re.fullmatch(r"/review-drafts/(T-[0-9]+)/([0-9a-f]{32})/feedback", self.path)
+            if posted:
+                return self._review_feedback_form_post(*posted.groups())
 
             if self.path == "/api/team":
                 origin = self.headers.get("Origin")
@@ -5098,6 +5521,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     return self._send(500, json.dumps({"error": str(e)}))
                 return self._send(200, json.dumps({"ok": True, "align_job": jid}))
 
+            # Reviews: plan (GitHub reads only) and post a registered review's
+            # findings. Posting is outward-facing: only a same-origin browser
+            # request that carries the heads the confirmed plan showed is queued.
+            if self.path in ("/api/reviews/post-plan", "/api/reviews/post"):
+                if self.headers.get("Origin") != f"http://{self.headers.get('Host')}":
+                    return self._send(403, json.dumps({"error": "cross-origin request rejected"}))
+                try:
+                    if self.path == "/api/reviews/post-plan":
+                        return self._send(200, json.dumps(
+                            {"ok": True, "plan": review_post_plan(payload)}, ensure_ascii=False))
+                    return self._send(200, json.dumps(
+                        {"ok": True, "align_job": start_review_post_job(payload)}))
+                except (ValueError, OSError) as e:
+                    return self._send(400, json.dumps({"error": str(e)}))
+                except RuntimeError as e:
+                    return self._send(503, json.dumps({"error": str(e)}))
+                except Exception as e:
+                    return self._send(500, json.dumps({"error": str(e)}))
+
             # Cancel one queued action, pending approval or interruptible
             # (pure-AI) running action. Same-origin only.
             cancel_route = re.fullmatch(r"/api/actions/(action-[0-9a-f]{32})/cancel", self.path)
@@ -5136,9 +5578,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
             # Portal-owned settings. Same-origin only; revision-checked; each
             # change is journaled. Schedule edits rewrite the timer drop-in.
-            chat_route = re.fullmatch(r"/api/ai/review-chat(?:/(rc-[0-9a-f]{32})/(turn|preview|submit|end|retry))?",
-                                      self.path)
-            if self.path in ("/api/ai/run", "/api/ai/auto-review", "/api/ai/ci-triage") or chat_route:
+            if self.path in ("/api/ai/run", "/api/ai/ci-triage", "/api/reviews/auto-review",
+                             "/api/reviews/auto-run", "/api/reviews/feedback"):
                 origin = self.headers.get("Origin")
                 if origin and origin != f"http://{self.headers.get('Host')}":
                     return self._send(403, json.dumps({"error": "cross-origin request rejected"}))
@@ -5148,19 +5589,35 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     elif self.path == "/api/ai/ci-triage":
                         result = start_ci_triage(payload.get("feature_id"),
                                                  payload.get("force") is True)
-                    elif chat_route and chat_route.group(1):
-                        result = review_chat_action(chat_route.group(1), chat_route.group(2),
-                                                    payload)
+                    elif self.path == "/api/reviews/auto-run":
+                        # The Automations entry (review_auto.py) and the Reviews button.
+                        if any(payload.get(key, False) not in (True, False)
+                               for key in ("manual", "dry_run")):
+                            raise ValueError("manual and dry_run must be true or false")
+                        result = start_auto_review_scan(payload.get("manual") is True,
+                                                        payload.get("dry_run") is True)
+                    elif self.path == "/api/reviews/feedback":
+                        # Reviews: feedback on a report (add, apply waiting, drop).
+                        tid, action = payload.get("task_id"), payload.get("action")
+                        if not isinstance(tid, str) or not re.fullmatch(r"T-\d+", tid):
+                            raise ValueError("task_id must be a review id")
+                        if action not in ("add", "apply", "drop"):
+                            raise ValueError("action must be add, apply or drop")
+                        text = payload.get("text", "")
+                        ids = [payload.get(key, "") for key in ("draft_id", "feedback_id")]
+                        if not isinstance(text, str) or any(
+                                not isinstance(value, str)
+                                or (value and not re.fullmatch(r"[0-9a-f]{32}", value))
+                                for value in ids):
+                            raise ValueError("text must be a string; draft_id and feedback_id are ids")
+                        if action == "drop" and not ids[1]:
+                            raise ValueError("feedback_id is required")
+                        result = review_feedback(tid, action, text, *ids)
                     else:
                         tid = payload.get("task_id")
                         if not isinstance(tid, str) or not re.fullmatch(r"T-\d+", tid):
-                            raise ValueError("task_id must be a task id")
-                        if chat_route:
-                            result = start_review_chat(tid)
-                        elif payload.get("online") is True:
-                            result = start_online_review(tid, payload.get("mode") or "create")
-                        else:
-                            result = start_auto_review(tid, payload.get("mode") or "create")
+                            raise ValueError("task_id must be a review id")
+                        result = start_auto_review(tid, why="requested with Review now")
                 except LookupError as e:
                     return self._send(404, json.dumps({"error": str(e)}))
                 except ai.CapReached as e:
@@ -5474,6 +5931,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 return self._send(200, json.dumps(body, ensure_ascii=False))
 
             if self.path == "/api/ws-track":
+                if payload.get("target") and payload.get("target") in home_targets():
+                    return self._send(400, json.dumps({"error": (
+                        f"'{payload['target']}' is the main VM the portal runs on;"
+                        " track its workspaces without a machine target")}))
                 ok, msg, _slot = wm.track(
                     payload.get("path", ""), label=payload.get("label"),
                     rev=payload.get("rev"), group=payload.get("group"),
@@ -5719,11 +6180,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     return self._send(400, json.dumps({"error": msg}))
                 wd = wm.load()
                 tasks = _annotate_tasks(tm.load()["tasks"], wd)
-                align = alignment_target_for_task_payload(ident, payload)
             resp = {"ok": True, "message": msg, "tasks": tasks,
                     "workspaces": ws_ui_payload(wd)}
-            if align:
-                resp["align_job"] = start_alignment_job(*align, store_lock=lock)
             return self._send(200, json.dumps(resp, ensure_ascii=False))
 
     class Server(ThreadingHTTPServer):
@@ -5761,10 +6219,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         start_power_schedule(stop)
         start_live_status()
     try:
-        recover_review_chats()
+        reconcile_auto_reviews()
     except Exception as error:                                   # noqa: BLE001
-        print(f"[portal/review-chat] recovery failed: {error}", file=sys.stderr)
-    threading.Thread(target=run_review_chat_sweeper, args=(stop,), daemon=True).start()
+        print(f"[portal/auto-review] recovery failed: {error}", file=sys.stderr)
     if jobs_view.pilot_jobs is not None:
         threading.Thread(target=run_pilot_watch, args=(stop,), daemon=True,
                          name="portal-pilot-jobs").start()

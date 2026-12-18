@@ -38,7 +38,6 @@ function harness() {
     "o-hidedone": {checked: true, closest: () => ({classList: {remove() {}}})},
     "o-jira": {checked: false},
     "o-ws": {checked: false},
-    "o-review": {checked: false},
   };
   const tasks = [
     {id: "T-001", category: "development", status: "todo", priority: "high", cost_hours: 2},
@@ -74,6 +73,9 @@ function draftHarness(served=true) {
       .replaceAll('"',"&quot;"),
     editorHtml: ()=>"",
     AI_USAGE: {}, ACTION_UI: {jobs:[]},
+    wsRoster: ()=>[{slot:"review_01",label:"review_01",purpose:"review",target:"",status:{}}],
+    wsTaskAllows: (workspace,task)=>workspace.purpose==="review"&&task.category==="code-review",
+    wsHolder: ()=>null, wsUnknown: ()=>false,
   });
   installDateHelpers(context);
   vm.runInContext(block("function daysSince(", "// ---- workspace alignment")+
@@ -124,6 +126,42 @@ test("review task renders one task-level report button with every reviewed head 
   assert.match(html,/Completed:<\/b> 03\/10\/2026/);
   assert.ok(html.indexOf("review-drafts")>html.lastIndexOf('class="pr"'));
   assert.equal(task.review_drafts[0].id,"old");
+});
+
+test("the expanded review lists its passes, newest first, with why each ran and what it found", () => {
+  const context=draftHarness();
+  const url="https://github.com/example/one/pull/1";
+  const draft=(id,day,sha,pass,extra={})=>({id,kind:"report",updated_at:day,pass,
+    heads:[{repo:"one",pr_number:1,pr_url:url,head_sha:sha.repeat(40)}],...extra});
+  const task={id:"T-001",review_drafts:[
+    draft("p1","2026-12-01","a",{n:1,of:3,kind:"review",why:"first review"},
+      {findings:{counts:{blocker:1},verdicts:{[url]:"request-changes"}},
+        posts:[{pr_url:url,event:"REQUEST_CHANGES",at:"2026-12-01T10:00:00Z"}]}),
+    draft("p2","2026-12-05","b",{n:2,of:3,kind:"re-review",why:"new commits in one#1; author comments since the review"},
+      {findings:{counts:{nit:2},verdicts:{[url]:"comment"}}}),
+    draft("p3","2026-12-06","b",{n:3,of:3,kind:"revision",why:"your <feedback>"},
+      {findings:{counts:{},verdicts:{[url]:"approve"}}}),
+  ],reviews:[{repo:"one",pr_number:1,pr_url:url,drafts:[{id:"legacy",updated_at:"2026-10-20",head_sha:"d".repeat(40)}]}]};
+  const html=context.reviewDraftsHtml(task);
+  assert.match(html,/href="\/review-drafts\/T-001\/p3"[^>]*>Open review draft<\/a> <small>Pass 3 of 3 · revision: your &lt;feedback&gt; · Saved 06\/12\/2026/);
+  assert.match(html,/<b>Review passes<\/b> <small>3, newest first<\/small>/);
+  const items=html.split('<ul class="rv-pass-list">')[1].split("</ul>")[0].split("</li>").filter(Boolean);
+  assert.equal(items.length,3);
+  assert.match(items[0],/href="\/review-drafts\/T-001\/p3"[^>]*>Pass 3<\/a> <span class="badge rv-kind rv-kind-revision">revision<\/span> <small>06\/12\/2026 · your &lt;feedback&gt; · one#1 <code>b{40}<\/code><\/small>/);
+  assert.match(items[0],/no findings<\/span> <span class="muted">· recommends<\/span> <b class="rv-verdict rv-verdict-approve">approve</);
+  assert.match(items[1],/>Pass 2<\/a> <span class="badge rv-kind rv-kind-re-review">re-review<\/span> <small>05\/12\/2026 · new commits in one#1; author comments since the review · /);
+  assert.match(items[1],/2 nit<\/span> <span class="muted">· recommends<\/span> <b class="rv-verdict rv-verdict-comment">comment</);
+  assert.match(items[2],/>Pass 1<\/a> <span class="badge rv-kind rv-kind-review">review<\/span> <small>01\/12\/2026 · first review · one#1 <code>a{40}/);
+  assert.match(items[2],/1 blocker<\/span>[^]*✓ posted request-changes</);
+  // Drafts from before passes existed stay under "Earlier drafts".
+  assert.match(html,/Earlier drafts \(1\)[^]*Per-PR draft · Saved 20\/10\/2026/);
+
+  // One pass needs no list; the static export names the passes without links.
+  const single=context.reviewDraftsHtml({id:"T-002",review_drafts:[draft("only","2026-12-01","a",{n:1,of:1,kind:"review",why:"first review"})]});
+  assert.doesNotMatch(single,/Review passes|Pass 1/);
+  const exported=draftHarness(false).reviewDraftsHtml(task);
+  assert.match(exported,/<b class="rv-pass-n">Pass 2<\/b>/);
+  assert.doesNotMatch(exported,/href=/);
 });
 
 test("combined reports are labelled and legacy-only tasks still get a button", () => {
@@ -190,12 +228,12 @@ test("task rows are single-line with an expand caret and lean default columns", 
   assert.match(source,/toggle\.textContent=show\?"\\u25be":"\\u25b8"/);
 });
 
-test("unified view includes every category and preserves hide-finished default", () => {
+test("Tasks lists every category except reviews and preserves hide-finished default", () => {
   const {ids, elements} = harness();
-  assert.deepEqual(ids(), ["T-001", "T-002", "T-003", "T-006", "T-007"]);
+  assert.deepEqual(ids(), ["T-001", "T-002", "T-006", "T-007"]);
   assert.match(source, /taskLabel\.lastChild\.textContent=" Open only"/);
   elements["o-hidedone"].checked = false;
-  assert.deepEqual(ids(), ["T-001", "T-002", "T-003", "T-004", "T-005", "T-006", "T-007"]);
+  assert.deepEqual(ids(), ["T-001", "T-002", "T-005", "T-006", "T-007"]);
 });
 
 test("VM open-only shows running jobs without changing the saved job list", () => {
@@ -1121,16 +1159,520 @@ test("categories OR together and intersect with other filters", () => {
   filters.priority = ["high"];
   assert.deepEqual(ids(), ["T-001"]);
   filters.category = [];
-  assert.deepEqual(ids(), ["T-001", "T-003"]);
+  assert.deepEqual(ids(), ["T-001"]);
 });
 
-test("review status and author filters work without a review tab", () => {
-  const {filters, ids} = harness();
-  filters.reviewstatus = ["waiting-for-author"];
-  filters.author = ["alice"];
+function reviewHarness(served=true) {
+  const filters = {};
+  const elements = {
+    "rv-q": {value: ""}, "rv-stats": {innerHTML: ""},
+    "rv-hidedone": {checked: true}, "rv-hasdraft": {checked: false},
+    "rv-updated": {checked: false},
+  };
+  const tasks = [
+    {id: "T-001", category: "development", status: "todo", title: "Not a review"},
+    {id: "T-003", category: "code-review", status: "blocked", title: "Waiting", created: "2026-12-01",
+      jira: "TEST-3", reviews: [{repo: "ip.se.sw.fw", pr_number: 7, author: "alice",
+        pr_url: "https://github.com/example/ip.se.sw.fw/pull/7", review_status: "changes-requested"}]},
+    {id: "T-004", category: "code-review", status: "done", title: "Merged", created: "2026-11-01",
+      reviews: [{repo: "ip.d2d.sw.fw", pr_number: 2, author: "bob", review_status: "merged", merged: true}]},
+    {id: "T-008", category: "code-review", status: "todo", title: "Fresh", created: "2026-12-10",
+      review_drafts: [{id: "d".repeat(32), file: "x.md", heads: [], updated_at: "2026-12-11T08:00:00Z"}],
+      reviews: [{repo: "ip.pcie.sw.fw.ep", pr_number: 9, author: "bob", review_status: "pending"},
+                {repo: "ip.se.sw.fw", pr_number: 11, author: "bob", review_status: "pending"}]},
+  ];
+  const context = vm.createContext({
+    TASKS: tasks, window: {}, SERVED: served, encodeURIComponent, BOOT: {},
+    JIRA_BASE: "https://jira.example/browse/", AI_USAGE: {}, ACTION_UI: {jobs: []},
+    uniq: values => [...new Set(values)],
+    idx: (order, value) => { const i = order.indexOf(value); return i < 0 ? 99 : i; },
+    msVals: id => filters[id] || [],
+    msHas: (vals, v) => !vals.length || vals.includes(v),
+    msAny: (vals, arr) => !vals.length || vals.some(v => (arr || []).includes(v)),
+    document: {getElementById: id => elements[id]},
+  });
+  installDateHelpers(context);
+  vm.runInContext(
+    block("function daysSince(", "// ---- workspace alignment") +
+    block("function reviewDraftList(", "function detailRow(") +
+    block("function taskHasOpenReview(", "function selectedVisibleTasks(") +
+    block("const RV_ATTENTION", "function renderReviewScanButton("), context);
+  const ids = () => Array.from(context.reviewRows(), task => task.id);
+  return {context, filters, elements, tasks, ids};
+}
+
+test("A review is taken on by hand in a free review workspace, whatever the automatic review did", () => {
+  const {context, tasks} = reviewHarness();
+  const roster = [
+    {slot: "one", label: "one", purpose: "development", target: "", status: {}},
+    {slot: "review_01", label: "review_01", purpose: "review", target: "", status: {}},
+    {slot: "review_02", label: "review_02", purpose: "review", target: "", status: {}},
+    {slot: "far", label: "far", purpose: "review", target: "lab", status: {}},
+  ];
+  const holders = {};
+  Object.assign(context, {
+    wsRoster: () => roster,
+    wsTaskAllows: (ws, task) => ws.purpose === (task.category === "code-review" ? "review" : "development"),
+    wsHolder: slot => holders[slot] || null,
+    wsUnknown: ws => !!ws.target && !ws.status.checked,
+  });
+  const fresh = tasks.find(task => task.id === "T-008");
+  const html = fn => vm.runInContext(fn, context)(fresh);
+  const line = () => html("reviewWorkspaceLine"), marker = () => html("reviewHoldMarker");
+  const now = () => html("reviewNowButton");
+
+  // Free: every free, known review workspace is offered; the report on file changes nothing.
+  assert.match(line(), /<b>Manual review<\/b>/);
+  assert.deepEqual([...line().matchAll(/<option value="([^"]+)"/g)].map(m => m[1]), ["review_01", "review_02"]);
+  assert.match(line(), /class="rv-ws-sync-box" checked/);
+  assert.match(line(), /data-review-take="T-008" title=/);
+  assert.equal(marker(), "");
+  assert.doesNotMatch(now(), /disabled/);
+  fresh.auto_review = {state: "reviewed", at: "2026-12-11T08:00:00Z"};
+  assert.match(line(), /data-review-take="T-008" title=/);
+  fresh.auto_review = {state: "skipped", detail: "no free workspace"};
+  assert.match(line(), /data-review-take="T-008" title=/);
+
+  // No free workspace: the control stays, disabled.
+  holders.review_01 = {id: "T-900"}; holders.review_02 = {id: "T-901"};
+  assert.match(line(), /no free review workspace/);
+  assert.match(line(), /data-review-take="T-008" disabled/);
+  delete holders.review_01; delete holders.review_02;
+
+  // An automatic review in flight: not while it runs.
+  context.ACTION_UI.jobs = [{kind: "auto-review", task_id: "T-008", status: "running"}];
+  assert.match(line(), /data-review-take="T-008" disabled/);
+  context.ACTION_UI.jobs = [];
+
+  // Held by hand: marker on the row, Free in the line, Review now off.
+  fresh.workspace = "review_02"; holders.review_02 = {id: "T-008"};
+  assert.match(marker(), /class="rv-ws"[^>]*>⌂ review_02</);
+  assert.match(line(), /<b>Manual review<\/b> in <span class="badge">review_02<\/span>/);
+  assert.match(line(), /data-review-free="review_02"/);
+  assert.doesNotMatch(line(), /data-review-take/);
+  assert.match(now(), /disabled title="Taken on by hand in review_02/);
+
+  // Held by its own automatic review: no marker, no Free.
+  fresh.auto_review = {state: "running", slot: "review_02"};
+  assert.equal(marker(), "");
+  assert.match(line(), /held by the automatic review/);
+  assert.doesNotMatch(line(), /data-review-free|data-review-take/);
+  // An automatic review recorded in another workspace does not claim this one.
+  fresh.auto_review = {state: "running", slot: "review_01"};
+  assert.match(line(), /data-review-free="review_02"/);
+
+  // A closed review offers nothing; a static page offers nothing.
+  const merged = tasks.find(task => task.id === "T-004");
+  assert.equal(vm.runInContext("reviewWorkspaceLine", context)(merged), "");
+  const fixed = reviewHarness(false);
+  assert.equal(vm.runInContext("reviewWorkspaceLine", fixed.context)(fixed.tasks[3]), "");
+});
+
+test("Feedback on a report is typed in the expanded review, revises the report and shows what it taught", () => {
+  const {context, tasks} = reviewHarness();
+  Object.assign(context, {wsRoster: () => [{slot: "review_02", label: "review_02"}]});
+  const fresh = tasks.find(task => task.id === "T-008");
+  const box = (task = fresh) => vm.runInContext("reviewFeedbackHtml", context)(task);
+  const marker = (task = fresh) => vm.runInContext("reviewFeedbackMarker", context)(task);
+
+  // An open review with a report: the box, nothing waiting, no marker on the row.
+  assert.match(box(), /class="rv-fb" data-review-fb="T-008"/);
+  assert.match(box(), /revises the report and teaches the reviewer/);
+  assert.match(box(), /<textarea class="rv-fb-text"[^>]*maxlength="4000"/);
+  assert.match(box(), /data-fb-send title="[^"]*run pr-review again[^"]*keeps the reusable lesson[^"]*">↻ Revise with feedback</);
+  assert.doesNotMatch(box(), /rv-fb-list|rv-fb-done/);
+  assert.equal(marker(), "");
+
+  // Learning switched off in Settings: the box says so by not promising it.
+  context.BOOT.settings = {settings: {reviews: {auto_feedback_teach: false}}};
+  assert.match(box(), /<small class="muted">revises the report<\/small>/);
+  assert.doesNotMatch(box(), /reusable lesson/);
+  context.BOOT.settings = undefined;
+
+  // Waiting feedback: listed escaped with a withdraw button, and marked on the collapsed row.
+  fresh.review_feedback = [
+    {id: "c".repeat(32), state: "applied", at: "2026-12-10T09:00:00Z", applied_at: "2026-12-10T10:00:00Z",
+      text: "Missed the error path", lessons: []},
+    {id: "b".repeat(32), state: "applied", at: "2026-12-11T09:00:00Z", applied_at: "2026-12-11T10:00:00Z",
+      text: "Too many nits", lessons: ["new: Skip style nits (GEN-007)"]},
+    {id: "a".repeat(32), state: "pending", at: "2026-12-12T08:00:00Z", text: "Finding <2> is wrong"},
+  ];
+  assert.match(box(), /<ul class="rv-fb-list"><li><span class="rv-fb-text-shown">Finding &lt;2&gt; is wrong<\/span>/);
+  assert.match(box(), new RegExp(`data-fb-drop="${"a".repeat(32)}"`));
+  assert.equal((box().match(/data-fb-drop=/g) || []).length, 1);
+  assert.match(marker(), /class="rv-fb-mark" title="1 feedback note\(s\) wait[^"]*">✎ feedback</);
+
+  // Applied feedback: a collapsed history, newest first, with what the reviewer learnt.
+  assert.match(box(), /<summary>Applied feedback \(2\)<\/summary>/);
+  const done = box().split("rv-fb-done")[1];
+  assert.ok(done.indexOf("Too many nits") < done.indexOf("Missed the error path"));
+  assert.match(done, /taught the reviewer: new: Skip style nits \(GEN-007\)/);
+  assert.match(done, /no reusable lesson recorded/);
+
+  // A review in flight, or the feature held by hand: the feedback is saved for the next review.
+  context.ACTION_UI.jobs = [{kind: "auto-review", task_id: "T-008", status: "queued"}];
+  assert.match(box(), /data-fb-send title="A review of this feature is queued or running[^"]*">Save feedback</);
+  context.ACTION_UI.jobs = [];
+  fresh.workspace = "review_02";
+  assert.match(box(), /">Save feedback<\/button> <small class="muted">Taken on by hand in review_02/);
+  fresh.workspace = "";
+
+  // No report yet: nothing to give feedback on.
+  assert.equal(box(tasks.find(task => task.id === "T-003")), "");
+  // A closed review keeps its history but takes no more feedback; a static page likewise.
+  const closed = {...fresh, status: "done"};
+  assert.match(box(closed), /the review is closed/);
+  assert.doesNotMatch(box(closed), /<textarea|data-fb-send/);
+  assert.match(box(closed), /Applied feedback \(2\)/);
+  assert.equal(marker(closed), "");
+  assert.equal(box({...closed, review_feedback: []}), "");
+  const fixed = reviewHarness(false);
+  const still = {...fixed.tasks[3], review_feedback: fresh.review_feedback};
+  const html = vm.runInContext("reviewFeedbackHtml", fixed.context)(still);
+  assert.doesNotMatch(html, /<textarea|data-fb-send|data-fb-drop/);
+  assert.match(html, /Finding &lt;2&gt; is wrong/);
+  assert.equal(vm.runInContext("reviewFeedbackHtml", fixed.context)(fixed.tasks[3]), "");
+});
+
+test("Reviews lists only review records, attention first, with state, author, repo and draft filters", () => {
+  const {filters, elements, ids} = reviewHarness();
+  assert.deepEqual(ids(), ["T-008", "T-003"]);
+  elements["rv-hidedone"].checked = false;
+  assert.deepEqual(ids(), ["T-008", "T-003", "T-004"]);
+  filters["rv-state"] = ["waiting-for-author"];
   assert.deepEqual(ids(), ["T-003"]);
-  filters.author = ["bob"];
+  filters["rv-state"] = [];
+  filters["rv-author"] = ["bob"];
+  assert.deepEqual(ids(), ["T-008", "T-004"]);
+  filters["rv-repo"] = ["ip.se.sw.fw"];
+  assert.deepEqual(ids(), ["T-008"]);
+  filters["rv-author"] = []; filters["rv-repo"] = [];
+  elements["rv-hasdraft"].checked = true;
+  assert.deepEqual(ids(), ["T-008"]);
+  elements["rv-hasdraft"].checked = false;
+  elements["rv-q"].value = "pcie";
+  assert.deepEqual(ids(), ["T-008"]);
+});
+
+test("a review marks what changed since it was reviewed, and the chip filters on it", () => {
+  const {context, elements, tasks, ids} = reviewHarness();
+  const url = "https://github.com/example/ip.pcie.sw.fw.ep/pull/9";
+  const fresh = tasks[3];
+  fresh.reviews[0].pr_url = url;
+  fresh.review_drafts[0].heads = [{pr_url: url, repo: "ip.pcie.sw.fw.ep", pr_number: 9, head_sha: "a".repeat(40)}];
+  assert.doesNotMatch(context.reviewRowHtml(fresh), /rv-updated/);
+  fresh.reviews[0].updates = {since: "2026-12-11T08:00:00Z", checked_at: "2026-12-12T09:00:00Z",
+    code: true, reviews: [{by: "carol", state: "CHANGES_REQUESTED", at: "2026-12-12T08:00:00Z"}],
+    comments: 2, author: 1, latest: "2026-12-12T08:30:00Z"};
+  const row = context.reviewRowHtml(fresh);
+  assert.match(row, /class="rv-updated" title="Since your review:\nip\.pcie\.sw\.fw\.ep#9: new commits · carol requested changes · 2 comment\(s\) by others · 1 author comment\(s\)"/);
+  assert.match(context.reviewUpdatesHtml(fresh), /<b>Since your review<\/b>.*<li>ip\.pcie\.sw\.fw\.ep#9: new commits/s);
+  elements["rv-updated"].checked = true;
+  assert.deepEqual(ids(), ["T-008"]);
+  // A record taken against an earlier review, an empty one and a merged PR do not count.
+  fresh.reviews[0].updates.since = "2026-12-01T08:00:00Z";
   assert.deepEqual(ids(), []);
+  fresh.reviews[0].updates = {since: "2026-12-11T08:00:00Z", code: false, reviews: [], comments: 0, author: 0};
+  assert.deepEqual(ids(), []);
+  fresh.reviews[0].updates = {since: "2026-12-11T08:00:00Z", author: 1};
+  assert.deepEqual(ids(), ["T-008"]);
+  fresh.reviews[0].merged = true;
+  assert.deepEqual(ids(), []);
+  assert.equal(context.reviewUpdatesHtml(fresh), "");
+});
+
+test("a review row links its PRs and newest draft; the nav badge counts reviews waiting on me", () => {
+  const {context, tasks} = reviewHarness();
+  const fresh = context.reviewRowHtml(tasks[3]);
+  assert.match(fresh, /class="rv-report" href="\/review-drafts\/T-008\/d{32}"[^>]*>11\/12\/2026<\/a>/);
+  assert.match(fresh, /ip\.pcie\.sw\.fw\.ep#9/);
+  assert.match(fresh, /class="badge rv-pending">pending</);
+  const waiting = context.reviewRowHtml(tasks[1]);
+  assert.match(waiting, /class="badge rv-waiting-for-author"/);
+  assert.match(waiting, /href="https:\/\/jira\.example\/browse\/TEST-3"/);
+  assert.doesNotMatch(waiting, /rv-report|review-drafts/);
+  assert.match(context.reviewRowHtml(tasks[2]), /class="badge s-done">done</);
+  assert.deepEqual(Array.from(tasks.filter(context.reviewWaitsOnMe), t => t.id), ["T-008"]);
+  const exported = reviewHarness(false).context.reviewRowHtml(tasks[3]);
+  assert.doesNotMatch(exported, /href="\/review-drafts/);
+  assert.match(exported, /<span title="Review written 11\/12\/2026 08:00:00Z">11\/12\/2026<\/span>/);
+});
+
+test("review summary counts open reviews by state", () => {
+  const {context, elements} = reviewHarness();
+  context.renderReviewStats();
+  const html = elements["rv-stats"].innerHTML;
+  assert.match(html, />2<\/div><div class="l">Open</);
+  assert.match(html, />1<\/div><div class="l">Waiting&nbsp;on&nbsp;me/);
+  assert.match(html, />1<\/div><div class="l">Waiting&nbsp;author/);
+  assert.match(html, />1<\/div><div class="l">With&nbsp;draft/);
+  assert.match(html, />3<\/div><div class="l">Open&nbsp;PRs/);
+});
+
+const RV_URL = "https://github.com/example/ip.se.sw.fw/pull/11";
+function postableReview(extra = {}) {
+  return {id: "T-009", category: "code-review", status: "in-progress", title: "Feature <x>",
+    reviews: [{repo: "ip.se.sw.fw", pr_number: 11, author: "bob", pr_url: RV_URL, review_status: "in-progress"}],
+    review_drafts: [{id: "e".repeat(32), file: "T-009.md", updated_at: "2026-12-16T08:00:00Z",
+      heads: [{pr_url: RV_URL, repo: "ip.se.sw.fw", pr_number: 11, head_sha: "a".repeat(40)}],
+      findings: {file: "T-009.findings.json", counts: {blocker: 2, suggestion: 0, nit: 1, question: 0, praise: 0},
+        verdicts: {[RV_URL]: "request-changes"},
+        impact: {[RV_URL]: {score: 4, reason: "Reworks the <shared> init path."}}}, ...extra}]};
+}
+function reviewPlan(pr = {}) {
+  return {mode: "verdict", postable: 1, needs_confirmation: false, prs: [{pr_url: RV_URL, label: "ip.se.sw.fw#11",
+    action: "post", reason: "", head_reviewed: "a".repeat(40), head_live: "a".repeat(40), stale: false,
+    recommended: "request-changes", event: "REQUEST_CHANGES", already_posted: 0, filtered_out: 0, warnings: [],
+    inline: [{id: "F1", severity: "blocker", where: "drivers/x.c:12"}],
+    in_body: [{id: "F2", severity: "nit", where: "drivers/<y>.c:3", reason: "line is not part of the diff"}],
+    replies: [], ...pr}]};
+}
+
+test("a review row shows what was found, with the verdict and what was posted in their own column", () => {
+  const {context, tasks} = reviewHarness();
+  const cells = row => row.split(/(?=<td)/);
+  const row = cells(context.reviewRowHtml(postableReview()));
+  assert.equal(row.length, 12);
+  const [verdict, review] = [row[6], row[7]];
+  assert.match(verdict, /^<td data-sort-value="3"><b class="rv-verdict rv-verdict-request-changes">request-changes<\/b><br><small><span class="muted">not posted</);
+  assert.match(review, /class="rv-sev rv-sev-blocker">2 blocker</);
+  assert.match(review, /class="rv-sev rv-sev-nit">1 nit</);
+  assert.doesNotMatch(review, /0 suggestion|praise|rv-verdict|recommends|rv-posted|<button/);
+
+  const old = cells(context.reviewRowHtml(tasks[3]));  // draft written before findings files existed
+  assert.match(old[6], /^<td data-sort-value="0"><span class="muted" title="This review has no findings file[^"]*">—</);
+  assert.doesNotMatch(old[7], /rv-findings/);
+  assert.match(cells(context.reviewRowHtml(tasks[1]))[6], /^<td data-sort-value="0"><span class="muted">—</);
+
+  const posted = cells(context.reviewRowHtml(postableReview({posts: [
+    {pr_url: RV_URL, event: "COMMENT", at: "2026-12-16T09:00:00Z", stale: false},
+    {pr_url: RV_URL, event: "REQUEST_CHANGES", at: "2026-12-16T10:00:00Z", stale: true}]})));
+  assert.match(posted[6], /class="rv-posted" title="ip\.se\.sw\.fw#11: request-changes, [^"]*\(head had moved\)">✓ posted request-changes</);
+
+  const approve = postableReview();
+  approve.review_drafts[0].findings.verdicts[RV_URL] = "approve";
+  assert.match(context.reviewRowHtml(approve), /<td data-sort-value="1"><b class="rv-verdict rv-verdict-approve">approve</);
+  assert.match(reviewHarness(false).context.reviewRowHtml(postableReview()), /2 blocker/);
+});
+
+test("a review row shows the day it was added and which pass its newest review is", () => {
+  const {context} = reviewHarness();
+  const cells = row => row.split(/(?=<td)/);
+  const review = {...postableReview(), created: "2026-12-10"};
+  const first = review.review_drafts[0];
+  const one = cells(context.reviewRowHtml(review));
+  assert.match(one[9], /^<td data-sort-value="2026-12-10">10\/12\/2026<\/td>/);
+  assert.match(one[10], /^<td data-sort-value="\d+">\d+d<\/td>/);
+  assert.doesNotMatch(one[7], /rv-pass/);
+  assert.match(cells(context.reviewRowHtml({...review, created: ""}))[9], /^<td data-sort-value="">—</);
+
+  // A second pass that was not posted: the row says so, and what GitHub still shows.
+  first.pass = {n: 1, of: 2, kind: "review", why: "first review"};
+  first.posts = [{pr_url: RV_URL, event: "COMMENT", at: "2026-12-16T09:00:00Z", stale: false}];
+  review.review_drafts.push({...first, id: "f".repeat(32), updated_at: "2026-12-17T08:00:00Z", posts: [],
+    pass: {n: 2, of: 2, kind: "re-review", why: "new commits in <fw>#11"}});
+  const two = cells(context.reviewRowHtml(review));
+  assert.match(two[7], /href="\/review-drafts\/T-009\/f{32}"[^>]*>17\/12\/2026<\/a> <span class="badge rv-pass" title="Pass 2 of 2 · re-review: new commits in &lt;fw&gt;#11">pass 2</);
+  assert.match(two[6], /class="rv-posted-old" title="Posted from pass 1; the newest pass is not posted\.\nip\.se\.sw\.fw#11: comment, [^"]*">on GitHub: comment · pass 1</);
+});
+
+test("a review row keeps its actions in one menu; what cannot run is listed disabled with the reason", () => {
+  const {context, tasks} = reviewHarness();
+  context.wsRoster = () => [{slot: "review_01", label: "review_01"}];
+  const row = context.reviewRowHtml(postableReview());
+  assert.match(row, /<td class="rv-actions-cell"><button type="button" class="btn rv-actions" aria-haspopup="menu" aria-expanded="false" title="Actions" aria-label="Actions for T-009">⋯<\/button><\/td>$/);
+  assert.doesNotMatch(row, /data-rv-post|data-review-now|View review/);
+  const menu = task => context.reviewMenuHtml(context.reviewActions(task));
+  const labels = html => Array.from(html.matchAll(/role="menuitem"[^>]*>([^<]+)</g), m => m[1]);
+
+  const open = menu(postableReview());
+  assert.deepEqual(labels(open), ["View review", "Post comments…", "Post verdict…", "↻ Re-review now",
+    "✎ Give feedback…", "⌂ Take on by hand…"]);
+  assert.match(open, /<a role="menuitem" href="\/review-drafts\/T-009\/e{32}" target="_blank" rel="noopener"/);
+  assert.match(open, /data-act="post-comments" data-draft="e{32}" title="Post the findings[^"]+">Post comments…</);
+  assert.match(open, /data-act="post-verdict" data-draft="e{32}" title="[^"]+">Post verdict…</);
+  assert.match(open, /data-act="review-now" title="Review again now[^"]+">/);
+  assert.match(open, /data-act="show" data-focus="\.rv-fb-text" title="[^"]+">✎ Give feedback…</);
+  assert.match(open, /data-act="show" data-focus="\.rv-ws-pick, \[data-review-take\]" title="[^"]+">⌂ Take on by hand…</);
+  assert.match(open, /class="menu-sep" role="separator"/);
+  assert.doesNotMatch(open, /disabled/);
+
+  const old = menu(tasks[3]);  // draft written before findings files existed
+  assert.match(old, /<a role="menuitem" href="\/review-drafts\/T-008\/d{32}"/);
+  assert.match(old, /data-act="post-comments"[^>]* disabled title="This draft has no findings file[^"]*">/);
+  assert.match(old, /data-act="post-verdict"[^>]* disabled /);
+
+  const none = menu(tasks[1]);  // no review written yet
+  assert.match(none, /<button type="button" role="menuitem" data-act="" disabled title="No review was written yet\.">View review</);
+  assert.match(none, /data-act="post-verdict" disabled title="No review was written yet\."/);
+  assert.match(none, /data-act="review-now" title="Review now[^"]+">✦ Review now</);
+  assert.match(none, /data-focus="\.rv-fb-text" disabled title="Feedback is given on a written review; there is none yet\."/);
+
+  const closed = menu({...postableReview(), status: "done"});
+  assert.match(closed, /<a role="menuitem" href=/);
+  assert.match(closed, /data-act="post-verdict"[^>]* disabled title="This review is closed\."/);
+  assert.match(closed, /data-act="review-now" disabled title="This review is closed\.">↻ Re-review now</);
+  assert.match(closed, /data-focus="\.rv-fb-text" disabled title="This review is closed\."/);
+  assert.match(closed, /disabled title="This review is closed\.">⌂ Take on by hand…</);
+
+  context.ACTION_UI.jobs = [{kind: "auto-review", task_id: "T-009", status: "running"}];
+  assert.match(menu(postableReview()), /data-act="review-now" disabled title="An automatic review of this feature is already queued or running[^"]*">/);
+  context.ACTION_UI.jobs = [];
+  const held = menu({...postableReview(), workspace: "review_01"});
+  assert.match(held, /data-act="review-now" disabled title="Taken on by hand in review_01[^"]*">/);
+  assert.match(held, /data-act="show" data-focus="\[data-review-free\]" title="[^"]+">⌂ Manual review in review_01…</);
+  const auto = menu({...postableReview(), workspace: "review_01", auto_review: {state: "running", slot: "review_01"}});
+  assert.match(auto, /disabled title="The automatic review holds review_01 while it runs\.">⌂ Take on by hand…</);
+
+  assert.deepEqual(Array.from(reviewHarness(false).context.reviewActions(postableReview())), []);
+  assert.match(reviewHarness(false).context.reviewRowHtml(postableReview()), /<td class="rv-actions-cell"><\/td>$/);
+});
+
+test("a review shows its impact score and the attention it suggests; Settings move the thresholds", () => {
+  const {context, tasks, filters, ids} = reviewHarness();
+  const review = postableReview();
+  const row = context.reviewRowHtml(review);
+  assert.match(row, /<td data-sort-value="4" title="ip\.se\.sw\.fw#11: 4\/5 High\. Reworks the &lt;shared&gt; init path\.">/);
+  assert.match(row, /class="badge rv-impact rv-impact-4">4\/5 High<\/span><br><small class="rv-attn rv-attn-full">Review every line</);
+  assert.match(context.reviewRowHtml(tasks[3]), /<td data-sort-value="0"><span class="muted">—</);
+  assert.equal(context.reviewImpact(tasks[3]).level, "none");
+
+  // A feature takes the highest score of its PRs.
+  const other = "https://github.com/example/ip.d2d.sw.fw/pull/5";
+  const two = postableReview();
+  two.review_drafts[0].heads.push({pr_url: other, repo: "ip.d2d.sw.fw", pr_number: 5, head_sha: "c".repeat(40)});
+  two.review_drafts[0].findings.impact = {[RV_URL]: {score: 2, reason: "Debug print."}, [other]: {score: 3, reason: "One driver."}};
+  const impact = context.reviewImpact(two);
+  assert.deepEqual([impact.score, impact.level, impact.prs.map(p => p.label).join()], [3, "skim", "ip.se.sw.fw#11,ip.d2d.sw.fw#5"]);
+  two.review_drafts[0].findings.impact[other].score = 1;
+  assert.equal(context.reviewImpact(two).level, "trust");
+  assert.match(context.reviewRowHtml(two), /rv-impact-2">2\/5 Low<\/span><br><small class="rv-attn rv-attn-trust">Post as is</);
+
+  context.BOOT.settings = {settings: {reviews: {impact_full_from: 5, impact_skim_from: 2}}};
+  assert.equal(context.reviewImpact(review).level, "skim");
+  assert.equal(context.reviewImpact(two).level, "skim");
+  context.BOOT.settings = null;
+
+  tasks.push(review, {...two, id: "T-010"});
+  filters["rv-impact"] = ["full"];
+  assert.deepEqual(ids(), ["T-009"]);
+  filters["rv-impact"] = ["trust", "none"];
+  assert.deepEqual(ids(), ["T-008", "T-010", "T-003"]);
+  filters["rv-impact"] = [];
+
+  assert.match(context.reviewImpactNote(review), /class="rv-impact-note rv-attn-full">Impact 4\/5 \(High\): read the review and the change line by line before posting\./);
+  assert.match(context.reviewImpactNote(two), /rv-attn-trust">Impact 2\/5 \(Low\): fine to post as is\./);
+  assert.equal(context.reviewImpactNote(tasks[3]), "");
+  const why = context.reviewImpactWhy(review);
+  assert.match(why, /<b>Impact<\/b> <span class="badge rv-impact rv-impact-4">4\/5 High<\/span> <span class="rv-attn rv-attn-full">Review every line</);
+  assert.match(why, /<li>ip\.se\.sw\.fw#11: 4\/5 High\. Reworks the &lt;shared&gt; init path\.<\/li>/);
+});
+
+test("the post dialog lists per PR what goes inline, into the body, and what stops a post", () => {
+  const {context} = reviewHarness();
+  const html = context.reviewPlanHtml(reviewPlan({already_posted: 1, filtered_out: 2}), "verdict");
+  assert.match(html, /<a href="https:\/\/github\.com\/example\/ip\.se\.sw\.fw\/pull\/11"[^>]*>ip\.se\.sw\.fw#11<\/a><select data-rv-event=/);
+  assert.match(html, /<option value="request-changes" selected>request-changes \(recommended\)</);
+  assert.match(html, /<option value="approve">approve</);
+  assert.match(html, /<option value="skip">skip this PR</);
+  assert.match(html, /1 inline comment · 1 finding in the review body/);
+  assert.match(html, /1 already posted · 2 left out by Settings › Reviews/);
+  assert.match(html, /<summary>2 findings to post<\/summary>/);
+  assert.match(html, /<code>drivers\/&lt;y&gt;\.c:3<\/code> <small class="muted">in the review body: line is not part of the diff</);
+  assert.doesNotMatch(html, /rv-plan-warn|rv-plan-bad/);
+
+  assert.doesNotMatch(context.reviewPlanHtml(reviewPlan({event: "COMMENT"}), "comments"), /<select/);
+  const approve = context.reviewPlanHtml(reviewPlan({event: "APPROVE"}), "verdict");
+  assert.match(approve, /<option value="approve" selected>approve</);
+  assert.match(approve, /<option value="request-changes">request-changes \(recommended\)</);
+
+  const stale = context.reviewPlanHtml(reviewPlan({action: "confirm-stale", stale: true, head_live: "b".repeat(40),
+    warnings: ["the PR head moved since the review", "the PR is a draft"]}), "comments");
+  assert.match(stale, /changed since the review: reviewed <code>a{12}<\/code>, now <code>b{12}<\/code>/);
+  assert.match(stale, /⚠ the PR is a draft/);
+  assert.equal(stale.match(/rv-plan-warn/g).length, 2);
+  const rewritten = context.reviewPlanHtml(reviewPlan({action: "confirm-stale", stale: true, head_live: "b".repeat(40),
+    warnings: ["the PR head moved since the review and the reviewed commit is no longer in the PR"]}), "comments");
+  assert.match(rewritten, /branch rewritten\): every finding goes into the review body/);
+
+  const blocked = context.reviewPlanHtml(reviewPlan({action: "blocked", inline: [], in_body: [],
+    reason: "you have a pending <review> on this PR"}), "verdict");
+  assert.match(blocked, /class="rv-plan-pr rv-plan-off"/);
+  assert.match(blocked, /class="rv-plan-bad">Not posted: you have a pending &lt;review&gt; on this PR</);
+  assert.doesNotMatch(blocked, /<details>/);
+  const skipped = context.reviewPlanHtml(reviewPlan({action: "skip", event: null, reason: "skipped by choice"}), "verdict");
+  assert.match(skipped, /<option value="skip" selected>skip this PR</);
+  assert.match(skipped, /class="muted">skipped by choice</);
+});
+
+function postDialogHarness(plan, {confirmed = true} = {}) {
+  const {context} = reviewHarness();
+  const element = () => {
+    const handlers = {};
+    return {handlers, className: "", innerHTML: "", textContent: "", disabled: false, isConnected: true,
+      classList: {add() {}, remove() {}}, parts: {},
+      addEventListener(type, handler) { handlers[type] = handler; },
+      querySelector(selector) { return this.parts[selector] ||= element(); },
+      querySelectorAll: () => [], remove() { this.isConnected = false; }};
+  };
+  const overlay = element();
+  const calls = [], asked = [], polled = [];
+  Object.assign(context.document, {createElement: () => overlay, body: {appendChild() {}}});
+  Object.assign(context, {
+    confirm: text => { asked.push(text); return confirmed; }, alert: text => { throw new Error(text); },
+    pollAlign: async (job, label) => { polled.push([job, label]); },
+    buildFilters() {}, render() {}, buildSections() {}, WORKSPACES: {},
+    fetch: async (path, options) => {
+      if (!options || !options.method) return {ok: true, json: async () => ({tasks: [{id: "T-reloaded"}]})};
+      calls.push([path, JSON.parse(options.body)]);
+      return {ok: true, json: async () => path.endsWith("post-plan") ? {ok: true, plan} : {ok: true, align_job: "action-9"}};
+    },
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  return {context, overlay, calls, asked, polled, settle,
+    submit: () => overlay.parts.form.handlers.submit({preventDefault() {}})};
+}
+
+test("posting from the dialog sends the confirmed heads; a changed PR is posted only after a second yes", async () => {
+  const draft = "e".repeat(32);
+  let h = postDialogHarness(reviewPlan());
+  h.context.reviewPostDialog(postableReview(), draft, "verdict");
+  await h.settle();
+  const button = h.overlay.parts["[data-rv-submit]"];
+  assert.deepEqual(h.calls, [["/api/reviews/post-plan", {task_id: "T-009", draft_id: draft, mode: "verdict", events: {}}]]);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "Post to 1 PR");
+  await h.submit();
+  assert.deepEqual(h.asked, []);
+  assert.deepEqual(h.calls[1], ["/api/reviews/post", {task_id: "T-009", draft_id: draft, mode: "verdict", events: {},
+    allow_stale: false, expect: {[RV_URL]: "a".repeat(40)}}]);
+  assert.deepEqual(h.polled, [["action-9", "Posting review…"]]);
+  assert.equal(h.overlay.isConnected, false);
+  assert.equal(h.context.TASKS[0].id, "T-reloaded");
+
+  const moved = reviewPlan({action: "confirm-stale", stale: true, head_live: "b".repeat(40)});
+  h = postDialogHarness(moved, {confirmed: false});
+  h.context.reviewPostDialog(postableReview(), draft, "comments");
+  await h.settle();
+  await h.submit();
+  assert.match(h.asked[0], /ip\.se\.sw\.fw#11 changed since this review was written[\s\S]*Are you sure you want to post them\?/);
+  assert.equal(h.calls.length, 1);  // declined: nothing sent
+  assert.equal(h.overlay.isConnected, true);
+
+  h = postDialogHarness(moved);
+  h.context.reviewPostDialog(postableReview(), draft, "comments");
+  await h.settle();
+  await h.submit();
+  assert.deepEqual(h.calls[1][1], {task_id: "T-009", draft_id: draft, mode: "comments", events: {},
+    allow_stale: true, expect: {[RV_URL]: "b".repeat(40)}});
+
+  h = postDialogHarness({...reviewPlan({action: "blocked", reason: "the PR is merged"}), postable: 0});
+  h.context.reviewPostDialog(postableReview(), draft, "comments");
+  await h.settle();
+  assert.equal(h.overlay.parts["[data-rv-submit]"].disabled, true);
+  assert.equal(h.overlay.parts["[data-rv-submit]"].textContent, "Nothing to post");
+  await h.submit();
+  assert.equal(h.calls.length, 1);
 });
 
 test("task selection prunes hidden rows, edits multiple fields, and scopes review scans", () => {
@@ -1158,26 +1700,28 @@ test("task selection prunes hidden rows, edits multiple fields, and scopes revie
   ]);
 });
 
-test("category summaries include merged history and multiple-category totals", () => {
+test("category summaries exclude reviews and total multiple categories", () => {
   const {context, filters, elements} = harness();
-  filters.category = ["code-review"];
   context.renderStats();
-  assert.match(elements.stats.innerHTML, />2<\/div><div class="l">Total/);
-  assert.match(elements.stats.innerHTML, />1<\/div><div class="l">Merged/);
+  assert.match(elements.stats.innerHTML, />5<\/div><div class="l">Total/);
   filters.category = ["planning", "development"];
   context.renderStats();
   assert.match(elements.stats.innerHTML, />2<\/div><div class="l">Total/);
   assert.doesNotMatch(elements.stats.innerHTML, /Merged/);
 });
 
-test("Tasks keeps the work route, removes category tabs, and exposes review filters", () => {
+test("Tasks keeps the work route without category tabs; review controls live in Reviews", () => {
   assert.match(source, /id:"work",\s+label:"Tasks"/);
+  assert.match(source, /id:"reviews",\s+label:"Reviews"/);
   assert.doesNotMatch(source, /\b(activeTab|TAB_DEFS|buildTabs|selectTab|applyTabPreset)\b/);
   assert.doesNotMatch(template, /<nav class="tabs" id="tabs">/);
-  const row = template.match(/<div class="row" id="row-review"[^>]*>/);
-  assert.ok(row);
-  assert.doesNotMatch(row[0], /display:none/);
-  assert.match(source, /reviewScan\.style\.display=SERVED\?"":"none"/);
+  const work = template.slice(template.indexOf('<div id="sec-work"'), template.indexOf("<!-- /sec-work -->"));
+  const reviews = template.slice(template.indexOf('<div id="sec-reviews"'), template.indexOf("<!-- /sec-reviews -->"));
+  assert.doesNotMatch(work, /id="(row-review|o-review|review-scan|dd-reviewstatus|dd-author)"/);
+  for (const id of ["rv-q","rv-state","rv-impact","rv-author","rv-repo","rv-hidedone","rv-hasdraft","review-scan","rv-body"])
+    assert.match(reviews, new RegExp('id="'+id+'"'));
+  assert.doesNotMatch(source, /\{key:"(reviewstatus|prs|author)"/);
+  assert.match(source, /btn\.style\.display=SERVED\?"":"none"/);
 });
 
 test("task deep links clear conflicting filters and reveal completed records", () => {
@@ -1199,11 +1743,17 @@ test("task deep links clear conflicting filters and reveal completed records", (
     scrollIntoView() {},
   });
   vm.runInContext(block("function goItem(", "function applyHash("), context);
-  context.goItem("task", "T-004");
+  context.goItem("task", "T-005");
   assert.deepEqual(filters, {});
   assert.equal(elements["o-hidedone"].checked, false);
-  assert.equal(elements.q.value, "T-004");
-  assert.deepEqual(events, ["work", "expanded", "task/T-004"]);
+  assert.equal(elements.q.value, "T-005");
+  assert.deepEqual(events, ["work", "expanded", "task/T-005"]);
+  // a review record opens in Reviews, whichever link kind named it
+  events.length = 0;
+  context.goReview = task => events.push("review:"+task.id);
+  context.goItem("task", "T-004");
+  context.goItem("review", "T-003");
+  assert.deepEqual(events, ["review:T-004", "review:T-003"]);
 });
 
 test("workspace top Refresh only reloads saved data and renders without a status job", async () => {
@@ -1251,7 +1801,7 @@ test("workspace top Refresh reports saved-data failures and keeps previous readi
   assert.equal(note.textContent, "Refresh failed: database unavailable");
 });
 
-test("local, VM and per-card status checks use distinct scopes and reload after completion", async () => {
+test("main VM, other-machine and per-card status checks use distinct scopes and reload after completion", async () => {
   for (const [slot, scope, expected] of [
     [null, "local", "/api/ws-refresh"],
     [null, "remote", "/api/ws-check-vm"],
@@ -1271,16 +1821,25 @@ test("local, VM and per-card status checks use distinct scopes and reload after 
     assert.deepEqual(events[0], [expected, "POST"]);
     assert.equal(events[2], "reloaded");
     assert.match(events[1][1], slot ? /Checking workspace/ :
-      scope === "remote" ? /Checking VM workspaces/ : /Checking local workspaces/);
+      scope === "remote" ? /Checking workspaces on other machines/ : /^Checking workspaces…$/);
   }
 });
 
 test("workspace check buttons retain explicit labels and top refresh never becomes a status check", () => {
-  assert.match(source, /class="ws-refresh-local btn"[^>]*>↻ Check local status<\/button>/);
-  assert.match(source, /class="ws-check-vm btn"[^>]*>↻ Check VM status<\/button>/);
-  assert.doesNotMatch(source, /Refresh local/);
+  assert.match(source, /class="ws-refresh-local btn"[^>]*>↻ Check status<\/button>/);
+  assert.match(source, /\$\{others\?`<button class="ws-check-vm btn"[^>]*>↻ Check other machines<\/button>`:""\}/);
+  assert.match(source, /const others=wsRoster\(\)\.some\(s=>s\.target\);/);
+  assert.doesNotMatch(source, /Refresh local|Check local status|↻ Check VM status/);
   assert.match(source, /refresh\.innerHTML=`<span class="ico">↻<\/span> Refresh`/);
   assert.match(source, /b\.classList\.contains\("ws-check-vm"\)\?"remote":"local"/);
+});
+
+test("workspaces name the portal host Main VM and never offer it as a remote target", () => {
+  assert.match(source, /<option value="">Main VM \(this machine\)<\/option>/);
+  assert.match(source, /\(WORKSPACES\.targets\|\|\[\]\)\.filter\(t=>!\(WORKSPACES\.home_targets\|\|\[\]\)\.includes\(t\)\)/);
+  assert.match(source, /\$\{s\.target\?"Remote · "\+esc\(s\.target\):"Main VM"\}/);
+  assert.doesNotMatch(source, /Local machine|:"Local"\)?\}/);
+  assert.match(source, /workspaces:"Workspaces",team:"Team activity"/);
 });
 
 test("portal tables expose shared sort and resize standard", () => {
@@ -1288,6 +1847,117 @@ test("portal tables expose shared sort and resize standard", () => {
   assert.match(source, /window\.PortalTableUI = \{apply: applyTableStandards\}/);
   assert.match(source, /className = "col-resizer"/);
   assert.match(source, /table\.style\.tableLayout = "fixed"/);
+  // Coverage does not depend on each renderer asking for it.
+  assert.match(source, /new MutationObserver\(/);
+  assert.match(source, /if\(tableStdCells\(table\)\.some\(th=>!tableStdWired\(th\)\)\) wireTableResize\(table\)/);
+  assert.match(source, /data-reset-widths>Reset table column widths</);
+  assert.match(source, /removeItem\(PORTAL_LAYOUT_KEY\); \}catch\(_\)\{\}\n    resetTableWidths\(\);/);
+});
+
+function tableStdContext(){
+  const context = vm.createContext({});
+  vm.runInContext(block("const TABLE_STD_KEY", "function tableStdSkips(")
+    + "\nthis.api={tableStd,tableStdKey,tableStdPref,tableStdCol,tableStdSaved,tableStdForget,tableStdLayout,tableStdRename,TABLE_STD_MIN};", context);
+  return context.api;
+}
+
+test("Reviews keeps the widths and sort saved before its columns moved and got names", () => {
+  const stored = {"rv-tbl": {widths: {1: 520, 6: 300, 8: 60}, sort: {index: 6, dir: -1}},
+    other: {widths: {6: 99}, sort: {index: 6, dir: 1}}};
+  const context = vm.createContext({localStorage: {getItem: () => JSON.stringify(stored),
+    setItem: (key, value) => { context.saved = JSON.parse(value); }}});
+  vm.runInContext(block("const TABLE_STD_KEY", "function tableStdSkips(")
+    + "\nthis.api={tableStd,tableStdSaved,tableStdRename};", context);
+  const {tableStd, tableStdSaved, tableStdRename} = context.api;
+  const plain = value => JSON.parse(JSON.stringify(value));
+  // On load: the old Review width and sort follow Review to its new place.
+  assert.deepEqual(plain(tableStd["rv-tbl"]),
+    {widths: {feature: 520, review: 300, age: 60}, sort: {index: 7, dir: -1}, named: 1});
+  assert.deepEqual(plain(context.saved), plain(tableStd));
+  assert.deepEqual(plain(tableStd.other), stored.other);
+  assert.equal(tableStdSaved(tableStd["rv-tbl"], "verdict", 6), 0);
+  assert.equal(tableStdSaved(tableStd["rv-tbl"], "review", 7), 300);
+  // Once only: what is saved in the new layout is left alone.
+  tableStd["rv-tbl"].sort = {index: 6, dir: 1};
+  assert.equal(tableStdRename(tableStd["rv-tbl"], ["id"], [3]), false);
+  assert.equal(tableStd["rv-tbl"].sort.index, 6);
+  // A sort on a column that is gone is dropped; named widths are kept.
+  const gone = {widths: {0: 40, 1: 50, keep: 70}, sort: {index: 1, dir: 1}};
+  assert.equal(tableStdRename(gone, ["id", ""], [0]), true);
+  assert.deepEqual(plain(gone), {widths: {id: 40, keep: 70}, named: 1});
+
+  // A browser with nothing saved is marked, so its later sort is not shifted.
+  const fresh = vm.createContext({});
+  vm.runInContext(block("const TABLE_STD_KEY", "function tableStdSkips(") + "\nthis.api={tableStd};", fresh);
+  assert.deepEqual(plain(fresh.api.tableStd), {"rv-tbl": {named: 1}});
+});
+
+test("resized tables keep every other column and grow sideways", () => {
+  const {tableStdLayout, TABLE_STD_MIN} = tableStdContext();
+  const plain = values => Array.from(values);
+  // Only the dragged column changes; the table outgrows its 600px frame.
+  assert.deepEqual(plain(tableStdLayout([100.6, 200.2, 300.9], [0, 350, 0], 600)), [100, 350, 300]);
+  // Narrowing leaves the slack to the last column, so the table still fills the frame.
+  assert.deepEqual(plain(tableStdLayout([100, 200, 300], [0, 120, 0], 600)), [100, 120, 380]);
+  // Untouched columns are rounded down, never past the frame.
+  assert.deepEqual(plain(tableStdLayout([199.6, 199.6, 199.6], [0, 0, 0], 599)), [199, 199, 201]);
+  assert.deepEqual(plain(tableStdLayout([100, 200], [5, 0], 100)), [TABLE_STD_MIN, 200]);
+  assert.deepEqual(plain(tableStdLayout([], [], 500)), []);
+});
+
+test("column widths are stored per table and per named column", () => {
+  const {tableStd, tableStdKey, tableStdPref, tableStdCol, tableStdSaved, tableStdForget} = tableStdContext();
+  assert.equal(tableStdKey({dataset: {tableKey: "pr-list"}, id: "x", classList: ["pr-tbl"]}), "pr-list");
+  assert.equal(tableStdKey({dataset: {}, id: "bug-tbl", classList: []}), "bug-tbl");
+  // A table without key or id still gets a slot of its own kind, not one shared by all.
+  assert.equal(tableStdKey({dataset: {}, id: "", classList: ["some-tbl"]}), "some-tbl");
+  const table = {dataset: {}, id: "bug-tbl", classList: []};
+  assert.equal(tableStdPref(table), tableStdPref(table));
+  assert.equal(tableStd["bug-tbl"], tableStdPref(table));
+
+  assert.equal(tableStdCol({dataset: {}}, 3), "3");
+  assert.equal(tableStdCol({dataset: {bkey: "summary"}}, 3), "summary");
+  assert.equal(tableStdCol({dataset: {colKey: "owner", bkey: "x"}}, 3), "owner");
+  // Tasks hides columns: the position in the full column list wins, -1 is not resizable.
+  assert.equal(tableStdCol({dataset: {stdIndex: "5", key: "status"}}, 2), "5");
+  assert.equal(tableStdCol({dataset: {stdIndex: "-1"}}, 0), null);
+  assert.equal(tableStdCol({dataset: {noResize: ""}}, 1), null);
+
+  const pref = {widths: {3: 140, summary: 320, 5: 90}};
+  assert.equal(tableStdSaved(pref, "summary", 3), 320);
+  // A width saved by position before the column had a name still applies.
+  assert.equal(tableStdSaved(pref, "owner", 5), 90);
+  assert.equal(tableStdSaved(pref, "3", 3), 140);
+  assert.equal(tableStdSaved(pref, "4", 5), 0);
+  assert.equal(tableStdSaved(pref, null, 3), 0);
+  assert.equal(tableStdSaved({}, "summary", 3), 0);
+  tableStdForget(pref, "owner", 5);
+  assert.equal(tableStdSaved(pref, "owner", 5), 0);
+  tableStdForget(pref, "3", 3);
+  assert.deepEqual(Object.keys(pref.widths), ["summary"]);
+});
+
+test("every portal table has its own key for the table standard", () => {
+  const files = {
+    "portal.py": template,
+    "assets/portal.js": source,
+    "assets/team.js": fs.readFileSync(path.join(__dirname, "..", "assets", "team.js"), "utf8"),
+    "assets/flash.js": fs.readFileSync(path.join(__dirname, "..", "assets", "flash.js"), "utf8"),
+  };
+  const keys = new Map();
+  let unkeyed = 0;
+  for(const [name, text] of Object.entries(files)){
+    for(const [tag] of text.matchAll(/<table\b[^>]*>/g)){
+      const key = (tag.match(/\b(?:data-table-key|id)="([^"]+)"/)||[])[1];
+      if(!key){ unkeyed += 1; continue; }
+      assert.ok(!keys.has(key), `table key ${key} is used by ${keys.get(key)} and ${name}`);
+      keys.set(key, name);
+    }
+  }
+  // The only table without a key is the Markdown renderer's, which the standard skips.
+  assert.equal(unkeyed, 1);
+  assert.match(source, /out\.push\('<div class="tbl-scroll"><table><thead><tr>'\+head\.map\(c=>"<th>"\+mdSpan/);
+  assert.match(source, /!!table\.closest\("\.md, \.ai-answer"\)/);
 });
 
 test("PR feature editor is a collapsible disclosure, collapsed by default and remembered", () => {
@@ -1461,8 +2131,9 @@ test("cancel offers only where the server can stop the work and posts it", async
   assert.equal(can({status:"queued",kind:"pr-scan"}),true);
   assert.equal(can({status:"approval_required",kind:"workspace-action"}),true);
   assert.equal(can({status:"running",kind:"ai"}),true);
-  assert.equal(can({status:"running",kind:"review-chat",op:"turn"}),true);
-  assert.equal(can({status:"running",kind:"review-chat",op:"submit"}),false);
+  assert.equal(can({status:"running",kind:"auto-review"}),true);
+  assert.equal(can({status:"running",kind:"review-post"}),false);
+  assert.equal(can({status:"running",kind:"auto-review-scan"}),false);
   assert.equal(can({status:"running",kind:"pr-scan"}),false);
   assert.equal(can({status:"running",kind:"ai",cancel_requested:"t"}),false);
   assert.equal(can({status:"done",kind:"ai"}),false);
@@ -2261,6 +2932,7 @@ test("pulse cards count each section and pick the worst tone", () => {
   assert.match(prs.note, /Pipeline clean \d+%/);
   const rv = card(cards,"reviews");
   assert.equal(rv.value, 1);                           // T-5 waits on the author
+  assert.equal(rv.section, "reviews");                 // the card opens the Reviews section
   assert.equal(statOf(rv,"sla"), 1);
   assert.equal(statOf(rv,"author"), 1);
   const ws = card(cards,"workspaces");
@@ -2398,50 +3070,120 @@ test("overview template keeps brief, pulse and changes and drops the old storefr
   assert.match(source, /if\(id==="overview"\) return pulseShown\(\)\.filter\(c=>c\.tone==="bad"\)\.length;/);
 });
 
-test("open code-review tasks offer draft / re-review / interactive AI review by state", () => {
+test("an open review offers one Review now button, Re-review once it has a draft", () => {
   const task={id:"T-009",category:"code-review",status:"in-progress",reviews:[
     {repo:"one",pr_number:1,pr_url:"https://github.com/example/one/pull/1"}]};
   const served=draftHarness();
   const fresh=served.detailRow(task,8);
-  assert.match(fresh,/data-ai-review="create"/);
-  assert.match(fresh,/data-ai-review="interactive"/);
-  assert.doesNotMatch(fresh,/data-ai-review="rereview"/);
+  assert.match(fresh,/<button[^>]*data-review-now="T-009"[^>]*>✦ Review now</);
+  assert.doesNotMatch(fresh,/data-review-now="T-009" disabled/);
   const drafted=served.detailRow({...task,review_drafts:[{id:"d",file:"x.md",heads:[]}]},8);
-  assert.match(drafted,/data-ai-review="rereview"/);
-  assert.doesNotMatch(drafted,/data-ai-review="create"/);
-  assert.match(served.aiReviewButtons(task,true),/class="ai-rv-row"/);
-  vm.runInContext('REVIEW_CHATS={"T-009":{id:"rc-1",workspace:"rv0"}}',served);
-  const open=served.detailRow(task,8);
-  assert.match(open,/data-ai-review="resume"[^>]*data-chat="rc-1"/);
-  assert.doesNotMatch(open,/data-ai-review="(create|rereview|interactive)"/);
+  assert.match(drafted,/data-review-now="T-009"[^>]*>↻ Re-review now</);
+  assert.doesNotMatch(fresh+drafted,/data-ai-review|Online review|Interactive review/);
+  // the Copilot switch does not gate automatic reviews
   served.AI_USAGE={enabled:false};
-  assert.doesNotMatch(served.detailRow(task,8),/data-ai-review/);
-  assert.doesNotMatch(draftHarness(false).detailRow(task,8),/data-ai-review/);
-  assert.doesNotMatch(draftHarness().detailRow({...task,status:"done"},8),/data-ai-review/);
+  assert.match(served.detailRow(task,8),/data-review-now="T-009"/);
+  // a queued or running automatic review of the feature blocks a second one
+  // next to it, the same review can be taken on by hand, with or without a report
+  for(const html of [fresh,drafted]) assert.match(html,/data-review-take="T-009" title="/);
+  for(const status of ["queued","running"]){
+    served.ACTION_UI.jobs=[{kind:"auto-review",task_id:"T-009",status}];
+    assert.match(served.detailRow(task,8),/data-review-now="T-009" disabled title="[^"]*already queued or running/);
+    assert.match(served.detailRow(task,8),/data-review-take="T-009" disabled title="[^"]*stop it in Actions/);
+  }
+  served.ACTION_UI.jobs=[{kind:"auto-review",task_id:"T-009",status:"done"},
+    {kind:"auto-review",task_id:"T-010",status:"running"},{kind:"review-post",task_id:"T-009",status:"running"}];
+  assert.doesNotMatch(served.detailRow(task,8),/data-review-now="T-009" disabled/);
+  assert.doesNotMatch(draftHarness(false).detailRow(task,8),/data-review-now/);
+  assert.doesNotMatch(draftHarness().detailRow({...task,status:"done"},8),/data-review-now/);
+  assert.doesNotMatch(draftHarness().detailRow({...task,reviews:[{...task.reviews[0],merged:true}]},8),/data-review-now/);
 });
 
-test("AI review buttons live only in the expanded view; the row shows a state marker", () => {
+test("the review row shows the automatic review state; the button lives in the expanded view", () => {
   const task={id:"T-009",category:"code-review",status:"in-progress",reviews:[
     {repo:"one",pr_number:1,pr_url:"https://github.com/example/one/pull/1"}]};
   const served=draftHarness();
-  vm.runInContext(block("function cellFor(", "function selOpts("), served);
-  const title=served.cellFor(task,"title");
-  assert.doesNotMatch(title,/data-ai-review/);
-  assert.doesNotMatch(title,/ai-rv-mark/);
-  const fresh=served.detailRow(task,8);
-  assert.match(fresh,/data-ai-review="online"[^>]*>🌐 Online review</);
-  const drafted=served.detailRow({...task,review_drafts:[{id:"d",file:"x.md",heads:[]}]},8);
-  assert.match(drafted,/data-ai-review="online"[^>]*>🌐 Online re-review</);
-  served.ACTION_UI.jobs=[{kind:"online-review",task_id:"T-009",status:"running"},
+  Object.assign(served,{uniq:values=>[...new Set(values)],
+    idx:(order,value)=>{ const i=order.indexOf(value); return i<0?99:i; }});
+  vm.runInContext(block("const RV_ATTENTION", "function renderReviewStats("), served);
+  const row=t=>served.reviewRowHtml(t);
+  assert.doesNotMatch(row(task),/rv-auto|data-review-now/);
+  const badge=(state,text)=>new RegExp(`class="rv-auto rv-auto-${state}" title="[^"]*">✦ ${text}<`);
+  assert.match(row({...task,auto_review:{state:"queued",detail:"waiting for review_01"}}),badge("queued","queued"));
+  assert.match(row({...task,auto_review:{state:"running"}}),badge("running","reviewing"));
+  const failed=row({...task,auto_review:{state:"failed",detail:'sync of <review_01 "needs approval"'}});
+  assert.match(failed,badge("failed","review failed"));
+  assert.match(failed,/title="sync of &lt;review_01 &quot;needs approval&quot;"/);
+  assert.match(row({...task,auto_review:{state:"skipped",detail:"no review workspace deploys atlantic @ rel"}}),
+    /class="rv-auto rv-auto-skipped" title="no review workspace deploys atlantic @ rel">✦ skipped</);
+  // a finished review and an unknown state leave the row clean
+  assert.doesNotMatch(row({...task,auto_review:{state:"done",detail:"1 draft"}}),/rv-auto/);
+  assert.doesNotMatch(row({...task,auto_review:{state:"bogus"}}),/rv-auto/);
+  // the live action wins over the recorded state, and is per feature
+  served.ACTION_UI.jobs=[{kind:"auto-review",task_id:"T-009",status:"running",current:"AI review in review_01"},
     {kind:"auto-review",task_id:"T-010",status:"done"}];
-  assert.match(served.cellFor(task,"title"),/class="ai-rv-mark running"[^>]*>✦ AI review running</);
-  assert.doesNotMatch(served.cellFor({...task,id:"T-010"},"title"),/ai-rv-mark/);
-  vm.runInContext('REVIEW_CHATS={"T-009":{id:"rc-1"}}',served);
-  const open=served.cellFor(task,"title");
-  assert.match(open,/✦ AI review open/);
-  assert.doesNotMatch(open,/<button[^>]*data-ai-review/);
+  assert.match(row({...task,auto_review:{state:"failed",detail:"old"}}),
+    /class="rv-auto rv-auto-running" title="AI review in review_01">✦ reviewing</);
+  assert.doesNotMatch(row({...task,id:"T-010"}),/rv-auto/);
+  assert.deepEqual([...served.runningReviewTasks()],["T-009"]);
+  served.ACTION_UI.jobs=[{kind:"auto-review",task_id:"T-009",status:"queued"}];
+  assert.match(row(task),badge("queued","queued"));
+  // not gated on the Copilot switch
   served.AI_USAGE={enabled:false};
-  assert.doesNotMatch(served.cellFor(task,"title"),/ai-rv-mark/);
+  assert.match(row(task),badge("queued","queued"));
+});
+
+test("the expanded review shows the last automatic review and the related PRs that were not reviewed", () => {
+  const task={id:"T-009",category:"code-review",status:"in-progress",reviews:[
+    {repo:"one",pr_number:1,pr_url:"https://github.com/example/one/pull/1"}]};
+  const served=draftHarness();
+  const plain=served.detailRow(task,8);
+  assert.doesNotMatch(plain,/rv-auto-line|rv-related/);
+  const html=served.detailRow({...task,
+    auto_review:{state:"failed",detail:"review timed out <2400 s",at:"2026-12-17T10:00:00Z",attempts:2},
+    related_prs:[
+      {pr_url:"https://github.com/example/rtl/pull/7",repo:"ip.x.hw.rtl",pr_number:7,title:"RTL <side",
+        author:"dana",kind:"rtl",reason:"same Jira key"},
+      {pr_url:"https://github.com/example/two/pull/3",repo:"two",pr_number:3,kind:"draft"},
+      {repo:"broken"}]},8);
+  assert.match(html,/class="rv-auto-line"><b>Automatic review<\/b> <span class="rv-auto rv-auto-failed">review failed<\/span> review timed out &lt;2400 s /);
+  assert.match(html,/17\/12\/2026/);
+  assert.match(html,/2 attempts/);
+  assert.match(html,/<h4>Related PRs <span class="muted">\(not reviewed\)<\/span><\/h4>/);
+  assert.match(html,/<a href="https:\/\/github.com\/example\/rtl\/pull\/7"[^>]*>ip\.x\.hw\.rtl#7<\/a> RTL &lt;side /);
+  assert.match(html,/by dana/);
+  assert.match(html,/class="badge rv-rel-rtl">RTL</);
+  assert.match(html,/same Jira key/);
+  assert.match(html,/two#3<\/a> <span class="badge rv-rel-draft">draft</);
+  assert.equal((html.match(/<li><a /g)||[]).length,2);
+  const done=served.detailRow({...task,auto_review:{state:"done",detail:"1 draft registered"}},8);
+  assert.match(done,/rv-auto-done">reviewed<\/span> 1 draft registered/);
+});
+
+test("Settings lists the automatic review parameters and no interactive-review ones", () => {
+  const context=vm.createContext({esc:value=>String(value).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),
+    SETTINGS:{defaults:{reviews:{auto_review:false,auto_repos:["o/a","o/b"],auto_max_per_run:2,auto_model:"",auto_post_verdict:false},
+      terminals:{wt_window:"portal"}},
+      group_limits:{reviews:{auto_max_per_run:[1,10]}}}});
+  vm.runInContext(block("const SETTING_GROUPS=", "let groupsMsg="),context);
+  const keys=group=>vm.runInContext(`SETTING_GROUPS.find(([g])=>g===${JSON.stringify(group)})[2].map(([k])=>k)`,context);
+  assert.deepEqual([...keys("reviews")].slice(7),["auto_review","auto_repos","auto_max_per_run","auto_max_per_day",
+    "auto_concurrency","auto_max_age_days","auto_skip_bases","auto_quiet_min","auto_rereview",
+    "auto_rereview_author","auto_rereview_others","auto_timeout_s","auto_model","auto_max_attempts",
+    "auto_feedback_teach","auto_post_comments","auto_post_verdict","auto_post_max_impact"]);
+  assert.deepEqual([...keys("ai")],["enabled","model","daily_cap","timeout_s","allow_jira_github_reads"]);
+  assert.deepEqual([...keys("maintenance")],["lock_lease_min","lock_dead_grace_min"]);
+  assert.doesNotMatch(block("const SETTING_GROUPS=", "function settingField("),/[Ii]nteractive/);
+  const field=(key,values)=>vm.runInContext(`settingField("reviews",
+    SETTING_GROUPS.find(([g])=>g==="reviews")[2].find(([k])=>k===${JSON.stringify(key)}),${JSON.stringify(values)},"")`,context);
+  assert.match(field("auto_review",{auto_review:true}),/type="checkbox" id="sg-reviews-auto_review"[^>]* checked/);
+  assert.match(field("auto_repos",{auto_repos:["o/a","o/b"]}),/data-list="1"\s+value="o\/a, o\/b">/);
+  assert.match(field("auto_max_per_run",{auto_max_per_run:3}),/type="number"[^>]*min="1" max="10"[^>]*value="3" required/);
+  // an empty model means the default one, so the field must not block Save
+  const model=field("auto_model",{auto_model:""});
+  assert.match(model,/type="text" id="sg-reviews-auto_model"/);
+  assert.doesNotMatch(model,/required|data-list/);
+  assert.match(vm.runInContext(`settingField("terminals",["wt_window","W","h"],{wt_window:"portal"},"")`,context),/required/);
 });
 
 test("morning brief shows the AI paragraph escaped, above the sections", () => {

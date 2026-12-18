@@ -104,6 +104,7 @@ const RV_ORDER = ["pending","in-progress","commented","changes-requested","waiti
 const RV_SETTABLE = RV_ORDER.filter(s=>s!=="waiting-for-author");
 const TABLE_STD_KEY = "portal-table-std-v1";
 const TABLE_STD_SKIP_SORT = new Set(["tbl", "bug-tbl"]);
+const TABLE_STD_MIN = 32;   // px — the narrowest a column can be dragged
 const tableStd = readTableStd();
 
 function readTableStd(){
@@ -113,7 +114,143 @@ function readTableStd(){
 function saveTableStd(){
   try{ localStorage.setItem(TABLE_STD_KEY, JSON.stringify(tableStd)); }catch(_){}
 }
-function tableStdKey(table){ return table.dataset.tableKey || table.id || "table"; }
+function tableStdKey(table){
+  return table.dataset.tableKey || table.id || (table.classList && table.classList[0]) || "table";
+}
+function tableStdPref(table){
+  const key = tableStdKey(table);
+  return tableStd[key] = tableStd[key] || {};
+}
+// Storage name of a column: its position in the table's full column list when
+// the renderer gives one (Tasks hides columns), its field name, or its index.
+// null marks a column that cannot be resized.
+function tableStdCol(th, index){
+  const data = th.dataset || {};
+  if(data.noResize!==undefined) return null;
+  if(data.stdIndex!==undefined){
+    const fixed = Number(data.stdIndex);
+    return Number.isInteger(fixed) && fixed>=0 ? String(fixed) : null;
+  }
+  return data.colKey || data.bkey || String(index);
+}
+function tableStdSaved(pref, col, index){
+  if(col===null) return 0;
+  const widths = pref.widths || {};
+  const own = Number(widths[col]);
+  if(own>0) return own;
+  // Widths saved before a column had a name are stored under its position.
+  return /^\d+$/.test(col) ? 0 : Number(widths[index])||0;
+}
+function tableStdForget(pref, col, index){
+  if(!pref.widths) return;
+  delete pref.widths[col];
+  if(!/^\d+$/.test(col)) delete pref.widths[index];
+}
+// Column widths of a resized table: the user's width where one is saved, the
+// natural width elsewhere. The last column takes up the slack, so the table
+// never ends short of its frame; beyond the frame it scrolls sideways.
+function tableStdLayout(natural, saved, room){
+  const widths = natural.map((width,i)=>
+    saved[i]>0 ? Math.max(TABLE_STD_MIN, Math.round(saved[i])) : Math.floor(width));
+  const slack = Math.floor(room) - widths.reduce((sum,width)=>sum+width, 0);
+  if(slack>0 && widths.length) widths[widths.length-1] += slack;
+  return widths;
+}
+// A table whose columns moved while they got their names: carry the widths and
+// the sort saved by position over to the columns they were set on. ``names`` are
+// the old columns in order ("" for one that is gone), ``now`` their new positions.
+function tableStdRename(pref, names, now){
+  if(!pref || pref.named) return false;
+  const widths = {};
+  Object.entries(pref.widths||{}).forEach(([col,width])=>{
+    const name = /^\d+$/.test(col) ? names[col] : col;
+    if(name) widths[name] = width;
+  });
+  if(pref.widths) pref.widths = widths;
+  if(pref.sort){
+    if(now[pref.sort.index]===undefined) delete pref.sort;
+    else pref.sort.index = now[pref.sort.index];
+  }
+  pref.named = 1;
+  return true;
+}
+// Reviews: Verdict went in before Review, Added before Age. A browser with nothing
+// saved is marked too, so what it saves later is never taken for the old layout.
+if(tableStdRename(tableStd["rv-tbl"] = tableStd["rv-tbl"] || {},
+    ["id","feature","prs","author","state","impact","review","jira","age"], [0,1,2,3,4,5,7,8,10])) saveTableStd();
+function tableStdSkips(table){
+  return table.dataset.noResize!==undefined || !!table.closest(".md, .ai-answer");
+}
+function tableStdCells(table){
+  const head = table.tHead && table.tHead.rows && table.tHead.rows[0];
+  return head ? [...head.cells] : [];
+}
+// A resized table sits in a frame that scrolls sideways.
+function tableStdFrame(table){
+  const parent = table.parentElement;
+  if(parent.classList.contains("tbl-frame") || /auto|scroll/.test(getComputedStyle(parent).overflowX)) return parent;
+  const frame = document.createElement("div");
+  frame.className = "tbl-frame";
+  parent.insertBefore(frame, table);
+  frame.appendChild(table);
+  return frame;
+}
+function tableStdRoom(frame){
+  const style = getComputedStyle(frame);
+  const edges = ["paddingLeft","paddingRight","borderLeftWidth","borderRightWidth"]
+    .reduce((sum,side)=>sum+(parseFloat(style[side])||0), 0);
+  return Math.floor(frame.getBoundingClientRect().width - edges);
+}
+// Back to the table's own layout; returns the width each column takes there.
+function tableStdMeasure(table, cells){
+  cells.forEach(th=>{
+    if(th.dataset.stdBase===undefined) th.dataset.stdBase = th.style.width;
+    th.style.width = th.dataset.stdBase;
+  });
+  table.style.tableLayout = table.style.width = table.style.minWidth = "";
+  table.classList.remove("tbl-sized");
+  return cells.map(th=>th.getBoundingClientRect().width);
+}
+function tableStdPaint(table, cells, widths){
+  cells.forEach((th,i)=>{ th.style.width = widths[i]+"px"; });
+  table.style.tableLayout = "fixed";
+  table.style.minWidth = "0";
+  table.style.width = widths.reduce((sum,width)=>sum+width, 0)+"px";
+  table.classList.add("tbl-sized");
+}
+// A frame that changes width (window resize, a hidden view being shown) lays
+// its resized table out again.
+const tableStdFrameWidth = new WeakMap();
+const tableStdWatch = typeof ResizeObserver==="function" ? new ResizeObserver(entries=>{
+  entries.forEach(entry=>{
+    const width = Math.floor(entry.contentRect.width);
+    if(tableStdFrameWidth.get(entry.target)===width) return;
+    tableStdFrameWidth.set(entry.target, width);
+    entry.target.querySelectorAll(":scope > table").forEach(table=>sizeTable(table));
+  });
+}) : null;
+function sizeTable(table){
+  const pref = tableStdPref(table);
+  const cells = tableStdCells(table);
+  const saved = cells.map((th,i)=>tableStdSaved(pref, tableStdCol(th,i), i));
+  const natural = tableStdMeasure(table, cells);
+  if(!saved.some(width=>width>0)) return;
+  if(!table.getClientRects().length){
+    // Hidden: laid out once its container gets a size.
+    if(tableStdWatch) tableStdWatch.observe(table.parentElement);
+    return;
+  }
+  const frame = tableStdFrame(table);
+  const room = tableStdRoom(frame);
+  tableStdFrameWidth.set(frame, room);
+  if(tableStdWatch) tableStdWatch.observe(frame);
+  tableStdPaint(table, cells, tableStdLayout(natural, saved, room));
+}
+function resetTableWidths(){
+  Object.values(tableStd).forEach(pref=>{ delete pref.widths; });
+  saveTableStd();
+  document.querySelectorAll("table").forEach(table=>{ if(!tableStdSkips(table)) sizeTable(table); });
+}
 function ensureSortMarker(th){
   let marker = th.querySelector(".table-sort-ind");
   if(!marker){
@@ -164,55 +301,90 @@ function sortTableRows(table, index, dir, type){
     group.extra.forEach(row=>tbody.appendChild(row));
   });
 }
-function wireResizer(table, th, index, pref){
-  let grip = th.querySelector(".col-resizer");
-  if(!grip){
-    grip = document.createElement("span");
-    grip.className = "col-resizer";
-    grip.setAttribute("aria-hidden","true");
-    th.appendChild(grip);
-  }
-  if(grip.dataset.bound==="1") return;
-  grip.dataset.bound="1";
-  grip.addEventListener("pointerdown", event=>{
+function wireResizer(table, th, col, index){
+  const pref = tableStdPref(table);
+  const grip = document.createElement("span");
+  grip.className = "col-resizer";
+  grip.setAttribute("aria-hidden","true");
+  grip.title = "Drag to resize · double-click to reset";
+  th.appendChild(grip);
+  // The header cell's own click (sort) must not fire for the grip.
+  grip.addEventListener("click", event=>event.stopPropagation());
+  grip.addEventListener("dblclick", event=>{
     event.preventDefault();
     event.stopPropagation();
+    tableStdForget(pref, col, index);
+    saveTableStd();
+    sizeTable(table);
+  });
+  grip.addEventListener("pointerdown", event=>{
+    if(event.button) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const cells = tableStdCells(table);
+    const at = cells.indexOf(th);
     const startX = event.clientX;
-    const startWidth = th.getBoundingClientRect().width;
+    const startWidth = Math.round(th.getBoundingClientRect().width);
+    const saved = cells.map((cell,i)=>tableStdSaved(pref, tableStdCol(cell,i), i));
+    const natural = tableStdMeasure(table, cells);
+    const room = tableStdRoom(tableStdFrame(table));
+    tableStdPaint(table, cells, tableStdLayout(natural, saved, room));
     table.classList.add("table-resizing");
+    let moved = false;
     const move = ev=>{
-      const width = Math.max(60, Math.round(startWidth + ev.clientX - startX));
-      th.style.width = width+"px";
-      table.style.tableLayout = "fixed";
+      const width = Math.max(TABLE_STD_MIN, startWidth + Math.round(ev.clientX - startX));
+      if(!moved && width===startWidth) return;
+      moved = true;
+      saved[at] = width;
       pref.widths = pref.widths || {};
-      pref.widths[index] = width;
-      saveTableStd();
+      pref.widths[col] = width;
+      tableStdPaint(table, cells, tableStdLayout(natural, saved, room));
     };
     const up = ()=>{
       table.classList.remove("table-resizing");
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      if(moved){
+        saveTableStd();
+        // A drag that ends off the grip must not count as a header click.
+        const swallow = ev=>ev.stopPropagation();
+        window.addEventListener("click", swallow, {capture:true, once:true});
+        setTimeout(()=>window.removeEventListener("click", swallow, {capture:true}), 0);
+      }
+      sizeTable(table);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   });
 }
+// A renderer that rewrites a header cell's content drops its grip.
+function tableStdWired(th){
+  return th.dataset.stdWired==="fixed" || (th.dataset.stdWired==="grip" && !!th.querySelector(":scope > .col-resizer"));
+}
+// Column resizing for one table: a grip on every resizable header cell and the
+// saved widths applied. Safe to call again after any re-render.
+function wireTableResize(table){
+  if(tableStdSkips(table)) return;
+  tableStdCells(table).forEach((th,index)=>{
+    if(tableStdWired(th)) return;
+    const col = tableStdCol(th, index);
+    th.dataset.stdWired = col===null ? "fixed" : "grip";
+    if(col!==null) wireResizer(table, th, col, index);
+  });
+  sizeTable(table);
+}
 function applyTableStandards(scope=document){
-  (scope.querySelectorAll ? scope : document).querySelectorAll("table").forEach(table=>{
-    if(table.closest(".md")) return;
-    const key = tableStdKey(table);
-    const pref = tableStd[key] = tableStd[key] || {};
+  const root = scope && scope.querySelectorAll ? scope : document;
+  const tables = root.tagName==="TABLE" ? [root] : [...root.querySelectorAll("table")];
+  tables.forEach(table=>{
+    if(tableStdSkips(table)) return;
+    const pref = tableStdPref(table);
     const head = table.tHead && table.tHead.rows && table.tHead.rows[0];
     if(!head) return;
+    wireTableResize(table);
     [...head.cells].forEach((th,index)=>{
-      const savedIndex=th.dataset.stdIndex===undefined?index:Number(th.dataset.stdIndex);
-      if(Number.isInteger(savedIndex)&&savedIndex>=0&&pref.widths&&pref.widths[savedIndex]){
-        table.style.tableLayout = "fixed";
-        th.style.width = pref.widths[savedIndex]+"px";
-      }
-      if(Number.isInteger(savedIndex)&&savedIndex>=0){
-        wireResizer(table, th, savedIndex, pref);
-      }
       const blocked = th.dataset.noSort!==undefined
         || !!th.querySelector("input,select,button")
         || TABLE_STD_SKIP_SORT.has(table.id);
@@ -250,6 +422,24 @@ function applyTableStandards(scope=document){
   });
 }
 window.PortalTableUI = {apply: applyTableStandards};
+// Column resizing is a portal-wide standard: tables rendered later, by any
+// script, get it without their renderer asking.
+let tableStdScan = false;
+function watchTables(){
+  if(typeof MutationObserver!=="function") return;
+  new MutationObserver(()=>{
+    if(tableStdScan) return;
+    tableStdScan = true;
+    requestAnimationFrame(()=>{
+      tableStdScan = false;
+      document.querySelectorAll("table").forEach(table=>{
+        if(tableStdCells(table).some(th=>!tableStdWired(th))) wireTableResize(table);
+      });
+    });
+  }).observe(document.body, {childList:true, subtree:true});
+}
+if(document.body) watchTables();
+else document.addEventListener("DOMContentLoaded", watchTables);
 
 // Which workspaces are tracked, and how they are grouped, is user-editable and
 // lives in the workspace-manager store — the client renders whatever the server
@@ -282,9 +472,6 @@ const COLUMNS = [
   {key:"category",label:"Category",  on:true},
   {key:"priority",label:"Priority",  on:true},
   {key:"status",  label:"Status",    on:true},
-  {key:"reviewstatus",label:"Review", on:false},
-  {key:"prs",     label:"PRs",       on:false},
-  {key:"author",  label:"Author",    on:false},
   {key:"complexity",label:"Cx",      on:false},
   {key:"cost",    label:"Est",       on:false},
   {key:"jira",    label:"Jira",      on:false},
@@ -308,9 +495,6 @@ function sortVal(t,key){
     case "age": return t.created||"";        // ascending = oldest first
     case "created": return t.created||"";
     case "worked": return lastWorked(t)||"";
-    case "reviewstatus": { const p=prs(t); return p.length?idx(RV_ORDER,consolidateReviewStatus(p)):99; }
-    case "prs": { const p=prs(t); return p.length?(p[0].repo+"#"+p[0].pr_number):"~"; }
-    case "author": { const p=prs(t); return p.length?(p[0].author||""):"~"; }
   }
   return "";
 }
@@ -331,6 +515,11 @@ function lastWorked(t){
 function workedLabel(t){ const iso=lastWorked(t); if(!iso) return "—";
   const n=daysSince(iso); return n===0?"today":n+"d ago"; }
 function prs(t){ return t.reviews && t.reviews.length ? t.reviews : (t.review?[t.review]:[]); }
+// Incoming reviews are task-owner records with category "code-review". They are
+// listed in the Reviews section only; the Tasks section shows everything else.
+function isReviewTask(t){ return t.category==="code-review"; }
+function workTasks(){ return TASKS.filter(t=>!isReviewTask(t)); }
+function reviewTasks(){ return TASKS.filter(isReviewTask); }
 // Collapse per-PR review statuses into one overall task review status.
 // Mirrors consolidate_review_status() in the Python CLI; lives in pulse.js.
 function consolidateReviewStatus(pl){ return PortalPulse.consolidateReviewStatus(pl); }
@@ -407,12 +596,12 @@ function actionCardSummary(actions){
   return {tone:"idle",busy:false,text:"Idle"};
 }
 // Running work is only stoppable where the server has an interrupt point:
-// the copilot call of an AI job (review-chat submits post to GitHub, so never).
-const AQ_INTERRUPTIBLE=new Set(["ai","online-review","review-chat"]);
+// the copilot call of an AI job and the AI step of an automatic review.
+const AQ_INTERRUPTIBLE=new Set(["ai","auto-review"]);
 function actionCancellable(job){
   if(["queued","approval_required"].includes(job.status)) return true;
   return job.status==="running"&&!job.cancel_requested
-    &&AQ_INTERRUPTIBLE.has(job.kind)&&job.op!=="submit";
+    &&AQ_INTERRUPTIBLE.has(job.kind);
 }
 function actionStateText(job){
   if(job.status==="queued") return "Waiting #"+job.queue_position;
@@ -437,7 +626,10 @@ function actionLabel(job){
   if(job.kind==="vm-refresh")
     return "Refresh machine activity"+(job.target?" · "+job.target:"");
   if(job.kind==="vm-cancel") return job.slot||"Cancel machine job";
-  const labels={"pr-scan":"Scan PRs","review-scan":"Scan reviews",
+  if(job.kind==="review-post")
+    return (job.mode==="verdict"?"Post verdict":"Post comments")+" · "+(job.task_id||job.slot||"");
+  if(job.kind==="auto-review") return job.title||("Automatic review · "+(job.task_id||job.slot||""));
+  const labels={"pr-scan":"Scan PRs","review-scan":"Scan reviews","auto-review-scan":"Find HSI reviews",
     align:"Align workspace",pldm:"Submit PLDM test"};
   return (job.kind==="workspace-action"?job.action:labels[job.kind]||job.kind)+" · "+(job.slot||"");
 }
@@ -509,7 +701,7 @@ async function refreshActionQueue(){
 async function refreshActionResult(job){
   if(job.kind==="workspace-action"||job.kind==="align"){
     await wsReload();
-  }else if(job.kind==="review-scan"){
+  }else if(["review-scan","review-post","auto-review","auto-review-scan"].includes(job.kind)){
     const response=await fetch("/api/tasks",{cache:"no-store"});
     if(!response.ok) throw new Error("Action finished, but tasks could not be refreshed");
     const data=await response.json();
@@ -563,7 +755,7 @@ function renderAlignDetail(job){
   const prScan=job.kind==="pr-scan";
   const sync=job.kind==="sync";
   const revScan=job.kind==="review-scan";
-  if(job.kind==="vm-refresh"||job.kind==="pldm"){
+  if(job.kind==="vm-refresh"||job.kind==="pldm"||job.kind==="review-post"){
     spin.style.display=running?"inline-block":"none";
     title.textContent=`${actionLabel(job)} · ${running?(job.current||job.phase||"starting"):job.status}`;
     body.innerHTML=(job.repos||[]).map(alignRepoRow).join("")
@@ -689,7 +881,7 @@ function feature(t){
 
 // ---- build filter dropdowns ----
 function uniq(arr){ return [...new Set(arr)]; }
-const DD_GROUPS = ["status","category","priority","complexity","workspace","reviewstatus","author"];
+const DD_GROUPS = ["status","category","priority","complexity","workspace"];
 function ddItem(container, value, label, group){
   const lab=document.createElement("label"); lab.className="dd-opt";
   lab.innerHTML=`<input type="checkbox" data-group="${group}" value="${esc(value)}"> ${esc(label)}`;
@@ -706,24 +898,19 @@ function updateDdLabel(group){
 }
 function buildFilters(){
   DD_GROUPS.forEach(g=>{ const el=document.getElementById("f-"+g); if(el) el.innerHTML=""; });
-  STATUS_ORDER.filter(s=>TASKS.some(t=>t.status===s))
+  const tasks=workTasks();
+  STATUS_ORDER.filter(s=>tasks.some(t=>t.status===s))
     .forEach(s=>ddItem(document.getElementById("f-status"),s,s,"status"));
-  uniq(TASKS.map(t=>t.category)).sort()
+  uniq(tasks.map(t=>t.category)).sort()
     .forEach(c=>ddItem(document.getElementById("f-category"),c,c,"category"));
-  PRI_ORDER.filter(p=>TASKS.some(t=>t.priority===p))
+  PRI_ORDER.filter(p=>tasks.some(t=>t.priority===p))
     .forEach(p=>ddItem(document.getElementById("f-priority"),p,p,"priority"));
-  CPX_ORDER.filter(c=>TASKS.some(t=>t.complexity===c))
+  CPX_ORDER.filter(c=>tasks.some(t=>t.complexity===c))
     .forEach(c=>ddItem(document.getElementById("f-complexity"),c,c,"complexity"));
-  uniq(TASKS.map(t=>t.workspace).filter(Boolean)).sort()
+  uniq(tasks.map(t=>t.workspace).filter(Boolean)).sort()
     .forEach(w=>ddItem(document.getElementById("f-workspace"),w,w,"workspace"));
-  // code-review-only filters: consolidated review status + PR author
-  const revPrs=TASKS.filter(t=>t.category==="code-review").flatMap(t=>prs(t));
-  const revStatuses=TASKS.filter(t=>t.category==="code-review").map(t=>consolidateReviewStatus(prs(t)));
-  RV_ORDER.filter(s=>revStatuses.includes(s))
-    .forEach(s=>ddItem(document.getElementById("f-reviewstatus"),s,s,"reviewstatus"));
-  uniq(revPrs.map(r=>r.author||"?")).sort()
-    .forEach(a=>ddItem(document.getElementById("f-author"),a,a,"author"));
   DD_GROUPS.forEach(updateDdLabel);
+  buildReviewFilters();
 }
 
 function checkedVals(group){
@@ -828,27 +1015,22 @@ function applyFilters(){
   const q=document.getElementById("q").value.trim().toLowerCase();
   const st=checkedVals("status"), cat=checkedVals("category"), pri=checkedVals("priority");
   const cpx=checkedVals("complexity"), ws=checkedVals("workspace");
-  const rvst=checkedVals("reviewstatus"), auth=checkedVals("author");
   const openOnly=document.getElementById("o-hidedone").checked;
   const needJira=document.getElementById("o-jira").checked;
   const needWs=document.getElementById("o-ws").checked;
-  const reviewOnly=document.getElementById("o-review").checked;
 
-  return TASKS.filter(t=>{
+  return workTasks().filter(t=>{
     if(openOnly && (t.status==="done"||t.status==="cancelled")) return false;
     if(st.length && !st.includes(t.status)) return false;
     if(cat.length && !cat.includes(t.category)) return false;
     if(pri.length && !pri.includes(t.priority)) return false;
     if(cpx.length && !cpx.includes(t.complexity)) return false;
     if(ws.length && !ws.includes(t.workspace)) return false;
-    if(rvst.length && !rvst.includes(consolidateReviewStatus(prs(t)))) return false;
-    if(auth.length && !prs(t).some(r=>auth.includes(r.author||"?"))) return false;
     if(needJira && !t.jira) return false;
     if(needWs && !t.workspace) return false;
-    if(reviewOnly && t.category!=="code-review") return false;
     if(q){
       const hay=[t.id,t.title,t.description,t.context,t.jira,t.workspace,
-                 (t.notes||[]).join(" "), prs(t).map(p=>p.repo+" "+p.author).join(" ")]
+                 (t.notes||[]).join(" ")]
                  .join(" ").toLowerCase();
       if(!hay.includes(q)) return false;
     }
@@ -874,7 +1056,7 @@ function cellFor(t,key){
     case "id": return `<td class="id">${esc(t.id)}</td>`;
     case "title": return `<td class="title-cell"><div class="title-line">`+
       `<button class="task-toggle" aria-expanded="false" title="Expand task details">\u25b8</button>`+
-      `<span class="title-text">${esc(t.title)}</span>${aiReviewMarker(t)}</div></td>`;
+      `<span class="title-text">${esc(t.title)}</span></div></td>`;
     case "category": return `<td><span class="cat">${esc(t.category)}</span></td>`;
     case "priority": return `<td><span class="badge p-${esc(t.priority)}">${esc(t.priority)}</span></td>`;
     case "status": return `<td><span class="badge s-${esc(t.status)}">${esc(t.status)}</span></td>`;
@@ -884,13 +1066,6 @@ function cellFor(t,key){
     case "workspace": return `<td>${esc(t.workspace||"—")}</td>`;
     case "age": { const n=daysSince(t.created); return `<td>${n==null?"—":n+"d"}</td>`; }
     case "worked": return `<td>${esc(workedLabel(t))}</td>`;
-    case "reviewstatus": { const p=prs(t); if(!p.length) return "<td>\u2014</td>";
-      const cs=consolidateReviewStatus(p);
-      return `<td><span class="badge rv-${esc(cs)}">${esc(cs)}</span></td>`; }
-    case "prs": { const p=prs(t); if(!p.length) return "<td>\u2014</td>";
-      return `<td>${p.map(r=>`<a href="${esc(r.pr_url)}" target="_blank" onclick="event.stopPropagation()">${esc(r.repo)}#${esc(r.pr_number)}</a>${r.merged?" \u2713":""}`).join("<br>")}</td>`; }
-    case "author": { const p=prs(t); if(!p.length) return "<td>\u2014</td>";
-      return `<td>${esc([...new Set(p.map(r=>r.author||"?"))].join(", "))}</td>`; }
   }
   return "<td></td>";
 }
@@ -901,8 +1076,8 @@ function selOpts(values, current){
 
 function editorHtml(t){
   if(!SERVED) return `<div class="ro-note">Read-only. Run <code>portal.py serve</code> and open the served page to edit.</div>`;
-  const p=prs(t);
-  const reviewRow = (t.category==="code-review" && p.length) ? `<div class="fields">
+  const p=prs(t), review=isReviewTask(t);
+  const reviewRow = (review && p.length) ? `<div class="fields">
       <label>Review status<select class="e-review-status"><option value="">— set on all PRs —</option>${selOpts(RV_SETTABLE,"")}</select></label>
       <span class="hint">Applies to all ${p.length} PR${p.length>1?"s":""}; task status is re-derived.</span>
     </div>` : "";
@@ -910,9 +1085,9 @@ function editorHtml(t){
     <div class="fields">
       <label>Status<select class="e-status">${selOpts(STATUS_ORDER,t.status)}</select></label>
       <label>Priority<select class="e-priority">${selOpts(PRI_ORDER,t.priority)}</select></label>
-      <label>Category<select class="e-category">${selOpts(CATEGORIES,t.category)}</select></label>
+      ${review?"":`<label>Category<select class="e-category">${selOpts(CATEGORIES.filter(c=>c!=="code-review"),t.category)}</select></label>
       <label>Complexity<select class="e-complexity"><option value="">—</option>${selOpts(CPX_ORDER,t.complexity||"")}</select></label>
-      <label>Est (h)<input type="number" step="0.5" class="e-cost" value="${t.cost_hours!=null?t.cost_hours:""}" style="min-width:90px"></label>
+      <label>Est (h)<input type="number" step="0.5" class="e-cost" value="${t.cost_hours!=null?t.cost_hours:""}" style="min-width:90px"></label>`}
       <label>Workspace<input class="e-workspace" type="text" list="task-workspace-${esc(t.id)}" value="${esc(t.workspace||"")}">
         <datalist id="task-workspace-${esc(t.id)}">${
         wsRoster().filter(s=>s.slot===t.workspace||wsTaskAllows(s,t)).map(s=>
@@ -931,37 +1106,111 @@ function editorHtml(t){
 }
 
 function reviewDraftsHtml(t){
-  const prLabel=h=>`${h.repo||"?"}#${h.pr_number??"?"}`;
-  const drafts=[
-    ...(t.review_drafts||[]).map(d=>({...d,heads:d.heads||[]})),
-    ...prs(t).flatMap(r=>(r.drafts||[]).map(d=>({...d,legacy:true,
-      heads:[{repo:r.repo,pr_number:r.pr_number,head_sha:d.head_sha}]}))),
-  ].sort((a,b)=>(b.updated_at||"").localeCompare(a.updated_at||""));
+  const drafts=reviewDraftList(t);
   if(!drafts.length) return "";
   const link=(d,label)=>SERVED
     ?`<a class="btn review-draft-link" href="/review-drafts/${encodeURIComponent(t.id)}/${encodeURIComponent(d.id)}" target="_blank" rel="noopener">${label}</a>`
     :`<span>${label} (open the served portal to read)</span>`;
   const heads=d=>d.heads.map(h=>`${esc(prLabel(h))} <code>${esc(h.head_sha||"")}</code>`).join(", ");
-  const row=(d,label)=>`${link(d,label)} <small>${d.legacy?"Per-PR draft · ":d.kind==="combined"?"Combined from per-PR drafts · ":""}Saved ${esc(formatPortalDate(d.updated_at))} · ${heads(d)}</small>`;
-  return `<div class="review-drafts">${row(drafts[0],"Open review draft")}`+
-    (drafts.length>1?`<details><summary>Earlier drafts (${drafts.length-1})</summary><ul>`+
-      drafts.slice(1).map(d=>`<li>${row(d,"Open earlier draft")}</li>`).join("")+`</ul></details>`:"")+`</div>`;
+  const row=(d,label)=>`${link(d,label)} <small>${d.legacy?"Per-PR draft · ":d.kind==="combined"?"Combined from per-PR drafts · ":""}${d.pass&&d.pass.of>1?esc(reviewPassTitle(d.pass))+" · ":""}Saved ${esc(formatPortalDate(d.updated_at))} · ${heads(d)}</small>`;
+  // Every registered report is a review pass (d.pass, from tm.py); the rest are
+  // drafts from before passes were told apart.
+  const passes=drafts.filter(d=>d.pass), rest=drafts.slice(1).filter(d=>!d.pass);
+  const name=d=>SERVED
+    ?`<a class="rv-pass-n" href="/review-drafts/${encodeURIComponent(t.id)}/${encodeURIComponent(d.id)}" target="_blank" rel="noopener">Pass ${d.pass.n}</a>`
+    :`<b class="rv-pass-n">Pass ${d.pass.n}</b>`;
+  return `<div class="review-drafts">${row(drafts[0],"Open review draft")}${reviewImpactWhy(t)}`+
+    (passes.length>1?`<div class="rv-passes"><b>Review passes</b> <small>${passes.length}, newest first</small><ul class="rv-pass-list">`+
+      passes.map(d=>`<li>${name(d)} <span class="badge rv-kind rv-kind-${esc(d.pass.kind)}">${esc(d.pass.kind)}</span> `+
+        `<small>${esc(formatPortalDate(d.updated_at))} · ${esc(d.pass.why)} · ${heads(d)}</small>${reviewFindingsHtml(d)}</li>`).join("")+`</ul></div>`:"")+
+    (rest.length?`<details><summary>Earlier drafts (${rest.length})</summary><ul>`+
+      rest.map(d=>`<li>${row(d,"Open earlier draft")}</li>`).join("")+`</ul></details>`:"")+`</div>`;
+}
+
+// Registered drafts plus legacy per-PR ones, newest first.
+function reviewDraftList(t){
+  return [
+    ...(t.review_drafts||[]).map(d=>({...d,heads:d.heads||[]})),
+    ...prs(t).flatMap(r=>(r.drafts||[]).map(d=>({...d,legacy:true,
+      heads:[{repo:r.repo,pr_number:r.pr_number,head_sha:d.head_sha}]}))),
+  ].sort((a,b)=>(b.updated_at||"").localeCompare(a.updated_at||""));
+}
+function prLabel(h){ return `${h.repo||"?"}#${h.pr_number??"?"}`; }
+function reviewPassTitle(pass){ return `Pass ${pass.n} of ${pass.of} · ${pass.kind}: ${pass.why}`; }
+// What a review pass found and what was already posted from it. Only a draft
+// with a findings file (written by pr-review beside the report) can be posted.
+const RV_SEVERITIES=["blocker","suggestion","nit","question","praise"];
+const RV_VERDICTS=["approve","comment","request-changes"];
+const RV_EVENT_VERDICT={APPROVE:"approve",COMMENT:"comment",REQUEST_CHANGES:"request-changes"};
+function reviewCountsHtml(draft){
+  const counts=(draft.findings||{}).counts||{};
+  return RV_SEVERITIES.filter(s=>counts[s])
+    .map(s=>`<span class="rv-sev rv-sev-${s}">${counts[s]} ${s}</span>`).join(" ")||'<span class="muted">no findings</span>';
+}
+function reviewVerdicts(draft){
+  return [...new Set(Object.values(((draft||{}).findings||{}).verdicts||{}))];
+}
+function reviewVerdictsHtml(verdicts){
+  return verdicts.map(v=>`<b class="rv-verdict rv-verdict-${esc(v)}">${esc(v)}</b>`).join(" ");
+}
+// The last post per PR, as the verdicts they carried.
+function reviewPosted(draft){
+  const last={};
+  (draft.posts||[]).forEach(post=>{ last[post.pr_url]=post; });
+  const posts=Object.values(last);
+  return {posts,verdicts:[...new Set(posts.map(post=>RV_EVENT_VERDICT[post.event]||post.event))],
+    title:posts.map(post=>`${prLabel((draft.heads||[]).find(h=>h.pr_url===post.pr_url)||{})}: ${RV_EVENT_VERDICT[post.event]||post.event}, ${formatPortalDate(post.at)}${post.stale?" (head had moved)":""}`).join("\n")};
+}
+function reviewPostedHtml(draft){
+  const {posts,verdicts,title}=reviewPosted(draft), of=Object.keys((draft.findings||{}).verdicts||{}).length;
+  return posts.length?`<span class="rv-posted" title="${esc(title)}">✓ posted ${esc(verdicts.join(", "))}${posts.length<of?` (${posts.length} of ${of} PRs)`:""}</span>`:"";
+}
+function reviewFindingsHtml(draft){
+  if(!draft||!draft.findings) return "";
+  const verdicts=reviewVerdicts(draft), posted=reviewPostedHtml(draft);
+  return `<div class="rv-findings">${reviewCountsHtml(draft)}`
+    +(verdicts.length?` <span class="muted">· recommends</span> ${reviewVerdictsHtml(verdicts)}`:"")
+    +(posted?" · "+posted:"")+`</div>`;
+}
+// Impact: pr-review's assessment, per PR, of how much the change can affect overall
+// project functionality (1-5 with a reason). A feature takes its highest PR score;
+// Settings > Reviews map it to the attention it suggests.
+const RV_IMPACT_LABELS=["","None","Low","Moderate","High","Critical"];
+const RV_ATTN_LEVELS={full:"Review every line",skim:"Skim",trust:"Post as is",none:"Not assessed"};
+function reviewImpact(t){
+  const draft=reviewDraftList(t)[0], per=(draft&&draft.findings&&draft.findings.impact)||{};
+  const list=Object.entries(per).map(([url,i])=>({...i,
+    label:prLabel((draft.heads||[]).find(h=>h.pr_url===url)||{})}));
+  if(!list.length) return {score:0,level:"none",prs:[]};
+  const score=Math.max(...list.map(i=>i.score));
+  const cfg=((BOOT.settings||{}).settings||{}).reviews||{};
+  const full=cfg.impact_full_from||4, skim=cfg.impact_skim_from||3;
+  return {score,level:score>=full?"full":score>=skim?"skim":"trust",prs:list};
+}
+function reviewImpactBadge(i){
+  return `<span class="badge rv-impact rv-impact-${i.score}">${i.score}/5 ${RV_IMPACT_LABELS[i.score]||""}</span>`;
+}
+function reviewImpactWhy(t){
+  const i=reviewImpact(t);
+  if(!i.score) return "";
+  return `<div class="rv-impact-why"><b>Impact</b> ${reviewImpactBadge(i)} <span class="rv-attn rv-attn-${i.level}">${RV_ATTN_LEVELS[i.level]}</span><ul>`
+    +i.prs.map(p=>`<li>${esc(p.label)}: ${p.score}/5 ${RV_IMPACT_LABELS[p.score]||""}. ${esc(p.reason)}</li>`).join("")+`</ul></div>`;
 }
 
 function detailRow(t,ncols){
   const p=prs(t);
-  const autoBtn=aiReviewButtons(t,false);
+  const autoBtn=reviewNowButton(t);
   const prHtml = p.length ? `<div><h4>Pull Requests <span class="badge rv-${esc(consolidateReviewStatus(p))}">overall: ${esc(consolidateReviewStatus(p))}</span>${autoBtn}</h4><div class="pr-list">`+
     p.map(r=>`<div class="pr"><a href="${esc(r.pr_url)}" target="_blank">${esc(r.repo)}#${esc(r.pr_number)}</a> `+
       `by ${esc(r.author||"?")} · <code>${esc(r.branch||"?")}</code> · ${r.files_changed||0} files `+
       `+${r.additions||0}/-${r.deletions||0} · <b>${esc(r.review_status||"")}</b>${r.merged?" · merged":""}</div>`).join("")+
-    `</div>${reviewDraftsHtml(t)}</div>` : "";
+    `</div>${reviewWorkspaceLine(t)}${autoReviewLine(t)}${reviewUpdatesHtml(t)}${reviewDraftsHtml(t)}${reviewFeedbackHtml(t)}${relatedPrsHtml(t)}</div>` : "";
   // Notes and the editor fold into collapsed disclosures so the expanded row
   // leads with the description, metadata and (for reviews) the PR list.
   const notesHtml=(t.notes||[]).length?`<details class="task-notes"><summary>Notes <span class="muted">(${t.notes.length})</span></summary><ul class="notes">`+
     t.notes.map(n=>`<li>${esc(n)}</li>`).join("")+`</ul></details>`:"";
   const editHtml=SERVED
-    ?`<details class="task-edit-wrap"><summary>Edit task</summary>${editorHtml(t)}</details>`
+    ?`<details class="task-edit-wrap"><summary>${isReviewTask(t)?"Edit review":"Edit task"}</summary>${editorHtml(t)}</details>`
     :editorHtml(t);
   return `<tr class="detail"><td colspan="${ncols}"><div class="detail-box">`+
     (t.description?`<div><h4>Description</h4>${esc(t.description)}</div>`
@@ -986,12 +1235,13 @@ function wireEditor(detEl,t){
   btn.addEventListener("click", async (e)=>{
     e.stopPropagation();
     const payload={};
-    const v=s=>ed.querySelector(s).value;
+    // Review records have no category/complexity/estimate fields.
+    const v=s=>{ const el=ed.querySelector(s); return el?el.value:null; };
     if(v(".e-status")!==t.status) payload.status=v(".e-status");
     if(v(".e-priority")!==t.priority) payload.priority=v(".e-priority");
-    if(v(".e-category")!==t.category) payload.category=v(".e-category");
-    const cpx=v(".e-complexity"); if((cpx||null)!==(t.complexity||null)) payload.complexity=cpx;
-    const cost=v(".e-cost"); if(cost!=="" && Number(cost)!==t.cost_hours) payload.cost_hours=Number(cost);
+    const cat=v(".e-category"); if(cat!==null && cat!==t.category) payload.category=cat;
+    const cpx=v(".e-complexity"); if(cpx!==null && (cpx||null)!==(t.complexity||null)) payload.complexity=cpx;
+    const cost=v(".e-cost"); if(cost!==null && cost!=="" && Number(cost)!==t.cost_hours) payload.cost_hours=Number(cost);
     const ws=v(".e-workspace"); if(ws!==(t.workspace||"")) payload.workspace=ws;
     const rvSel=ed.querySelector(".e-review-status");
     if(rvSel && rvSel.value) payload.review_status=rvSel.value;
@@ -1018,34 +1268,184 @@ function taskHasOpenReview(t){
     prs(t).some(p=>!p.merged&&!p.closed&&p.review_status!=="merged"&&p.review_status!=="closed");
 }
 
-let REVIEW_CHATS={};
-// Task ids with an AI review draft job (workspace or online) queued/running.
+// ---- automatic (AI) review of a feature: state, Review now, related PRs ----
+// The server keeps the last automatic review on the record (t.auto_review);
+// a queued or running "auto-review" action is the live state and wins.
+function reviewJob(t){
+  return (ACTION_UI.jobs||[]).find(j=>j.kind==="auto-review"&&j.task_id===t.id
+    &&["queued","running"].includes(j.status))||null;
+}
+// Task ids with an automatic review queued/running.
 function runningReviewTasks(){
-  return new Set((ACTION_UI.jobs||[]).filter(j=>["auto-review","online-review"].includes(j.kind)
+  return new Set((ACTION_UI.jobs||[]).filter(j=>j.kind==="auto-review"
     &&["queued","running"].includes(j.status)&&j.task_id).map(j=>j.task_id));
 }
-// Collapsed rows only show state; the buttons live in the expanded view.
+const AUTO_REVIEW_STATES={queued:"queued",running:"reviewing",done:"reviewed",failed:"review failed",skipped:"skipped"};
+function autoReviewState(t){
+  const job=reviewJob(t), rec=t.auto_review||{};
+  if(job) return {state:job.status,detail:job.current||job.message||rec.detail||"",at:rec.at||"",live:true};
+  if(!AUTO_REVIEW_STATES[rec.state]) return null;
+  // The server marks a review queued/running before its action shows up here.
+  return {state:rec.state,detail:rec.detail||"",at:rec.at||"",live:false};
+}
+// Collapsed rows only show state; the button lives in the expanded view.
 function aiReviewMarker(t){
-  if(!SERVED||AI_USAGE.enabled===false) return "";
-  if(REVIEW_CHATS[t.id]) return ` <span class="ai-rv-mark" title="An interactive AI review is open - expand the task to resume it">✦ AI review open</span>`;
-  if(runningReviewTasks().has(t.id)) return ` <span class="ai-rv-mark running" title="An AI review draft is being written - see Actions">✦ AI review running</span>`;
-  return "";
+  const s=autoReviewState(t);
+  if(!s||s.state==="done") return "";
+  const title=s.detail||{queued:"An automatic review is queued - see Actions",
+    running:"An automatic review is being written - see Actions"}[s.state]||"";
+  return ` <span class="rv-auto rv-auto-${s.state}" title="${esc(title)}">✦ ${AUTO_REVIEW_STATES[s.state]}</span>`;
+}
+// What happened on a review's open PRs since each was last reviewed: tm.py keeps
+// ``updates`` per PR (new commits, reviews and comments by others, author
+// comments), refreshed by "Scan open reviews" and the automatic scan. A record
+// taken against an earlier review of the PR does not count.
+const RV_REVIEW_STATES={APPROVED:"approved",CHANGES_REQUESTED:"requested changes",COMMENTED:"commented",DISMISSED:"had a review dismissed"};
+function prUpdates(t,r){
+  const u=r.updates;
+  if(!u||r.merged||r.closed) return null;
+  let since="";
+  [...(t.review_drafts||[])].sort((a,b)=>(a.updated_at||"").localeCompare(b.updated_at||"")).forEach(d=>{
+    if(d.updated_at&&(d.heads||[]).some(h=>h.pr_url===r.pr_url)) since=d.updated_at;
+  });
+  if(!since&&r.my_review&&r.my_review.at) since=r.my_review.at;
+  if(!since||u.since!==since) return null;
+  const parts=[];
+  if(u.code) parts.push("new commits");
+  if((u.reviews||[]).length) parts.push(uniq(u.reviews.map(v=>`${v.by} ${RV_REVIEW_STATES[v.state]||"reviewed"}`)).join(", "));
+  if(u.comments) parts.push(`${u.comments} comment(s) by others`);
+  if(u.author) parts.push(`${u.author} author comment(s)`);
+  return parts.length?{label:prLabel(r),text:parts.join(" \u00b7 "),checked:u.checked_at||""}:null;
+}
+function reviewUpdates(t){
+  if(["done","cancelled"].includes(t.status)) return [];
+  return prs(t).map(r=>prUpdates(t,r)).filter(Boolean);
+}
+function reviewUpdatesMarker(t){
+  const list=reviewUpdates(t);
+  if(!list.length) return "";
+  return ` <span class="rv-updated" title="${esc("Since your review:\n"+list.map(u=>`${u.label}: ${u.text}`).join("\n"))}">\u25cf changed</span>`;
+}
+function reviewUpdatesHtml(t){
+  const list=reviewUpdates(t);
+  if(!list.length) return "";
+  return `<div class="rv-updates"><b>Since your review</b> <small class="muted">checked ${esc(formatPortalDate(list[0].checked))}</small><ul>`
+    +list.map(u=>`<li>${esc(u.label)}: ${esc(u.text)}</li>`).join("")+`</ul></div>`;
 }
 function taskHasDraft(t){
   return (t.review_drafts||[]).length>0||prs(t).some(r=>(r.drafts||[]).length>0);
 }
-function aiReviewButtons(t,compact){
-  if(!SERVED||AI_USAGE.enabled===false||!taskHasOpenReview(t)) return "";
-  const chat=REVIEW_CHATS[t.id];
-  const b=(mode,full,short,title,cls)=>`<button type="button" class="btn ai-rv${cls?" "+cls:""}" data-ai-review="${mode}" data-task="${esc(t.id)}"${chat?` data-chat="${esc(chat.id)}"`:""} title="${esc(title)}">${compact?short:full}</button>`;
-  const list=chat
-    ?[b("resume","✦ Resume interactive review","✦ Resume",chat.status==="interrupted"?`The start was interrupted by a portal restart; ${chat.workspace||"the workspace"} is kept. Open to retry or end it.`:`Open the interactive review in ${chat.workspace||"its workspace"}`,"primary")]
-    :[taskHasDraft(t)
-        ?b("rereview","↻ Re-review","↻ Re-review","A draft exists: AI follows the pr-review re-review flow (only what changed since the reviewed head) in a matching review workspace, registers the new draft and releases the workspace. Nothing is posted.")
-        :b("create","✦ Create review draft","✦ Draft","Occupy a free review workspace matching the PRs' manifest, let AI write a draft with /pr-review local, register it and release the workspace. Nothing is posted."),
-      b("online",taskHasDraft(t)?"🌐 Online re-review":"🌐 Online review","🌐 Online","No workspace: AI reads the PRs from GitHub (pr-review remote mode) and reviews them as ONE feature set - DEPENDS_ON graph, cross-PR consistency, then each PR. Writes and registers one draft"+(taskHasDraft(t)?" (re-review of what changed since the last draft)":"")+". Nothing is posted; RTL PRs are refused."),
-      b("interactive","✦ Interactive review","✦ Interactive","Check the PRs out in a review workspace and review them together with AI in a chat panel: walk the findings, discuss the code, reach verdicts, then submit after a confirmed preview.")];
-  return compact?`<span class="ai-rv-row">${list.join("")}</span>`:` <span class="ai-rv-group">${list.join("")}</span>`;
+function reviewNowState(t){
+  if(!SERVED||!taskHasOpenReview(t)) return null;
+  const hold=reviewHold(t), byHand=!!hold&&!hold.auto;
+  const busy=!!reviewJob(t)||byHand, again=taskHasDraft(t);
+  const title=byHand?`Taken on by hand in ${hold.label}: an automatic review syncs its workspace and would discard that work. Free the workspace first.`
+    :busy?"An automatic review of this feature is already queued or running - see Actions"
+    :(again?"Review again now: only what changed since the reviewed heads, in a free review workspace synced to latest main."
+           :"Review now: pr-review reviews the PRs together in a free review workspace synced to latest main.")
+      +" The review and its findings are registered here; nothing is posted unless automatic posting is on in Settings.";
+  return {busy,title,label:again?"↻ Re-review now":"✦ Review now"};
+}
+function reviewNowButton(t){
+  const s=reviewNowState(t);
+  return !s?"":` <button type="button" class="btn rv-now" data-review-now="${esc(t.id)}"${s.busy?" disabled":""} title="${esc(s.title)}">${s.label}</button>`;
+}
+function autoReviewLine(t){
+  const s=autoReviewState(t);
+  if(!s) return "";
+  const n=(t.auto_review||{}).attempts;
+  return `<div class="rv-auto-line"><b>Automatic review</b> <span class="rv-auto rv-auto-${s.state}">${AUTO_REVIEW_STATES[s.state]}</span>`
+    +(s.detail?` ${esc(s.detail)}`:"")
+    +(s.at?` <small class="muted">${esc(formatPortalDate(s.at))}</small>`:"")
+    +(n>1&&s.state==="failed"?` <small class="muted">${n} attempts</small>`:"")+`</div>`;
+}
+// ---- manual review: take a review on by hand in a workspace ----
+// The hold lives in the workspace-manager store (t.workspace). An automatic
+// review holds its workspace too while it runs, so the two are told apart.
+function reviewHold(t){
+  if(!t.workspace) return null;
+  const s=wsRoster().find(x=>x.slot===t.workspace)||{};
+  const auto=t.auto_review||{};
+  return {slot:t.workspace,label:s.label||t.workspace,
+    auto:!!reviewJob(t)||(["queued","running"].includes(auto.state)&&auto.slot===t.workspace)};
+}
+// Free workspaces whose purpose allows a review.
+function reviewWorkspaces(t){
+  return wsRoster().filter(s=>wsTaskAllows(s,t)&&!wsHolder(s.slot)&&!(s.status||{}).mirror&&!wsUnknown(s));
+}
+function reviewHoldMarker(t){
+  const h=reviewHold(t);
+  if(!h||h.auto) return "";
+  return ` <span class="rv-ws" title="${esc(`Taken on by hand in ${h.label}. Automatic reviews of this feature wait until the workspace is freed.`)}">\u2302 ${esc(h.label)}</span>`;
+}
+function reviewWorkspaceLine(t){
+  if(!SERVED) return "";
+  const h=reviewHold(t);
+  if(h&&h.auto) return `<div class="rv-ws-line"><b>Workspace</b> <span class="badge">${esc(h.label)}</span> <small class="muted">held by the automatic review</small></div>`;
+  if(h) return `<div class="rv-ws-line"><b>Manual review</b> in <span class="badge">${esc(h.label)}</span> `
+    +`<button type="button" class="btn" data-review-free="${esc(h.slot)}" title="Return the workspace to its manifest revision and free it">Free workspace</button> `
+    +`<small class="muted">Automatic reviews of this feature wait meanwhile.</small> <span class="rv-ws-msg" role="status"></span></div>`;
+  if(!taskHasOpenReview(t)) return "";
+  const free=reviewWorkspaces(t), busy=!!reviewJob(t);
+  const title=busy?"An automatic review of this feature is queued or running - stop it in Actions or wait for it"
+    :!free.length?"No workspace that allows reviews is free - see Workspaces"
+    :"Occupy the workspace with this review and check its PR branches out there, for a review by hand. No AI runs and nothing is posted. Works whether or not an automatic review happened.";
+  return `<div class="rv-ws-line"><b>Manual review</b> `
+    +(free.length?`<select class="rv-ws-pick" aria-label="Workspace for a review by hand">`
+      +free.map(s=>`<option value="${esc(s.slot)}">${esc(s.label||s.slot)} \u00b7 ${esc(s.target?"remote \u00b7 "+s.target:"Main VM")}</option>`).join("")+`</select> `
+      +`<label class="rv-ws-sync" title="Bring the workspace to the latest revision of its manifest before the PR branches are checked out"><input type="checkbox" class="rv-ws-sync-box" checked> sync first</label> `
+      :`<small class="muted">no free review workspace</small> `)
+    +`<button type="button" class="btn" data-review-take="${esc(t.id)}"${busy||!free.length?" disabled":""} title="${esc(title)}">\u2302 Take on by hand</button>`
+    +` <span class="rv-ws-msg" role="status"></span></div>`;
+}
+// ---- feedback on the review's report: revise it and teach the reviewer ----
+// tm.py keeps the feedback on the review (t.review_feedback). Sending it starts a
+// review pass that is shown it; the pass registers the revised report and marks
+// the feedback applied, with the knowledge-base lessons it recorded.
+const RV_FEEDBACK_TEXT=new Map();   // review id -> text typed but not sent yet
+function reviewFeedbackWaiting(t){
+  return (t.review_feedback||[]).filter(f=>f.state==="pending");
+}
+function reviewFeedbackMarker(t){
+  const n=reviewFeedbackWaiting(t).length;
+  if(!n||["done","cancelled"].includes(t.status)) return "";
+  return ` <span class="rv-fb-mark" title="${esc(`${n} feedback note(s) wait for the next review of this feature, which revises the report with them.`)}">✎ feedback</span>`;
+}
+function reviewFeedbackHtml(t){
+  if(!(t.review_drafts||[]).length) return "";
+  const all=t.review_feedback||[], waiting=reviewFeedbackWaiting(t);
+  const applied=all.filter(f=>f.state==="applied").reverse();
+  const open=SERVED&&taskHasOpenReview(t);
+  if(!open&&!all.length) return "";
+  const hold=reviewHold(t), byHand=!!hold&&!hold.auto, busy=!!reviewJob(t);
+  const cfg=((typeof BOOT!=="undefined"&&BOOT.settings||{}).settings||{}).reviews||{};
+  const teach=cfg.auto_feedback_teach!==false;
+  const later=busy?"A review of this feature is queued or running: the feedback is saved and the next review applies it."
+    :byHand?`Taken on by hand in ${hold.label}: the feedback is saved and applied once the workspace is freed.`:"";
+  const title=later||"Save the feedback and run pr-review again with it, in a free review workspace synced to latest main. The revised report replaces this one; nothing is posted unless automatic posting is on in Settings."
+    +(teach?" The reviewer also keeps the reusable lesson for later reviews.":"");
+  const item=(f,done)=>`<li><span class="rv-fb-text-shown">${esc(f.text)}</span> <small class="muted">${esc(formatPortalDate(done?f.applied_at:f.at))}`
+    +(done?(f.lessons||[]).length?` · taught the reviewer: ${esc(f.lessons.join("; "))}`:" · no reusable lesson recorded":" · waiting")+`</small>`
+    +(!done&&SERVED?` <button type="button" class="btn rv-fb-drop" data-fb-drop="${esc(f.id)}" title="Withdraw this feedback" aria-label="Withdraw this feedback">✕</button>`:"")+`</li>`;
+  return `<div class="rv-fb" data-review-fb="${esc(t.id)}"><b>Feedback on the report</b> `
+    +`<small class="muted">${open?`revises the report${teach?" and teaches the reviewer":""}`:"the review is closed"}</small>`
+    +(waiting.length?`<ul class="rv-fb-list">${waiting.map(f=>item(f,false)).join("")}</ul>`:"")
+    +(open?`<textarea class="rv-fb-text" rows="2" maxlength="4000" aria-label="Feedback on the report of ${esc(t.id)}" `
+      +`placeholder="What should change? e.g. finding 2 is wrong, the caller holds the lock · too many style nits · you missed the error path">${esc(RV_FEEDBACK_TEXT.get(t.id)||"")}</textarea>`
+      +`<div class="rv-fb-actions"><button type="button" class="btn" data-fb-send title="${esc(title)}">${later?"Save feedback":"↻ Revise with feedback"}</button>`
+      +(later?` <small class="muted">${esc(later)}</small>`:"")+` <span class="rv-fb-msg" role="status"></span></div>`:"")
+    +(applied.length?`<details class="rv-fb-done"><summary>Applied feedback (${applied.length})</summary><ul class="rv-fb-list">${applied.map(f=>item(f,true)).join("")}</ul></details>`:"")
+    +`</div>`;
+}
+const RELATED_KINDS={rtl:"RTL",unknown:"not classified",draft:"draft",software:"software"};
+function relatedPrsHtml(t){
+  const list=(t.related_prs||[]).filter(r=>r&&r.pr_url);
+  if(!list.length) return "";
+  return `<div class="rv-related"><h4>Related PRs <span class="muted">(not reviewed)</span></h4><ul>`+
+    list.map(r=>`<li><a href="${esc(r.pr_url)}" target="_blank" rel="noopener">${esc(r.repo||"?")}#${esc(r.pr_number||"?")}</a>`
+      +(r.title?` ${esc(r.title)}`:"")+(r.author?` <small class="muted">by ${esc(r.author)}</small>`:"")
+      +(RELATED_KINDS[r.kind]?` <span class="badge rv-rel-${esc(r.kind)}">${RELATED_KINDS[r.kind]}</span>`:"")
+      +(r.reason?` <small class="muted">${esc(r.reason)}</small>`:"")+`</li>`).join("")+`</ul></div>`;
 }
 function selectedVisibleTasks(tasks){
   return tasks.filter(task=>selectedTaskIds.has(task.id));
@@ -1057,7 +1457,7 @@ function pruneTaskSelection(tasks){
 }
 
 function openReviewTaskIds(tasks){
-  return selectedVisibleTasks(tasks).filter(taskHasOpenReview).map(task=>task.id);
+  return tasks.filter(taskHasOpenReview).map(task=>task.id);
 }
 
 function taskBulkEdits(tasks, values){
@@ -1155,9 +1555,7 @@ function taskBulkDialog(tasks){
 
 function render(){
   const bulkButton=document.getElementById("task-bulk-edit");
-  const reviewScan=document.getElementById("review-scan");
   bulkButton.style.display=SERVED?"":"none";
-  reviewScan.style.display=SERVED?"":"none";
   const cols=COLUMNS.filter(c=>c.on);
   document.getElementById("head").innerHTML='<th class="th-nosort task-select-head" data-std-index="-1" scope="col">Select</th>'+
     cols.map((c,index)=>{
@@ -1179,7 +1577,6 @@ function render(){
   const data=sortTasks(applyFilters());
   pruneTaskSelection(data);
   const selectedCount=selectedTaskIds.size;
-  const eligibleCount=openReviewTaskIds(data).length;
   const selectionBar=document.getElementById("task-selectionbar");
   selectionBar.innerHTML=`<label><input type="checkbox" id="task-select-visible" aria-label="Select all visible tasks">
     Select visible</label><span id="task-selection-count" role="status">${selectedCount} selected</span>
@@ -1204,11 +1601,6 @@ function render(){
   });
   bulkButton.disabled=!selectedCount;
   bulkButton.onclick=()=>taskBulkDialog(data);
-  reviewScan.disabled=!eligibleCount;
-  reviewScan.title=eligibleCount
-    ?`Scan unresolved PRs for ${eligibleCount} selected active review task(s) only.`
-    :"Select at least one active code-review task with an unresolved PR.";
-  reviewScan.textContent=`↻ Scan selected reviews${eligibleCount?` (${eligibleCount})`:""}`;
   const body=document.getElementById("body");
   body.innerHTML="";
   if(!data.length){ body.innerHTML=`<tr><td class="empty" colspan="${cols.length+1}">No tasks match the current filters.</td></tr>`; }
@@ -1242,9 +1634,10 @@ function render(){
     body.appendChild(tr); body.appendChild(detEl);
   });
   taskSelectionMessage="";
-  document.getElementById("count").textContent=`Showing ${data.length} of ${TASKS.length} tasks`;
+  document.getElementById("count").textContent=`Showing ${data.length} of ${workTasks().length} tasks`;
   renderStats();
   applyTableStandards(document.getElementById("sec-work"));
+  renderReviews();
 }
 
 // ---- workspace state view ----
@@ -1310,7 +1703,7 @@ async function wsRefresh(slot=null,scope="local"){
   const data=await res.json();
   if(!res.ok) throw new Error(data.error||"Workspace refresh failed");
   const job=await pollAlign(data.align_job,slot?"Checking workspace…":
-    scope==="remote"?"Checking VM workspaces…":"Checking local workspaces…");
+    scope==="remote"?"Checking workspaces on other machines…":"Checking workspaces…");
   await wsReload();
   if(!job||job.status!=="done") throw new Error(job?.message||"Workspace status check failed");
 }
@@ -1346,7 +1739,7 @@ function wsReturnApprovalDialog(slot, job){
     <p id="ws-return-warning">This workspace is not clean. Approval stashes staged, unstaged and
       untracked files, then checks out each manifest revision and syncs. Ignored files are not stashed.
       Existing branches and their commits are retained; no hard reset is performed.</p>
-    <p class="ro-note">${esc(workspace.target?"Remote · "+workspace.target:"Local")} ·
+    <p class="ro-note">${esc(workspace.target?"Remote · "+workspace.target:"Main VM")} ·
       <code>${esc(workspace.path||slot)}</code> · default revision <code>${esc(approval.revision)}</code></p>
     <ul>${(approval.repos||[]).map(r=>`<li><code>${esc(r.path)}</code> ·
       ${esc(r.branch||("detached "+String(r.head||"").slice(0,12)))} → <code>${esc(r.revision)}</code>
@@ -1457,7 +1850,7 @@ function wsCard(s){
   const deployed=reading.deployed_manifest||{};
   let bodyHtml;
   if(mirror){
-    bodyHtml=`<div class="ws-task"><div class="t-title">Mirror of ${esc(mirror.source_path||"local workspace")}</div>
+    bodyHtml=`<div class="ws-task"><div class="t-title">Mirror of ${esc(mirror.source_path||"main VM workspace")}</div>
       <div class="t-meta"><span class="badge">${esc(mirror.state||"unknown")}</span>
       <code>${esc(mirror.source_id||"source ID unknown")}</code></div></div>`;
   }else if(!holder && wsUnknown(s)){
@@ -1524,7 +1917,7 @@ function wsCard(s){
   const tools = SERVED ? `<span class="ws-cardtools">
       ${wsTerm}
       <button class="ws-mini ws-edit" data-slot="${esc(s.slot)}" title="Edit workspace" aria-label="Edit ${esc(s.label||s.slot)}">Edit</button>
-      <button class="ws-mini ws-refresh" data-slot="${esc(s.slot)}" title="Refresh ${s.target?"remote":"local"} workspace status" aria-label="Refresh ${esc(s.label||s.slot)} status">&#8635;</button>
+      <button class="ws-mini ws-refresh" data-slot="${esc(s.slot)}" title="Refresh ${s.target?"remote ":""}workspace status" aria-label="Refresh ${esc(s.label||s.slot)} status">&#8635;</button>
       <button class="ws-mini ws-log" data-slot="${esc(s.slot)}" title="Action log" aria-label="Action log for ${esc(s.label||s.slot)}">&#9776;</button>
       <button class="ws-mini ws-group-btn" data-slot="${esc(s.slot)}" title="Group">\u25c7</button>
       <button class="ws-mini ws-untrack" data-slot="${esc(s.slot)}" title="Stop tracking">\u2715</button>
@@ -1537,7 +1930,7 @@ function wsCard(s){
       <span class="ws-headright"><span class="badge ws-badge-${occ?"occupied":"free"}">${occ?"occupied":wsUnknown(s)?"unverified":"free"}</span>${tools}</span>
     </div>
     <div class="ws-body">
-      <div class="ws-location"><span class="badge">${s.target?"Remote · "+esc(s.target):"Local"}</span>
+      <div class="ws-location"><span class="badge">${s.target?"Remote · "+esc(s.target):"Main VM"}</span>
         ${purposeChip}<code class="ws-id">${esc(s.id||"")}</code></div>
       <div class="ws-path">${esc(s.path||"")}</div>
       ${reference?`<div class="ro-note">Deployed manifest: ${deployed.error?esc(deployed.error):
@@ -1714,9 +2107,9 @@ function wsTrackDialog(){
   ov.className="ws-modal-ov";
   ov.innerHTML=`<div class="ws-modal">
     <h3>Track a workspace</h3>
-    <label>Machine<select id="wstk-target"><option value="">Local machine</option>
-      ${(WORKSPACES.targets||[]).map(t=>`<option value="${esc(t)}">Remote · ${esc(t)}</option>`).join("")}</select></label>
-    <p class="ro-note">Remote machines use registered mctl targets. Tracking does not connect to or start the machine; use the card refresh to check it.</p>
+    <label>Machine<select id="wstk-target"><option value="">Main VM (this machine)</option>
+      ${(WORKSPACES.targets||[]).filter(t=>!(WORKSPACES.home_targets||[]).includes(t)).map(t=>`<option value="${esc(t)}">Remote · ${esc(t)}</option>`).join("")}</select></label>
+    <p class="ro-note">The portal runs on the main VM, so its own workspaces need no machine target. Other machines use registered mctl targets. Tracking does not connect to or start the machine; use the card refresh to check it.</p>
     <label>Path<input type="text" id="wstk-path" placeholder="~/projects/iridium/seven" autocomplete="off"></label>
     <label>Label <span class="opt">optional</span><input type="text" id="wstk-label" placeholder="defaults to the directory name"></label>
     <div class="ws-modal-row">
@@ -1842,9 +2235,10 @@ function renderWorkspaces(){
   const allOff=buckets&&buckets.length&&buckets.every(b=>WS_GCOLLAPSED.has(wsGroupKey(b.g)));
   const collapse=buckets&&buckets.length?`<button class="ws-collapse-btn"
       title="Collapse or expand every group">${allOff?"\u21f2 Expand all":"\u21f1 Collapse all"}</button>`:"";
+  const others=wsRoster().some(s=>s.target);
   const tools=SERVED?`<div class="ws-tools">
-      <button class="ws-refresh-local btn" title="Check live local workspace status and save the readings; never connects to remote machines">↻ Check local status</button>
-      <button class="ws-check-vm btn" title="Check live status of tracked VM/remote workspaces and save the readings; does not start machines">↻ Check VM status</button>
+      <button class="ws-refresh-local btn" title="Check live status of the tracked workspaces on the main VM (this machine) and save the readings; never connects to other machines">↻ Check status</button>
+      ${others?`<button class="ws-check-vm btn" title="Check live status of tracked workspaces on other machines and save the readings; does not start machines">↻ Check other machines</button>`:""}
       <button class="ws-groups-btn${wsGroupPanelOpen?" on":""}">\u2699 Groups</button>
       <button class="primary ws-track-btn">\uff0b Track workspace</button>
     </div>`:"";
@@ -1962,7 +2356,7 @@ function buildColumns(){
 function renderStats(){
   const categories=checkedVals("category");
   const category=categories.length===1 ? categories[0] : "";
-  const scope = categories.length ? TASKS.filter(t=>categories.includes(t.category)) : TASKS;
+  const scope = categories.length ? workTasks().filter(t=>categories.includes(t.category)) : workTasks();
   const c={}; scope.forEach(t=>c[t.status]=(c[t.status]||0)+1);
   const open=scope.filter(t=>!["done","cancelled"].includes(t.status));
   const est=open.reduce((s,t)=>s+(t.cost_hours||0),0);
@@ -1975,16 +2369,6 @@ function renderStats(){
   if(category==="development"){
     const ws=new Set(open.map(t=>t.workspace).filter(Boolean));
     cards.push(["Workspaces&nbsp;busy",ws.size]);
-  } else if(category==="code-review"){
-    const revTasks=scope.filter(t=>t.category==="code-review" && !["done","cancelled"].includes(t.status));
-    const allPrs=scope.flatMap(t=>prs(t));
-    const by={}; revTasks.forEach(t=>{ const s=consolidateReviewStatus(prs(t)); by[s]=(by[s]||0)+1; });
-    const merged=scope.filter(t=>t.category==="code-review" && consolidateReviewStatus(prs(t))==="merged").length;
-    cards.push(["PRs",allPrs.length],
-               ["Waiting&nbsp;author",by["waiting-for-author"]||0],
-               ["Re-review",by["waiting-for-re-review"]||0],
-               ["Approved",by["approved"]||0],
-               ["Merged",merged]);
   } else if(category==="planning"){
     cards.push(["With&nbsp;Jira",scope.filter(t=>t.jira).length]);
   }
@@ -1999,9 +2383,9 @@ document.getElementById("sort").addEventListener("change",e=>{
   sortState.dir = (e.target.value==="created"||e.target.value==="worked"||e.target.value==="cost")?-1:1;
   render();
 });
-["o-hidedone","o-jira","o-ws","o-review"]
+["o-hidedone","o-jira","o-ws"]
   .forEach(id=>document.getElementById(id).addEventListener("change",render));
-document.querySelectorAll("#o-jira,#o-ws,#o-review,#o-hidedone").forEach(cb=>
+document.querySelectorAll("#o-jira,#o-ws,#o-hidedone").forEach(cb=>
   cb.addEventListener("change",()=>cb.closest(".chip").classList.toggle("on",cb.checked)));
 document.getElementById("reset").addEventListener("click",()=>{
   document.getElementById("q").value="";
@@ -2010,9 +2394,362 @@ document.getElementById("reset").addEventListener("click",()=>{
   document.querySelectorAll(".dd.open").forEach(o=>o.classList.remove("open"));
   sortState.key="priority"; sortState.dir=1; document.getElementById("sort").value="priority";
   const hd=document.getElementById("o-hidedone"); hd.checked=true; hd.closest(".chip").classList.add("on");
-  ["o-jira","o-ws","o-review"].forEach(id=>{const cb=document.getElementById(id); cb.checked=false; cb.closest(".chip").classList.remove("on");});
+  ["o-jira","o-ws"].forEach(id=>{const cb=document.getElementById(id); cb.checked=false; cb.closest(".chip").classList.remove("on");});
   render();
 });
+
+// ============================================================================
+// Reviews section — incoming feature reviews. Records are task-owner entries
+// (tm.py, category "code-review"): one row per feature with its PRs, the
+// consolidated review state and the registered review drafts.
+// ============================================================================
+// Rows that need me come first, then those waiting on the author or a merge.
+const RV_ATTENTION = ["pending","waiting-for-re-review","in-progress","commented",
+  "changes-requested","waiting-for-author","approved","merged"];
+function reviewState(t){ const p=prs(t); return p.length?consolidateReviewStatus(p):"none"; }
+function reviewWaitsOnMe(t){
+  return !["done","cancelled"].includes(t.status) && prs(t).length>0 &&
+    !["approved","merged","waiting-for-author"].includes(reviewState(t));
+}
+function buildReviewFilters(){
+  if(!document.getElementById("rv-state")) return;
+  const all=reviewTasks(), allPrs=all.flatMap(t=>prs(t));
+  const fill=(id, vals, label=v=>v)=>{
+    const sel=document.getElementById(id); const keep=msVals(sel);
+    sel.innerHTML='<option value="">All</option>'+vals.map(v=>
+      `<option value="${esc(v)}"${keep.includes(v)?" selected":""}>${esc(label(v))}</option>`).join("");
+  };
+  const states=all.map(reviewState);
+  fill("rv-state", [...RV_ATTENTION,"none"].filter(s=>states.includes(s)));
+  const levels=all.map(t=>reviewImpact(t).level);
+  fill("rv-impact", Object.keys(RV_ATTN_LEVELS).filter(l=>levels.includes(l)), l=>RV_ATTN_LEVELS[l]);
+  fill("rv-author", uniq(allPrs.map(r=>r.author||"?")).sort());
+  fill("rv-repo", uniq(allPrs.map(r=>r.repo||"?")).sort());
+}
+function reviewRows(){
+  const q=(document.getElementById("rv-q").value||"").trim().toLowerCase();
+  const states=msVals("rv-state"), authors=msVals("rv-author"), repos=msVals("rv-repo");
+  const impacts=msVals("rv-impact");
+  const hideDone=document.getElementById("rv-hidedone").checked;
+  const needDraft=document.getElementById("rv-hasdraft").checked;
+  const needUpdates=document.getElementById("rv-updated").checked;
+  const rank=t=>idx([...RV_ATTENTION,"none"],reviewState(t));
+  return reviewTasks().filter(t=>{
+    const p=prs(t);
+    if(hideDone && ["done","cancelled"].includes(t.status)) return false;
+    if(!msHas(states,reviewState(t))) return false;
+    if(!msHas(impacts,reviewImpact(t).level)) return false;
+    if(!msAny(authors,p.map(r=>r.author||"?"))) return false;
+    if(!msAny(repos,p.map(r=>r.repo||"?"))) return false;
+    if(needDraft && !taskHasDraft(t)) return false;
+    if(needUpdates && !reviewUpdates(t).length) return false;
+    if(q){
+      const hay=[t.id,t.title,t.description,t.context,t.jira,t.workspace,(t.notes||[]).join(" "),
+                 p.map(r=>[r.repo,r.pr_number,r.author,r.branch].join(" ")).join(" ")]
+                 .join(" ").toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  }).sort((a,b)=>rank(a)-rank(b)||(b.created||"").localeCompare(a.created||"")||(a.id<b.id?-1:a.id>b.id?1:0));
+}
+function reviewRowHtml(t){
+  const p=prs(t), state=reviewState(t), draft=reviewDraftList(t)[0];
+  const closed=["done","cancelled"].includes(t.status);
+  const prCell=p.length?p.map(r=>`<a href="${esc(r.pr_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(r.repo)}#${esc(r.pr_number)}</a>${r.merged?" ✓":""}`).join("<br>"):"—";
+  const day=draft?esc(formatPortalDate(String(draft.updated_at||"").slice(0,10))):"";
+  const written=draft?esc(`Review written ${formatPortalDate(draft.updated_at)}`):"";
+  const draftCell=!draft?"—":(SERVED
+    ?`<a class="rv-report" href="/review-drafts/${encodeURIComponent(t.id)}/${encodeURIComponent(draft.id)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="${written} - open it">${day}</a>`
+    :`<span title="${written}">${day}</span>`)
+    +(draft.pass&&draft.pass.n>1?` <span class="badge rv-pass" title="${esc(reviewPassTitle(draft.pass))}">pass ${draft.pass.n}</span>`:"")
+    +(draft.findings?`<div class="rv-findings">${reviewCountsHtml(draft)}</div>`:"");
+  const age=daysSince(t.created), impact=reviewImpact(t);
+  const impactCell=!impact.score?`<td data-sort-value="0"><span class="muted">—</span></td>`
+    :`<td data-sort-value="${impact.score}" title="${esc(impact.prs.map(p=>`${p.label}: ${p.score}/5 ${RV_IMPACT_LABELS[p.score]||""}. ${p.reason}`).join("\n"))}">`
+      +`${reviewImpactBadge(impact)}<br><small class="rv-attn rv-attn-${impact.level}">${RV_ATTN_LEVELS[impact.level]}</small></td>`;
+  return `<td class="id">${esc(t.id)}</td>`+
+    `<td class="title-cell"><div class="title-line">`+
+      `<button class="task-toggle" aria-expanded="false" title="Expand review details">▸</button>`+
+      `<span class="title-text">${esc(t.title)}</span>${aiReviewMarker(t)}${reviewHoldMarker(t)}${reviewFeedbackMarker(t)}</div></td>`+
+    `<td>${prCell}</td>`+
+    `<td>${p.length?esc(uniq(p.map(r=>r.author||"?")).join(", ")):"—"}</td>`+
+    `<td data-sort-value="${idx([...RV_ATTENTION,"none"],state)}">${p.length?`<span class="badge rv-${esc(state)}">${esc(state)}</span>`:"—"}${reviewUpdatesMarker(t)}`+
+      `${closed?` <span class="badge s-${esc(t.status)}">${esc(t.status)}</span>`:""}</td>`+
+    impactCell+
+    reviewVerdictCell(t)+
+    `<td data-sort-value="${esc(draft?draft.updated_at||"":"")}">${draftCell}</td>`+
+    `<td>${t.jira?`<a href="${JIRA_BASE+encodeURIComponent(t.jira)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(t.jira)}</a>`:"—"}</td>`+
+    `<td data-sort-value="${esc(t.created||"")}">${t.created?esc(formatPortalDate(String(t.created).slice(0,10))):"—"}</td>`+
+    `<td data-sort-value="${age==null?-1:age}">${age==null?"—":age+"d"}</td>`+
+    `<td class="rv-actions-cell">${SERVED?`<button type="button" class="btn rv-actions" aria-haspopup="menu" aria-expanded="false" title="Actions" aria-label="Actions for ${esc(t.id)}">⋯</button>`:""}</td>`;
+}
+// Verdict column: what the newest pass recommends, then what GitHub already got -
+// from that pass, or from an earlier one when the newest was not posted.
+const RV_VERDICT_RANK={approve:1,comment:2,"request-changes":3};
+function reviewVerdictCell(t){
+  const drafts=reviewDraftList(t), draft=drafts[0], verdicts=reviewVerdicts(draft);
+  if(!verdicts.length) return `<td data-sort-value="0"><span class="muted"${draft?' title="This review has no findings file: its verdict is in the report."':""}>—</span></td>`;
+  const before=drafts.slice(1).find(d=>(d.posts||[]).length), old=before&&reviewPosted(before);
+  const posted=reviewPostedHtml(draft)
+    ||(old?`<span class="rv-posted-old" title="${esc(`Posted from ${before.pass?`pass ${before.pass.n}`:"an earlier review"}; the newest pass is not posted.\n${old.title}`)}">on GitHub: ${esc(old.verdicts.join(", "))}${before.pass?` · pass ${before.pass.n}`:""}</span>`
+           :`<span class="muted">not posted</span>`);
+  return `<td data-sort-value="${Math.max(...verdicts.map(v=>RV_VERDICT_RANK[v]||0))}">${reviewVerdictsHtml(verdicts)}<br><small>${posted}</small></td>`;
+}
+// One actions menu per row (the ⋯ button) instead of a button each. Every action is always
+// listed; one that cannot run is disabled and says why in its tooltip.
+function reviewActions(t){
+  if(!SERVED) return [];
+  const draft=reviewDraftList(t)[0], open=taskHasOpenReview(t), now=reviewNowState(t), hold=reviewHold(t);
+  const shut=["done","cancelled"].includes(t.status)?"This review is closed.":"Every PR of this review is merged or closed.";
+  const cannot=!draft?"No review was written yet."
+    :!draft.findings?"This draft has no findings file (written before posting from the portal existed); it can only be viewed."
+    :["done","cancelled"].includes(t.status)?"This review is closed.":"";
+  const post=(mode,label,title)=>({act:"post-"+mode,label,title,off:cannot,draft:draft?draft.id:""});
+  return [
+    {label:"View review",title:"Open the newest review report in a new tab",off:draft?"":"No review was written yet.",
+      href:draft?`/review-drafts/${encodeURIComponent(t.id)}/${encodeURIComponent(draft.id)}`:""},
+    post("comments","Post comments…","Post the findings as review comments, one review per PR, without a verdict. Shows what will be posted first."),
+    post("verdict","Post verdict…","Approve, comment or request changes per PR; findings not posted yet go with it. Shows what will be posted first."),
+    {sep:true},
+    now?{act:"review-now",label:now.label,title:now.title,off:now.busy?now.title:""}
+       :{act:"review-now",label:taskHasDraft(t)?"↻ Re-review now":"✦ Review now",off:shut},
+    {act:"show",focus:".rv-fb-text",label:"✎ Give feedback…",
+      title:"Shows the feedback box in the review's details: feedback revises the report and teaches the reviewer.",
+      off:!(t.review_drafts||[]).length?"Feedback is given on a written review; there is none yet.":open?"":shut},
+    hold&&hold.auto?{act:"show",label:"⌂ Take on by hand…",off:`The automatic review holds ${hold.label} while it runs.`}
+      :hold?{act:"show",focus:"[data-review-free]",label:`⌂ Manual review in ${hold.label}…`,title:"Shows the workspace line in the review's details, where the workspace is freed."}
+      :{act:"show",focus:".rv-ws-pick, [data-review-take]",label:"⌂ Take on by hand…",off:open?"":shut,
+        title:"Shows the workspace picker in the review's details, for a review by hand in a free review workspace."},
+  ];
+}
+function reviewMenuHtml(items){
+  return items.map(i=>i.sep?`<div class="menu-sep" role="separator"></div>`
+    :i.href&&!i.off?`<a role="menuitem" href="${esc(i.href)}" target="_blank" rel="noopener" title="${esc(i.title||"")}">${esc(i.label)}</a>`
+    :`<button type="button" role="menuitem" data-act="${esc(i.act||"")}"${i.draft?` data-draft="${esc(i.draft)}"`:""}${i.focus?` data-focus="${esc(i.focus)}"`:""}`
+      +`${i.off?" disabled":""} title="${esc(i.off||i.title||"")}">${esc(i.label)}</button>`).join("");
+}
+// The rows may have been rebuilt while the menu was open: act on the review as it is now.
+function reviewAct(tid,item){
+  const t=TASKS.find(x=>x.id===tid), act=item.dataset.act;
+  if(!t) return;
+  if(act==="post-comments"||act==="post-verdict") return reviewPostDialog(t,item.dataset.draft,act.slice(5));
+  if(act==="review-now") return reviewNow(tid,{});
+  const tr=document.querySelector(`#rv-body tr.task[data-id="${CSS.escape(tid)}"]`);
+  if(!tr) return;
+  if(!tr.classList.contains("rv-open")) tr.click();
+  const target=item.dataset.focus&&tr.nextElementSibling.querySelector(item.dataset.focus);
+  if(target){ target.scrollIntoView({block:"center"}); target.focus(); }
+}
+// The confirmation dialog's body: per PR what would be posted, from pr-review's plan.
+function reviewPlanHtml(plan,mode){
+  const n=(count,one,many)=>`${count} ${count===1?one:many}`;
+  return plan.prs.map(pr=>{
+    const go=["post","confirm-stale"].includes(pr.action);
+    const chosen=pr.action==="skip"?"skip":RV_EVENT_VERDICT[pr.event]||pr.recommended;
+    const pick=mode!=="verdict"?"":`<select data-rv-event="${esc(pr.pr_url)}" aria-label="Verdict for ${esc(pr.label)}">`
+      +[...RV_VERDICTS,"skip"].map(v=>`<option value="${v}"${v===chosen?" selected":""}>${v==="skip"?"skip this PR":v}${v===pr.recommended?" (recommended)":""}</option>`).join("")+`</select>`;
+    const items=[...pr.inline.map(f=>({...f,how:"inline"})),
+      ...pr.in_body.map(f=>({...f,how:"in the review body: "+f.reason})),
+      ...pr.replies.map(f=>({...f,how:"reply in its thread"}))];
+    const parts=[pr.inline.length?n(pr.inline.length,"inline comment","inline comments"):"",
+      pr.in_body.length?n(pr.in_body.length,"finding","findings")+" in the review body":"",
+      pr.replies.length?n(pr.replies.length,"thread reply","thread replies"):""].filter(Boolean);
+    const extra=[pr.already_posted?`${pr.already_posted} already posted`:"",
+      pr.filtered_out?`${pr.filtered_out} left out by Settings › Reviews`:""].filter(Boolean);
+    return `<section class="rv-plan-pr${go?"":" rv-plan-off"}">
+      <header><a href="${esc(pr.pr_url)}" target="_blank" rel="noopener">${esc(pr.label)}</a>${pick}</header>`
+      +(go?`<div>${esc(parts.join(" · ")||"verdict only, no comments")}</div>`
+          :`<div class="${pr.action==="blocked"?"rv-plan-bad":"muted"}">${pr.action==="blocked"?"Not posted: ":""}${esc(pr.reason)}</div>`)
+      +(go&&pr.stale?`<div class="rv-plan-warn">⚠ This PR changed since the review: reviewed <code>${esc((pr.head_reviewed||"").slice(0,12))}</code>, now <code>${esc((pr.head_live||"").slice(0,12))}</code>. You will be asked to confirm.</div>`:"")
+      +(go?pr.warnings.filter(w=>!pr.stale||!w.startsWith("the PR head moved")).map(w=>`<div class="rv-plan-warn">⚠ ${esc(w)}</div>`).join(""):"")
+      +(go&&pr.stale?pr.warnings.filter(w=>w.includes("no longer in the PR")).map(()=>`<div class="rv-plan-warn">⚠ The reviewed commit is gone from the PR (branch rewritten): every finding goes into the review body.</div>`).join(""):"")
+      +(extra.length?`<small class="muted">${esc(extra.join(" · "))}</small>`:"")
+      +(go&&items.length?`<details><summary>${n(items.length,"finding","findings")} to post</summary><ul>`
+        +items.map(f=>`<li><span class="rv-sev rv-sev-${esc(f.severity)}">${esc(f.severity)}</span> <code>${esc(f.where||"general")}</code> <small class="muted">${esc(f.how)}</small></li>`).join("")+`</ul></details>`:"")
+      +`</section>`;
+  }).join("");
+}
+// The dialog repeats the impact, so a high-impact review is not posted unread by accident.
+function reviewImpactNote(t){
+  const i=reviewImpact(t);
+  if(!i.score) return "";
+  const advice={full:"read the review and the change line by line before posting",
+    skim:"skim the review before posting",trust:"fine to post as is"}[i.level];
+  return `<p class="rv-impact-note rv-attn-${i.level}">Impact ${i.score}/5 (${RV_IMPACT_LABELS[i.score]||""}): ${advice}.</p>`;
+}
+async function reviewPostCall(path,body){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok||data.error) throw new Error(data.error||`request failed (${r.status})`);
+  return data;
+}
+// Post comments / Post verdict: show the plan (GitHub reads only), post on confirm.
+// A PR whose head moved since the review needs a second, explicit confirmation.
+function reviewPostDialog(t,draftId,mode){
+  if(!SERVED) return;
+  const overlay=document.createElement("div");
+  overlay.className="task-bulk-overlay";
+  overlay.innerHTML=`<form class="task-bulk-dialog rv-post-dialog" role="dialog" aria-modal="true" aria-labelledby="rv-post-title">
+    <h3 id="rv-post-title">${mode==="verdict"?"Post verdict":"Post comments"} · ${esc(t.id)}</h3>
+    <p>${esc(t.title||"")}</p>${reviewImpactNote(t)}
+    <div class="rv-post-plan" aria-live="polite"></div>
+    <div class="task-bulk-actions"><button type="button" class="btn" data-rv-cancel>Cancel</button>
+      <span class="task-bulk-error" role="status"></span>
+      <button type="submit" class="primary" data-rv-submit disabled>Post</button></div></form>`;
+  document.body.appendChild(overlay);
+  const planEl=overlay.querySelector(".rv-post-plan"), error=overlay.querySelector(".task-bulk-error");
+  const submit=overlay.querySelector("[data-rv-submit]");
+  const events={};
+  let plan=null, token=0;
+  const close=()=>overlay.remove();
+  overlay.querySelector("[data-rv-cancel]").addEventListener("click",close);
+  overlay.addEventListener("click",event=>{ if(event.target===overlay) close(); });
+  const load=async()=>{
+    const mine=++token;
+    plan=null; submit.disabled=true; error.textContent="";
+    if(!planEl.innerHTML) planEl.textContent="Checking the PRs on GitHub…";
+    else planEl.classList.add("rv-plan-busy");
+    try{
+      const data=await reviewPostCall("/api/reviews/post-plan",{task_id:t.id,draft_id:draftId,mode,events});
+      if(mine!==token) return;
+      plan=data.plan;
+      planEl.innerHTML=reviewPlanHtml(plan,mode);
+      planEl.querySelectorAll("[data-rv-event]").forEach(sel=>sel.addEventListener("change",()=>{
+        events[sel.dataset.rvEvent]=sel.value; load(); }));
+      submit.disabled=!plan.postable;
+      submit.textContent=plan.postable?`Post to ${plan.postable} PR${plan.postable===1?"":"s"}`:"Nothing to post";
+    }catch(e){
+      if(mine!==token) return;
+      if(!plan) planEl.textContent="";
+      error.textContent=e.message;
+    }finally{ if(mine===token) planEl.classList.remove("rv-plan-busy"); }
+  };
+  overlay.querySelector("form").addEventListener("submit",async event=>{
+    event.preventDefault();
+    if(!plan||!plan.postable) return;
+    const go=plan.prs.filter(pr=>["post","confirm-stale"].includes(pr.action));
+    const stale=go.filter(pr=>pr.action==="confirm-stale");
+    if(stale.length&&!confirm(`${stale.map(pr=>pr.label).join(", ")} changed since this review was written.\n\n`
+        +"The findings refer to the older revision and may no longer apply. Are you sure you want to post them?")) return;
+    submit.disabled=true; error.textContent="";
+    try{
+      const data=await reviewPostCall("/api/reviews/post",{task_id:t.id,draft_id:draftId,mode,events,
+        allow_stale:stale.length>0,expect:Object.fromEntries(go.map(pr=>[pr.pr_url,pr.head_live]))});
+      close();
+      await pollAlign(data.align_job,"Posting review…");
+      const tr=await fetch("/api/tasks",{cache:"no-store"});
+      const td=tr.ok?await tr.json():{};
+      if(td.tasks){ TASKS=td.tasks; if(td.workspaces) WORKSPACES=td.workspaces; buildFilters(); render(); buildSections(); }
+    }catch(e){
+      if(overlay.isConnected){ error.textContent=e.message; submit.disabled=false; }
+      else alert(e.message);
+    }
+  });
+  load();
+}
+function renderReviewStats(){
+  const open=reviewTasks().filter(t=>!["done","cancelled"].includes(t.status));
+  const by={}; open.forEach(t=>{ const s=reviewState(t); by[s]=(by[s]||0)+1; });
+  const cards=[
+    ["Open",open.length],
+    ["Waiting&nbsp;on&nbsp;me",open.filter(reviewWaitsOnMe).length],
+    ["Re-review",by["waiting-for-re-review"]||0],
+    ["Waiting&nbsp;author",by["waiting-for-author"]||0],
+    ["Approved",by["approved"]||0],
+    ["With&nbsp;draft",open.filter(taskHasDraft).length],
+    ["Open&nbsp;PRs",open.flatMap(t=>prs(t)).filter(r=>!r.merged&&!r.closed).length],
+  ];
+  document.getElementById("rv-stats").innerHTML=cards.map(([l,n])=>
+    `<div class="stat"><div class="n">${n}</div><div class="l">${l}</div></div>`).join("");
+}
+function renderReviewScanButton(rows){
+  const btn=document.getElementById("review-scan");
+  const n=openReviewTaskIds(rows).length;
+  btn.style.display=SERVED?"":"none";
+  btn.disabled=!n;
+  btn.title=n?`Probe GitHub for the unresolved PRs of the ${n} listed open review(s) and re-derive their state.`
+             :"No listed review has an unresolved PR.";
+  btn.textContent=`↻ Scan open reviews${n?` (${n})`:""}`;
+  const auto=document.getElementById("review-auto-run");
+  if(auto){
+    const busy=typeof ACTION_UI!=="undefined"&&(ACTION_UI.jobs||[]).some(j=>j.kind==="auto-review-scan"&&["queued","running"].includes(j.status));
+    auto.style.display=SERVED?"":"none";
+    auto.disabled=!SERVED||busy;
+    auto.title=busy?"A search for HSI reviews is already queued or running - see Actions"
+      :"Look for open, ready PRs in the HSI repos (Settings \u203a Reviews), bundle each with the PRs delivered with it and review them in the free review workspaces.";
+  }
+}
+function renderReviews(){
+  const body=document.getElementById("rv-body");
+  if(!body) return;
+  // Re-rendering rebuilds the rows; keep the ones the user had expanded open.
+  const open=new Set([...body.querySelectorAll("tr.task.rv-open")].map(tr=>tr.dataset.id));
+  const typing=reviewFeedbackFocus(body);
+  const rows=reviewRows();
+  const NCOLS=12;
+  body.innerHTML="";
+  if(!rows.length) body.innerHTML=`<tr><td class="empty" colspan="${NCOLS}">No reviews match the current filters.</td></tr>`;
+  rows.forEach(t=>{
+    const tr=document.createElement("tr"); tr.className="task"; tr.dataset.id=t.id;
+    tr.innerHTML=reviewRowHtml(t);
+    const actions=tr.querySelector(".rv-actions");
+    if(actions) actions.addEventListener("click",event=>{
+      event.stopPropagation();
+      menuOpen(actions,reviewMenuHtml(reviewActions(t)),item=>reviewAct(t.id,item),"rv-menu");
+    });
+    const det=document.createElement("template");
+    det.innerHTML=detailRow(t,NCOLS);
+    const detEl=det.content.firstChild; detEl.style.display="none";
+    const setOpen=show=>{
+      detEl.style.display=show?"":"none";
+      tr.classList.toggle("rv-open",show);
+      const toggle=tr.querySelector(".task-toggle");
+      toggle.textContent=show?"▾":"▸";
+      toggle.title=(show?"Collapse":"Expand")+" review details";
+      toggle.setAttribute("aria-expanded",String(show));
+      if(show && !detEl.dataset.wired){ detEl.dataset.wired="1"; wireEditor(detEl,t); }
+    };
+    tr.addEventListener("click",()=>setOpen(detEl.style.display==="none"));
+    body.appendChild(tr); body.appendChild(detEl);
+    if(open.has(t.id)) setOpen(true);
+  });
+  document.getElementById("rv-count").textContent=`Showing ${rows.length} of ${reviewTasks().length} reviews`;
+  renderReviewStats();
+  renderReviewScanButton(rows);
+  applyTableStandards(document.getElementById("sec-reviews"));
+  if(typing) typing();
+}
+function resetReviewFilters(){
+  document.getElementById("rv-q").value="";
+  ["rv-state","rv-impact","rv-author","rv-repo"].forEach(id=>{
+    const sel=document.getElementById(id);
+    [...sel.options].forEach(o=>{ o.selected=false; }); msLabel(sel);
+  });
+  const hd=document.getElementById("rv-hidedone"); hd.checked=true; hd.closest(".chip").classList.add("on");
+  ["rv-hasdraft","rv-updated"].forEach(id=>{
+    const cb=document.getElementById(id); cb.checked=false; cb.closest(".chip").classList.remove("on");
+  });
+}
+// Deep link (#review/T-123, and #task/T-123 for a review): show the row, expanded.
+function goReview(t){
+  selectSection("reviews");
+  resetReviewFilters();
+  if(["done","cancelled"].includes(t.status)){
+    const hd=document.getElementById("rv-hidedone"); hd.checked=false; hd.closest(".chip").classList.remove("on");
+  }
+  renderReviews();
+  const tr=document.querySelector(`#rv-body tr.task[data-id="${CSS.escape(t.id)}"]`);
+  if(tr){ if(!tr.classList.contains("rv-open")) tr.click(); tr.scrollIntoView({block:"center"}); }
+  setHash("review/"+t.id);
+}
+document.getElementById("rv-q").addEventListener("input",renderReviews);
+["rv-state","rv-impact","rv-author","rv-repo"].forEach(id=>
+  document.getElementById(id).addEventListener("change",renderReviews));
+["rv-hidedone","rv-hasdraft","rv-updated"].forEach(id=>{
+  const cb=document.getElementById(id);
+  cb.addEventListener("change",()=>{ cb.closest(".chip").classList.toggle("on",cb.checked); renderReviews(); });
+});
+document.getElementById("rv-reset").addEventListener("click",()=>{ resetReviewFilters(); renderReviews(); });
 
 // ============================================================================
 // Bugs section — HSI bug monitor (store: ~/tasks/bugs.json, owned by bm.py)
@@ -2154,10 +2891,10 @@ document.getElementById("bug-scan").addEventListener("click",scanBugs);
 async function scanReviews(){
   const btn=document.getElementById("review-scan"), note=document.getElementById("review-scan-note");
   if(!SERVED){ note.style.display=""; note.textContent="Run portal.py serve to scan."; return; }
-  const taskIds=openReviewTaskIds(applyFilters());
-  if(!taskIds.length){ note.style.display=""; note.textContent="Select an active review task with an unresolved PR."; return; }
+  const taskIds=openReviewTaskIds(reviewRows());
+  if(!taskIds.length){ note.style.display=""; note.textContent="No listed review has an unresolved PR."; return; }
   btn.disabled=true; btn.innerHTML='<span class="spin">↻</span> Scanning…';
-  note.style.display=""; note.textContent=`probing selected reviews for ${taskIds.length} task(s) via gh…`;
+  note.style.display=""; note.textContent=`probing the PRs of ${taskIds.length} review(s) via gh…`;
   try{
     const r=await fetch("/api/review-scan",{
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({task_ids:taskIds})});
@@ -2171,9 +2908,9 @@ async function scanReviews(){
     if(!td.tasks) throw new Error("scan completed, but refreshed task data was missing");
     TASKS=td.tasks;
     if(td.workspaces) WORKSPACES=td.workspaces;
-    selectedTaskIds.clear();
     buildFilters();
     render();
+    buildSections();
     const res=(job&&job.result)||{};
     const bits=[(res.scanned||0)+" PR(s) checked"];
     if((res.changed||[]).length) bits.push("<b>"+res.changed.length+" changed</b>");
@@ -2185,12 +2922,39 @@ async function scanReviews(){
   }catch(e){
     note.innerHTML='<span class="stale-note">'+esc(e.message)+'</span>';
   }finally{
-    const remaining=openReviewTaskIds(applyFilters()).length;
-    btn.disabled=!remaining;
-    btn.textContent=`↻ Scan selected reviews${remaining?` (${remaining})`:""}`;
+    renderReviewScanButton(reviewRows());
   }
 }
 document.getElementById("review-scan").addEventListener("click",scanReviews);
+
+// Discovery of open, ready HSI PRs on demand: the same scan the Automations
+// entry runs on schedule. It queues one automatic review per feature found.
+async function findHsiReviews(){
+  const btn=document.getElementById("review-auto-run"), note=document.getElementById("review-scan-note");
+  if(!SERVED) return;
+  if(!confirm("Look for open, ready HSI PRs now and start automatic reviews in the free review workspaces?")) return;
+  btn.disabled=true;
+  note.style.display=""; note.textContent="looking for open HSI PRs via gh…";
+  try{
+    const r=await fetch("/api/reviews/auto-run",{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({manual:true})});
+    const data=await r.json().catch(()=>({}));
+    if(!r.ok||data.error) throw new Error(data.error||"the search could not be started");
+    const job=await pollAlign(data.align_job,"Finding HSI reviews…");
+    if(!job||job.status!=="done") throw new Error(job?.message||"the search for HSI reviews failed");
+    const tr=await fetch("/api/tasks",{cache:"no-store"});
+    if(tr.ok){
+      const td=await tr.json();
+      if(td.tasks){ TASKS=td.tasks; if(td.workspaces) WORKSPACES=td.workspaces; buildFilters(); render(); buildSections(); }
+    }
+    note.textContent=job.message||"search finished";
+  }catch(e){
+    note.innerHTML='<span class="stale-note">'+esc(e.message)+'</span>';
+  }finally{
+    renderReviewScanButton(reviewRows());
+  }
+}
+{ const auto=document.getElementById("review-auto-run"); if(auto) auto.addEventListener("click",findHsiReviews); }
 
 function bugFilters(){
   const q=(document.getElementById("bq").value||"").toLowerCase().trim();
@@ -2745,7 +3509,7 @@ function phDetail(p, span){
       ${fix.at?`<span><b>Fixed</b> ${esc(formatPortalDate(fix.at))}</span>`:""}</div></div>`:""}
     <div><h4>Linked bugs</h4>${linkedBugs?`<div class="kv">${linkedBugs}</div>`:'<span class="ro-note">none</span>'}</div>
     ${notes?`<div><h4>Investigation notes</h4><ul class="inv-list">${notes}</ul></div>`:""}
-    ${sightings?`<div><h4>Sightings</h4><div class="tbl-scroll"><table class="ph-sight"><thead><tr>
+    ${sightings?`<div><h4>Sightings</h4><div class="tbl-scroll"><table class="ph-sight" data-table-key="ph-sightings"><thead><tr>
       <th>ID</th><th>At</th><th>Platform</th><th>Where</th><th>FW</th><th>Reporter</th><th>Note</th></tr></thead>
       <tbody>${sightings}</tbody></table></div></div>`:""}
     ${sigs?`<div><h4>Signatures</h4>${sigs}</div>`:""}
@@ -3265,6 +4029,7 @@ document.addEventListener("visibilitychange",()=>{
 const SECTIONS=[
   {id:"overview", label:"Overview",   icon:"✦", group:"Overview", ready:true},
   {id:"work",     label:"Tasks",      icon:"▤", group:"Workspace", ready:true},
+  {id:"reviews",  label:"Reviews",    icon:"✎", group:"Workspace", ready:true},
   {id:"ws",       label:"Workspaces", icon:"⌂", group:"Workspace", ready:true},
   {id:"bugs",     label:"Bugs",       icon:"⚑", group:"Live signals", ready:true},
   {id:"prs",      label:"PRs",        icon:"↗", group:"Live signals", ready:true},
@@ -3385,7 +4150,8 @@ const collapsedOverviewTiles=new Set(portalLayout.collapsedTiles);
 function sectionCount(id){
   if(id==="automations") return (AUTOMATIONS.automations||[]).filter(a=>a.enabled).length;
   if(id==="overview") return pulseShown().filter(c=>c.tone==="bad").length;
-  if(id==="work") return TASKS.filter(t=>!["done","cancelled"].includes(t.status)).length;
+  if(id==="work") return workTasks().filter(t=>!["done","cancelled"].includes(t.status)).length;
+  if(id==="reviews") return reviewTasks().filter(reviewWaitsOnMe).length;
   if(id==="ws") return wsRoster().filter(s=>wsHolder(s.slot)||(s.status||{}).mirror).length;
   if(id==="bugs") return bugList().filter(b=>bugNeedsAttention(b)).length;
   if(id==="prs") return (PRS.features||[]).filter(f=>(f.blocked||[]).length).length;
@@ -3404,7 +4170,8 @@ function buildSections(){
                   : s.ready ? `<span class="badge-count">${n}</span>`
                             : `<span class="badge-count">soon</span>`;
       const title = s.id==="bugs" ? "Bugs needing attention (stalled, untriaged, or unassigned)"
-                  : s.id==="work" ? "Active tasks"
+                  : s.id==="work" ? "Active tasks (reviews are listed under Reviews)"
+                  : s.id==="reviews" ? "Open feature reviews that are waiting on me"
                   : s.id==="ws" ? "Tracked workspace slots that are currently occupied"
                   : s.id==="prs" ? "My outgoing feature PRs that are blocked (CI, review or rebase)"
                   : s.id==="vm" ? "Jobs delegated to a VM or lab machine that are still running"
@@ -3486,7 +4253,7 @@ function selectSection(id){
     if(el) el.style.display = s.id===id ? "" : "none";
   });
   if(id==="bugs"){ buildBugFilters(); buildBugTabs(); selectBugTab(bugTab); }
-  else if(id==="work"){ render(); }
+  else if(id==="work"||id==="reviews"){ render(); }
   else if(id==="ws"){ renderWorkspaces(); }
   else if(id==="prs"){ renderPrs(); }
   else if(id==="vm"){ renderVmlog(); }
@@ -4011,7 +4778,7 @@ function prFeatureRow(f){
       +'<div class="prf-actions">'+ciAll+ciFail+addBtn+pldmBtn+dropBtn+'</div></details>':'')
     +'</div><div class="ci-note" id="ci-note-'+f.id+'" role="status" aria-live="polite"></div>'
     +'<div class="pr-table-scroll" role="region" aria-label="Pull requests for '+esc(f.name)+'" tabindex="0">'
-    +'<table class="pr-tbl"><thead><tr><th style="width:21%">Repo / PR</th><th style="width:37%">Title</th>'
+    +'<table class="pr-tbl" data-table-key="pr-list"><thead><tr><th style="width:21%">Repo / PR</th><th style="width:37%">Title</th>'
     +'<th style="width:14%">CI</th><th style="width:7%">Checks</th>'
     +'<th style="width:10%">Gate</th><th style="width:11%">Status</th>'
     +'</tr></thead><tbody>'+(visiblePrs.length?prRows(f):'<tr><td colspan="6" class="empty">'
@@ -5888,35 +6655,61 @@ function termOpen(params,name,how){
   return null;
 }
 function termMenu(anchor){
-  document.querySelectorAll(".term-menu").forEach(m=>m.remove());
   let params; try{ params=JSON.parse(anchor.dataset.term); }catch(_){ return; }
   const name=anchor.dataset.name, def=termDefaultHow();
-  const menu=document.createElement("div");
-  menu.className="term-menu"; menu.setAttribute("role","menu");
-  menu.innerHTML=[["wt","\u29c9 Windows Terminal window"],["popup","\u2610 Browser pop-up"]]
+  menuOpen(anchor,[["wt","\u29c9 Windows Terminal window"],["popup","\u2610 Browser pop-up"]]
     .map(([how,lbl])=>'<button type="button" role="menuitem" data-how="'+how+'">'+lbl
-      +(how===def?' <small>(default)</small>':"")+'</button>').join("");
-  document.body.appendChild(menu);
-  const r=anchor.getBoundingClientRect();
-  menu.style.left=Math.min(window.innerWidth-menu.offsetWidth-8,r.left+window.scrollX)+"px";
-  menu.style.top=(r.bottom+window.scrollY+2)+"px";
-  const close=()=>{ menu.remove(); document.removeEventListener("click",outside,true); anchor.focus(); };
-  const outside=e=>{ if(!menu.contains(e.target)) close(); };
-  setTimeout(()=>document.addEventListener("click",outside,true),0);
-  menu.addEventListener("keydown",e=>{
-    const items=[...menu.querySelectorAll("button")], i=items.indexOf(document.activeElement);
-    if(e.key==="Escape"){ e.preventDefault(); close(); }
-    else if(e.key==="ArrowDown"||e.key==="ArrowUp"){ e.preventDefault();
-      items[(i+(e.key==="ArrowDown"?1:items.length-1))%items.length].focus(); }
-  });
-  menu.querySelectorAll("button").forEach(b=>b.addEventListener("click",()=>{
-    close(); termOpen(params,name,b.dataset.how); }));
-  menu.querySelector("button").focus();
+      +(how===def?' <small>(default)</small>':"")+'</button>').join(""),
+    b=>{ anchor.focus(); termOpen(params,name,b.dataset.how); });
 }
 document.addEventListener("click",e=>{
   const b=e.target.closest&&e.target.closest(".term-more");
   if(b&&!b.disabled){ e.preventDefault(); e.stopPropagation(); termMenu(b); }
 });
+// A pop-up menu under ``anchor`` (above it when there is no room below). It lives in
+// <body> so no table or card clips it. ``html`` holds the items: buttons, handed to
+// ``pick`` when chosen, and links. Closes on a choice, Escape, Tab, a click outside
+// or a second click on the anchor.
+let menuClose=null;
+function menuOpen(anchor,html,pick,cls=""){
+  if(menuClose) menuClose();
+  const menu=document.createElement("div");
+  menu.className="term-menu"+(cls?" "+cls:""); menu.setAttribute("role","menu");
+  menu.innerHTML=html;
+  document.body.appendChild(menu);
+  const r=anchor.getBoundingClientRect(), h=menu.offsetHeight;
+  menu.style.left=(Math.max(8,Math.min(window.innerWidth-menu.offsetWidth-8,r.left))+window.scrollX)+"px";
+  menu.style.top=((r.bottom+2+h>window.innerHeight&&r.top-2-h>0?r.top-2-h:r.bottom+2)+window.scrollY)+"px";
+  anchor.setAttribute("aria-expanded","true");
+  const close=refocus=>{
+    menu.remove(); document.removeEventListener("click",outside,true);
+    anchor.setAttribute("aria-expanded","false");
+    if(menuClose===close) menuClose=null;
+    if(refocus) anchor.focus();
+  };
+  const outside=e=>{
+    if(menu.contains(e.target)) return;
+    if(anchor.contains(e.target)){ e.preventDefault(); e.stopPropagation(); }
+    close();
+  };
+  menuClose=close;
+  setTimeout(()=>document.addEventListener("click",outside,true),0);
+  const items=()=>[...menu.querySelectorAll("button:not(:disabled),a")];
+  menu.addEventListener("keydown",e=>{
+    const list=items(), i=list.indexOf(document.activeElement);
+    if(e.key==="Escape"){ e.preventDefault(); close(true); }
+    else if(e.key==="Tab") close();
+    else if((e.key==="ArrowDown"||e.key==="ArrowUp")&&list.length){ e.preventDefault();
+      list[(i+(e.key==="ArrowDown"?1:list.length-1)+(i<0&&e.key==="ArrowUp"?1:0))%list.length].focus(); }
+  });
+  menu.addEventListener("click",e=>{
+    const item=e.target.closest("button,a");
+    if(!item||!menu.contains(item)) return;
+    close();
+    if(item.tagName==="BUTTON") pick(item);
+  });
+  (items()[0]||anchor).focus();
+}
 // ---- Multi-pane console (Machines › ⊞ Console) ---------------------------
 // Panes: {kind:"shell",target,session} | {kind:"bmc",target} | {kind:"uart",target,console}.
 // Opens as Windows Terminal split panes (POST /api/term/launch; broadcast with
@@ -5991,7 +6784,7 @@ async function consoleDialog(){
     body.innerHTML=(ps.length?'<label class="con-row"><span class="set-lbl">Preset</span><select name="preset">'
         +'<option value="">\u2014 choose \u2014</option>'+ps.map(p=>'<option>'+esc(p.name)+'</option>').join("")
         +'</select><small>fills in the panes, layout below</small></label>':"")
-      +'<table class="con-tbl"><thead><tr><th scope="col">Machine</th><th scope="col" title="tmux sessions portal, portal-2\u2026">Shells</th>'
+      +'<table class="con-tbl" data-table-key="console-machines"><thead><tr><th scope="col">Machine</th><th scope="col" title="tmux sessions portal, portal-2\u2026">Shells</th>'
       +'<th scope="col">BMC</th><th scope="col">UART consoles</th></tr></thead><tbody>'
       +targets.map(t=>{ const s=sel[t], u=uart[t];
         const ucell=!u?'<button type="button" class="btn" data-uart="'+esc(t)+'">List\u2026</button>'
@@ -6707,7 +7500,7 @@ document.getElementById("refresh").addEventListener("click",refreshData);
 // granted). The poll doubles as the "a tab is open" heartbeat; with no tab the
 // server raises a Windows toast instead. The live ssh link reports a change
 // stamp here too, which re-reads the Machines section without a manual refresh.
-const NOTIFY={seq:null,instance:null,source:null,fallbackTimer:null,stateAt:0,liveChanged:0,max:4,
+const NOTIFY={seq:null,instance:null,source:null,fallbackTimer:null,liveChanged:0,max:4,
   transport:"",pollMs:0};
 const NOTIFY_POLL_MS=()=>liveCfg().poll_interval_s*1000;
 const DOMAIN_SECTION={tasks:"work",workspaces:"ws",bugs:"bugs",prs:"prs",raid:"raid",
@@ -6913,10 +7706,6 @@ function streamState(state){
     NOTIFY.liveChanged=changed;
     if(!first&&activeSection==="vm") vmLivePoll();
   }
-  if(Date.now()-NOTIFY.stateAt>60000){
-    NOTIFY.stateAt=Date.now();
-    rcLoadOpen();
-  }
 }
 function queueDomainRefresh(domains){
   for(const domain of domains||[]){
@@ -6936,7 +7725,6 @@ function notifyEvent(ev){
     return;
   }
   notifyShow(ev);
-  if(ev.kind==="ai") rcLoadOpen();
 }
 function processStreamEvent(event){
   const seq=parseEventSeq(event);
@@ -7046,7 +7834,7 @@ function applyLiveSettings(){
   scheduleDomainRefresh();
 }
 function domainAffectsSection(domain, section){
-  return section==="overview"||DOMAIN_SECTION[domain]===section;
+  return section==="overview"||DOMAIN_SECTION[domain]===section||(domain==="tasks"&&section==="reviews");
 }
 function clearDomainStaleForSection(section){
   for(const domain of DOMAIN_STALE){
@@ -7125,7 +7913,7 @@ function renderDomainUpdate(section){
   document.getElementById("total").textContent=
     `${TASKS.length} tasks · ${bugList().filter(b=>b.open).length} open bugs`;
   if(section==="bugs") renderBugs();
-  else if(section==="work") render();
+  else if(section==="work"||section==="reviews") render();
   else if(section==="ws") renderWorkspaces();
   else if(section==="prs") renderPrs();
   else if(section==="vm") renderVmlog();
@@ -7340,80 +8128,129 @@ async function aiWait(jobId,runId,turn){
   const run=await r.json();
   Object.assign(turn,r.ok?run:{status:"error",error:run.error||"answer unavailable"});
 }
-// ---- AI review: draft / re-review / interactive ----
-// REVIEW_CHATS maps task id -> its open interactive review (server state).
-async function rcLoadOpen(){
-  if(!SERVED) return;
-  try{
-    const r=await fetch("/api/ai/review-chats?open=1",{cache:"no-store"});
-    if(!r.ok) return;
-    const next={};
-    ((await r.json()).chats||[]).forEach(c=>{ if(!next[c.task_id]) next[c.task_id]=c; });
-    const changed=JSON.stringify(next)!==JSON.stringify(REVIEW_CHATS);
-    REVIEW_CHATS=next;
-    if(changed&&typeof render==="function") render();
-  }catch(e){ /* next refresh retries */ }
-}
-const RC={handle:null,id:null};
-function rcClose(){
-  if(RC.handle) RC.handle.stop();
-  RC.handle=null; RC.id=null;
-  const d=document.getElementById("rc-drawer"); if(d) d.hidden=true;
-}
-function rcOpen(chatId){
-  if(AI.open) aiClose();
-  let d=document.getElementById("rc-drawer");
-  if(!d){
-    d=document.createElement("aside"); d.id="rc-drawer"; d.className="ai-drawer rc-drawer";
-    d.setAttribute("role","dialog"); d.setAttribute("aria-label","Interactive review");
-    d.addEventListener("keydown",e=>{ if(e.key==="Escape") rcClose(); });
-    document.body.appendChild(d);
-  }
-  if(RC.id===chatId&&!d.hidden){ RC.handle.refresh(); return; }
-  if(RC.handle) RC.handle.stop();
-  d.hidden=false; d.innerHTML="";
-  RC.id=chatId;
-  RC.handle=PortalAIChat.mountReview(d,chatId,{onClose:rcClose,onPopped:rcClose,onEnded:()=>setTimeout(rcLoadOpen,1500)});
-}
-async function aiReviewAction(mode,tid,btn){
-  if(mode==="resume"){ rcOpen(btn.dataset.chat); return; }
+// ---- automatic review: Review now / Find HSI reviews ----
+async function reviewNow(tid,btn){
   const task=(typeof TASKS!=="undefined"?TASKS:[]).find(x=>x.id===tid);
-  const hasDraft=!!(task&&taskHasDraft(task));
-  const text={
-    create:`Create an AI review draft for ${tid}?\n\nThe portal picks a free review workspace whose deployed manifest (project, revision) matches the PRs, aligns it to the PR branches, runs /pr-review local (draft only - nothing is posted), registers the draft on the task and releases the workspace.`,
-    rereview:`Re-review ${tid} with AI?\n\nSame workspace handling as a draft; the AI follows the pr-review re-review flow (only what changed since the reviewed head, still-open findings carried forward) and registers a new draft. If nothing changed, the draft stays as is. Nothing is posted.`,
-    online:`${hasDraft?"Online re-review":"Online review"} of ${tid}?\n\nNo workspace is used: the AI reads the PRs from GitHub (read-only) and reviews them as one feature set - the DEPENDS_ON graph and cross-PR consistency first, then each PR${hasDraft?", only what changed since the last draft":""}. It writes one report, which the portal registers on the task. Related PRs missing from the task are proposed in a task note. RTL PRs are refused. Nothing is posted.`,
-    interactive:`Start an interactive review of ${tid}?\n\nThe portal occupies a matching review workspace and checks the PRs out, then the AI runs /pr-review local with you in a chat panel. The workspace stays occupied until you end the review (or after 24 h without messages).`}[mode];
-  if(!text||!confirm(text)) return;
+  const again=!!(task&&taskHasDraft(task));
+  if(!confirm(`${again?"Re-review":"Review"} ${tid} now?\n\nThe portal syncs a free review workspace to latest main, checks the PRs out at their current heads and runs pr-review on them as one feature`
+    +`${again?" (only what changed since the reviewed heads)":""}. The review and its findings are registered on this row and the workspace is released. `
+    +`Nothing is posted unless automatic posting is on in Settings \u203a Reviews.`)) return;
   btn.disabled=true;
   try{
-    const url=mode==="interactive"?"/api/ai/review-chat":"/api/ai/auto-review";
-    const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify(mode==="interactive"?{task_id:tid}
-        :mode==="online"?{task_id:tid,mode:hasDraft?"rereview":"create",online:true}
-        :{task_id:tid,mode})});
-    const j=await r.json();
-    if(!r.ok) throw new Error(j.error||("HTTP "+r.status));
-    if(mode==="interactive"){
-      await rcLoadOpen(); rcOpen(j.chat_id);
-    }else if(mode==="online"){
-      notifyCard({title:`Online ${hasDraft?"re-review":"review"} ${tid} queued`,body:"No workspace needed. You'll be notified when the draft is registered.",tone:"ok"});
-      if(typeof pollAlign==="function") pollAlign(j.job);
-      if(typeof refreshActionQueue==="function") refreshActionQueue();
-    }else{
-      notifyCard({title:`${mode==="create"?"Review draft":"Re-review"} ${tid} queued`,body:`Workspace ${j.workspace} (${j.manifest||""}). You'll be notified when it is done.`,tone:"ok"});
-      if(typeof pollAlign==="function") pollAlign(j.job);
-    }
+    const r=await fetch("/api/reviews/auto-review",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({task_id:tid})});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok||j.error) throw new Error(j.error||("HTTP "+r.status));
+    notifyCard({title:`Review of ${tid} queued`,body:`Workspace ${j.workspace||"?"}${j.manifest?` (${j.manifest})`:""}. You'll be notified when it is done.`,tone:"ok"});
+    if(typeof refreshActionQueue==="function") refreshActionQueue();
+    if(typeof pollAlign==="function"&&j.job) pollAlign(j.job);
   }catch(e){
-    notifyCard({title:`AI review of ${tid} not started`,body:String(e.message||e),tone:"bad"});
+    notifyCard({title:`Review of ${tid} not started`,body:String(e.message||e),tone:"bad"});
+    btn.disabled=false;
   }
-  btn.disabled=false;
 }
 document.addEventListener("click",e=>{
-  const b=e.target.closest("[data-ai-review]"); if(!b) return;
+  const b=e.target.closest("[data-review-now]"); if(!b) return;
   e.preventDefault(); e.stopPropagation();
-  aiReviewAction(b.dataset.aiReview,b.dataset.task,b);
-},true);  // capture: the buttons sit inside clickable task rows
+  reviewNow(b.dataset.reviewNow,b);
+},true);  // capture: the button sits inside a clickable review row
+
+// ---- manual review: Take on by hand / Free workspace ----
+async function reviewTake(tid,line,btn){
+  const slot=(line.querySelector(".rv-ws-pick")||{}).value, msg=line.querySelector(".rv-ws-msg");
+  const sync=!!(line.querySelector(".rv-ws-sync-box")||{}).checked;
+  if(!slot){ if(msg) msg.textContent="Pick a workspace first."; return; }
+  const label=(wsRoster().find(s=>s.slot===slot)||{}).label||slot;
+  if(!confirm(`Take ${tid} on by hand in ${label}?\n\nThe portal ${sync?"syncs the workspace to the latest revision of its manifest, ":""}occupies it with this review and checks the PR branches out there. `
+    +`No AI runs and nothing is posted. Automatic reviews of this feature wait until you free the workspace.`)) return;
+  btn.disabled=true;
+  const job=await wsSlotPost(slot,{action:"occupy",type:"task",task_id:tid,sync},msg);
+  if(!job){ btn.disabled=false; return; }
+  const ok=job.status==="done";
+  notifyCard({title:ok?`${tid} is in ${label}`:`${tid} was not taken on`,body:job.message||"",tone:ok?"ok":"bad"});
+  render();
+}
+async function reviewFree(slot,line,btn){
+  const s=wsRoster().find(x=>x.slot===slot)||{};
+  if(!confirm(`Free ${s.label||slot}?\n\nEvery repository returns to its manifest revision and the workspace is synced. `
+    +(s.purpose==="review"?"Local changes in a review workspace are discarded."
+      :"You will be asked before stashing changes or returning an unexpected branch."))) return;
+  btn.disabled=true;
+  const job=await wsSlotPost(slot,{action:"free"},line.querySelector(".rv-ws-msg"));
+  if(!job){ btn.disabled=false; return; }
+  if(job.status==="approval_required") wsReturnApprovalDialog(slot,job);
+  render();
+}
+document.addEventListener("click",e=>{
+  const line=e.target.closest&&e.target.closest(".rv-ws-line"); if(!line) return;
+  e.stopPropagation();   // the line sits inside a clickable review row
+  const take=e.target.closest("[data-review-take]"), free=e.target.closest("[data-review-free]");
+  if(take){ e.preventDefault(); reviewTake(take.dataset.reviewTake,line,take); }
+  else if(free){ e.preventDefault(); reviewFree(free.dataset.reviewFree,line,free); }
+},true);
+
+// ---- feedback on the report: Revise with feedback / withdraw ----
+async function reviewFeedbackPost(body){
+  const r=await fetch("/api/reviews/feedback",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok||j.error) throw new Error(j.error||("HTTP "+r.status));
+  const tr=await fetch("/api/tasks",{cache:"no-store"});
+  if(tr.ok){ const d=await tr.json(); TASKS=d.tasks||d; if(d.workspaces) WORKSPACES=d.workspaces; }
+  return j;
+}
+async function reviewFeedbackSend(box,btn){
+  const tid=box.dataset.reviewFb, area=box.querySelector(".rv-fb-text"), msg=box.querySelector(".rv-fb-msg");
+  const text=((area&&area.value)||"").trim();
+  const task=TASKS.find(x=>x.id===tid), waiting=task?reviewFeedbackWaiting(task).length:0;
+  if(!text&&!waiting){ if(msg) msg.textContent="Write the feedback first."; if(area) area.focus(); return; }
+  btn.disabled=true;
+  try{
+    const j=await reviewFeedbackPost({task_id:tid,action:text?"add":"apply",text});
+    RV_FEEDBACK_TEXT.delete(tid);
+    notifyCard(j.queued
+      ?{title:`Revising ${tid} with your feedback`,body:`Workspace ${j.workspace||"?"}. The revised report replaces the current one; you'll be notified when it is done.`,tone:"ok",link:`review/${tid}`}
+      :{title:`Feedback on ${tid} saved`,body:`The revision did not start: ${j.reason||"unknown reason"}. The next review of ${tid} applies it.`,tone:"warn",link:`review/${tid}`});
+    render();
+    if(typeof refreshActionQueue==="function") refreshActionQueue();
+    if(typeof pollAlign==="function"&&j.job) pollAlign(j.job);
+  }catch(e){
+    if(msg) msg.textContent=String(e.message||e);
+    btn.disabled=false;
+  }
+}
+async function reviewFeedbackDrop(box,btn){
+  const msg=box.querySelector(".rv-fb-msg");
+  btn.disabled=true;
+  try{
+    await reviewFeedbackPost({task_id:box.dataset.reviewFb,action:"drop",feedback_id:btn.dataset.fbDrop});
+    render();
+  }catch(e){
+    if(msg) msg.textContent=String(e.message||e);
+    btn.disabled=false;
+  }
+}
+document.addEventListener("click",e=>{
+  const box=e.target.closest&&e.target.closest(".rv-fb"); if(!box) return;
+  e.stopPropagation();   // the box sits inside a clickable review row
+  const send=e.target.closest("[data-fb-send]"), drop=e.target.closest("[data-fb-drop]");
+  if(send){ e.preventDefault(); reviewFeedbackSend(box,send); }
+  else if(drop){ e.preventDefault(); reviewFeedbackDrop(box,drop); }
+},true);
+document.addEventListener("input",e=>{
+  const area=e.target.closest&&e.target.closest(".rv-fb-text"); if(!area) return;
+  RV_FEEDBACK_TEXT.set(area.closest(".rv-fb").dataset.reviewFb,area.value);
+},true);
+// A re-render rebuilds the rows: put the caret back in the feedback being typed.
+function reviewFeedbackFocus(root){
+  const area=document.activeElement;
+  if(!area||!area.classList||!area.classList.contains("rv-fb-text")||!root.contains(area)) return null;
+  const tid=area.closest(".rv-fb").dataset.reviewFb, at=[area.selectionStart,area.selectionEnd];
+  return ()=>{
+    const next=root.querySelector(`.rv-fb[data-review-fb="${CSS.escape(tid)}"] .rv-fb-text`);
+    if(next){ next.focus(); next.setSelectionRange(at[0],at[1]); }
+  };
+}
 
 // ---- served-mode detection: enables editing + live data ----
 async function init(){
@@ -7438,7 +8275,6 @@ async function init(){
       notifyStart();
       const aiBtn=document.getElementById("ai-open");
       if(aiBtn){ aiBtn.addEventListener("click",()=>AI.open?aiClose():aiOpen()); aiSyncButton(); }
-      rcLoadOpen();
     }
   }catch(e){ /* file:// — stay read-only with embedded data */ }
   document.getElementById("total").textContent=
@@ -7513,19 +8349,43 @@ function restartActionPoll(){
 let SETTINGS=BOOT.settings||null;
 let settingsMsg={text:"",tone:""};
 const ROUTINE_STEP_LABELS={reviews:"Reviews",prs:"PRs (no Jira sync)",bugs:"Bugs",
-  ref_sync:"Sync read-only reference workspaces",workspaces:"Local workspaces",team:"Team activity",
+  ref_sync:"Sync read-only reference workspaces",workspaces:"Workspaces",team:"Team activity",
   review_learn:"Review learning (pr-review learns from colleague reviews)",ai:"AI summary in the brief"};
 // Generic forms for the flat setting groups. [key, label, hint]; the type
 // comes from the default value (bool / int / list of machine names / text).
 const SETTING_GROUPS=[
   ["ai","AI assistance",[
-    ["enabled","Allow AI runs","Explain/Ask, the brief paragraph, review drafts and interactive reviews. Off blocks every AI call."],
+    ["enabled","Allow AI runs","Explain/Ask, the brief paragraph and CI triage (Copilot CLI). Off blocks these; automatic reviews have their own switch under Reviews."],
     ["model","Model","Copilot CLI --model; \u201cfusion\u201d lets Copilot pick per request."],
-    ["daily_cap","Runs per day","hard cap for Explain/Ask/brief and review drafts; 0 disables"],
-    ["interactive_daily_cap","Interactive review messages per day","separate cap for interactive-review chat turns; 0 disables"],
+    ["daily_cap","Runs per day","hard cap for Explain/Ask, the brief and CI triage; 0 disables"],
     ["timeout_s","Run timeout","seconds, Explain/Ask/brief"],
-    ["review_timeout_s","Review timeout","seconds per review draft run or interactive-review turn"],
-    ["allow_jira_github_reads","Allow Jira / GitHub reads","read-only lookups during AI runs; the only GitHub write is posting an interactive review you confirmed"]]],
+    ["allow_jira_github_reads","Allow Jira / GitHub reads","read-only lookups during AI runs; these runs never write to GitHub"]]],
+  ["reviews","Reviews",[
+    ["post_blocker","Post blockers","finding severities that Post comments / Post verdict send to GitHub; a severity switched off stays in the review draft only"],
+    ["post_suggestion","Post suggestions",""],
+    ["post_nit","Post nits",""],
+    ["post_question","Post questions",""],
+    ["post_praise","Post praise","positive remarks; off by default"],
+    ["impact_full_from","Review every line from impact","a review's impact score (1-5, assessed by the review) from which Reviews suggests reading every line"],
+    ["impact_skim_from","Skim from impact","impact score from which Reviews suggests skimming; below it the review is marked Post as is"],
+    ["auto_review","Automatic HSI reviews","on schedule (Automations), find open, ready PRs in the repos below and have pr-review review each feature in a review workspace; \u201cFind HSI reviews\u201d in Reviews works even when off"],
+    ["auto_repos","HSI repos","comma-separated owner/repo; a PR here starts a review, bundled with the PRs delivered with it"],
+    ["auto_max_per_run","Reviews per run","most reviews one scheduled run may start"],
+    ["auto_max_per_day","Reviews per day","most automatic reviews started in a day; 0 disables"],
+    ["auto_concurrency","Reviews at once","reviews running at the same time, one review workspace each"],
+    ["auto_max_age_days","Ignore PRs older than","days since a PR was opened; older PRs that are not tracked yet are left out of automatic reviews; 0 = no limit"],
+    ["auto_skip_bases","Ignore target branches","comma-separated branch names; PRs that target one are left out of automatic reviews"],
+    ["auto_quiet_min","Quiet period after a push","minutes a PR\u2019s head must be unchanged (and its last comment this old) before it is reviewed"],
+    ["auto_rereview","Re-review on new commits","review again when a reviewed PR gets new commits"],
+    ["auto_rereview_author","Re-review on author comments","review again when the author commented or replied since the review"],
+    ["auto_rereview_others","Re-review on reviews by others","review again when someone else reviewed or commented since the review"],
+    ["auto_timeout_s","Review timeout","seconds per review run; a run over it is stopped and counts as failed"],
+    ["auto_model","Review model","Claude model for the review; empty = the default model"],
+    ["auto_max_attempts","Attempts per head","failed attempts on the same head before the review is left to you"],
+    ["auto_feedback_teach","Learn from feedback","when you send feedback on a report, the revising run also records its reusable lessons in the pr-review knowledge base (memoir)"],
+    ["auto_post_comments","Post comments automatically","post the findings of an automatic review without a click, when its impact allows (below)"],
+    ["auto_post_verdict","Post verdict automatically","also post a non-approval verdict (comment / request changes); approvals are always yours"],
+    ["auto_post_max_impact","Post automatically up to impact","only reviews whose impact score is at most this are posted without a click"]]],
   ["machines","Machines",[
     ["live_targets","Live-status machines","comma-separated targets kept on a persistent ssh status link"],
     ["live_interval_s","Live update interval","seconds between probes on the live link"],
@@ -7552,11 +8412,14 @@ const SETTING_GROUPS=[
     ["max_concurrent","Concurrent runs","runs the tick may have live at once"],
     ["retention_days","Run history retention","days of finished runs kept; 0 keeps forever"],
     ["history_limit","Runs listed","recent runs shown in the section"]]],
+  ["maintenance","Maintenance",[
+    ["lock_lease_min","Edit lock lease","minutes without a heartbeat after which a maintenance session\u2019s edit lock is stale and the next session takes it over"],
+    ["lock_dead_grace_min","Edit lock grace, holder gone","minutes without a heartbeat when the holding session\u2019s process no longer exists; not above the lease"]]],
   ["notify","Notifications",[
     ["enabled","Pop-up notifications","master switch"],
     ["queue","Action queue","an action changes status, finishes, fails, is cancelled or needs approval"],
     ["machine_jobs","Machine jobs","a machine job starts, changes status, finishes, fails or is cancelled"],
-    ["ai","AI runs","an AI answer, review draft or interactive-review start/submit/end"],
+    ["ai","AI runs","an AI answer or an automatic review finishing"],
     ["status_updates","Nonterminal status updates","queued, running, cancelling and unconfirmed status; outcomes and approval prompts remain enabled when off"],
     ["reachability","Machine reachability","a live-status machine went down or came back"],
     ["windows_toast","Windows toast when no tab is open","via powershell.exe from WSL"]]],
@@ -7606,7 +8469,7 @@ function settingField(group,[key,label,hint,options],values,dis){
   const list=Array.isArray(def);
   return `<label class="set-row"><span class="set-lbl">${esc(label)}</span>
     <input type="text" id="${id}" data-g="${group}" data-k="${key}"${list?' data-list="1"':""}
-      value="${esc(list?(v||[]).join(", "):v)}"${list?"":" required"}${dis}>
+      value="${esc(list?(v||[]).join(", "):v==null?"":v)}"${list||def===""?"":" required"}${dis}>
     <small>${esc(hint)}</small></label>`;
 }
 let groupsMsg={text:"",tone:""};
@@ -7809,7 +8672,8 @@ function renderPrefs(){
   const durInput=k=>`<input type="text" class="set-dur" data-dur="${k}" value="${esc(formatDuration(prefs[k]))}"
       list="set-dur-${k}" inputmode="text" spellcheck="false" autocomplete="off" size="8" aria-describedby="set-dur-hint">
     <datalist id="set-dur-${k}">${["off",...POLL_PRESETS[k].filter(Boolean).map(formatDuration)]
-      .map(v=>`<option value="${esc(v)}"></option>`).join("")}</datalist>`;`<div class="set-prefs">
+      .map(v=>`<option value="${esc(v)}"></option>`).join("")}</datalist>`;
+  box.innerHTML=`<div class="set-prefs">
     <div class="set-col">
       <label class="set-row"><span class="set-lbl">Landing section</span>
         <select data-pref="landing">${opt("last","Last visited",prefs.landing)}${SECTIONS.map(s=>opt(s.id,s.label,prefs.landing)).join("")}</select></label>
@@ -7821,7 +8685,8 @@ function renderPrefs(){
       <label class="set-row"><span class="set-lbl">Overview live refresh</span>${durInput("pulsePollMs")}</label>
       <small id="set-dur-hint">Intervals: 1s to 24h, or off. Examples: 1.5s, 90s, 2m, 1m30s. Short Overview intervals re-fetch every section.</small>
       <div class="set-actions">
-        <button type="button" class="btn" data-reset-layout>Reset layout (tiles, sidebar)</button>
+        <button type="button" class="btn" data-reset-layout>Reset layout (tiles, sidebar, column widths)</button>
+        <button type="button" class="btn" data-reset-widths>Reset table column widths</button>
         <button type="button" class="btn" data-reset-prefs>Reset preferences</button>
       </div>
     </div>
@@ -7896,7 +8761,12 @@ function renderPrefs(){
   }));
   box.querySelector("[data-reset-layout]").addEventListener("click",()=>{
     try{ localStorage.removeItem(PORTAL_LAYOUT_KEY); }catch(_){}
+    resetTableWidths();
     location.hash="settings"; location.reload();
+  });
+  box.querySelector("[data-reset-widths]").addEventListener("click",event=>{
+    resetTableWidths();
+    event.currentTarget.textContent="Column widths reset";
   });
   box.querySelector("[data-reset-prefs]").addEventListener("click",()=>{
     try{ localStorage.removeItem(PREFS_KEY); }catch(_){}
@@ -7919,7 +8789,9 @@ function goItem(kind,id){
   if(kind==="section"){ selectSection(id); return; }
   if(kind==="bug"){ selectSection("bugs"); goBug(id); setHash("bug/"+id); return; }
   if(kind==="ph"){ selectSection("bugs"); goPhenomenon(id); setHash("ph/"+id); return; }
-  if(kind==="task"){
+  if(kind==="task"||kind==="review"){
+    const review=TASKS.find(t=>t.id===id);
+    if(review && isReviewTask(review)){ goReview(review); return; }
     selectSection("work");
     document.getElementById("reset").click();
     const task=TASKS.find(t=>t.id===id);
@@ -7964,9 +8836,8 @@ function applyHash(){
       selectSection("team"); window.TeamUI.navigate(h); return true;
     }
     if(!id){ if(SECTIONS.some(s=>s.id===kind&&s.ready)){ selectSection(kind); return true; } return false; }
-    if(["bug","ph","task","pr","raid"].includes(kind)){ goItem(kind,id); return true; }
+    if(["bug","ph","task","review","pr","raid"].includes(kind)){ goItem(kind,id); return true; }
     if(kind==="ai"&&SERVED){ aiShowRun(id); return true; }
-    if(kind==="review-chat"&&SERVED&&/^rc-[0-9a-f]{32}$/.test(id)){ rcOpen(id); return true; }
   }finally{ navFromHash=false; }
   return false;
 }

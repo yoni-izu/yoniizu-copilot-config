@@ -270,6 +270,10 @@ class RouteTests(Base):
             with self.assertRaisesRegex(RuntimeError, "captured"):
                 portal.cmd_serve(SimpleNamespace(status=False, stop=False, port=0))
         self.handler_cls = captured["handler"]
+        # Definition changes are journaled; keep the real maintenance journal out of tests.
+        journal = patch.object(portal.maintenance, "record")
+        journal.start()
+        self.addCleanup(journal.stop)
 
     def call(self, method, path, body=None, headers=None):
         handler = object.__new__(self.handler_cls)

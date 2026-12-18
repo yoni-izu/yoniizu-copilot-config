@@ -14,9 +14,12 @@ there says so. The cut-over was done with `deploy/cutover-push.sh` (WSL side);
 do not run it again against the live VM. WSL-only features (Windows Terminal
 launcher, Windows toast, PowerShell-based events) are inert on the VM. The
 `/home/yoniizu -> /home/yoni.izutskiver` symlink keeps WSL-era absolute paths in
-the stores resolvable; the workspace registry still names WSL checkouts until
-the user prunes them. `mctl -t vm` from the VM itself works through the VM's
-own key in `authorized_keys`.
+the stores resolvable. WSL is being discontinued: the WSL checkouts are no
+longer tracked, and the VM is the main working machine. Its workspaces are
+tracked without a machine target (`WS-L-…`, shown as **Main VM**), so status
+checks, the daily reference sync, review drafts and PLDM workspace selection
+run on them directly. `mctl -t vm` from the VM itself still works through the
+VM's own key in `authorized_keys`, but workspaces are not tracked through it.
 
 ## Entry points
 
@@ -90,6 +93,48 @@ Portal Python dependencies are listed in `team-portal/requirements.txt`; install
 them into the portal's private runtime directory with
 `python3 -m pip install --target ~/.copilot-private/team-portal/python -r ~/.copilot/team-portal/requirements.txt`.
 
+## Edit lock (maintenance sessions)
+
+Several agent sessions may be asked to maintain the portal at the same time. To
+keep them from editing, testing and restarting over each other, a session takes
+the edit lock before its first change and releases it after its terminal journal
+event (`maintenance.py lock acquire|renew|release|status|break`; the session
+rules are in the portal-maintainer skill). The lock is advisory: nothing stops a
+process that ignores it. Portal runtime writes (Settings saves, automations, the
+daily routine) do not take it.
+
+- **Store:** one row in `edit_lock` of `portal-maintenance.db` (owner session,
+  summary, agent PID and its kernel start time, acquired and heartbeat times).
+  It is a lease, not a file lock, because a session is many short commands and
+  no process lives for its whole duration. Taking it is one `BEGIN IMMEDIATE`
+  transaction, so exactly one of several simultaneous sessions wins.
+- **Waiting:** `lock acquire` polls every `--poll` seconds (10) for up to
+  `--wait` seconds (100), then exits 3 with the holder on stdout; the session
+  runs it again. There is no queue: the first poll after a release wins.
+- **Stale locks:** the next `acquire` takes over a lock that had no heartbeat
+  for the lease (Settings > Maintenance, default 45 min), or for the grace
+  (default 10 min) when the holder's agent process no longer exists (PID missing
+  or its start time changed). A session resumed in a new process keeps its lock
+  by renewing before the grace runs out. `renew`, a repeated `acquire` and every
+  CLI `record` by the holder are heartbeats.
+- **Lost locks:** a takeover or `lock break` leaves a note in `edit_lock_lost`.
+  The former holder's next `renew` or `release` fails with who took the lock and
+  why; its `record` is still written (the journal stays complete) with the same
+  warning. The note is cleared when that session acquires the lock again.
+- **Trace:** `acquire`, `takeover`, `release` and `break` are rows in the
+  database's `audit` table (entity `edit_lock`).
+
+```bash
+python3 ~/.copilot/team-portal/maintenance.py lock status
+python3 ~/.copilot/team-portal/maintenance.py lock break --reason "holder session was abandoned"
+sqlite3 ~/.copilot-private/team-portal/state/portal-maintenance.db \
+  "SELECT at, entity_id, action, detail FROM audit WHERE entity='edit_lock' ORDER BY id DESC LIMIT 10"
+```
+
+`lock status` shows the holder, the seconds since its heartbeat, whether its
+process is alive and, once stale, the reason. Break a lock only when the user
+asks for it; a stale one needs no break, the next `acquire` takes it.
+
 ## Daily maintenance (timer)
 
 `portal-maintenance.timer` runs `routine.py daily`. The unit default is daily
@@ -115,11 +160,11 @@ portal's HTTP API so the action queue, scan locks and owner validation apply.
 | health | `/health`; if unhealthy **and** no action is queued/running, restarts `task-dashboard` once |
 | queue | Reports failed (24 h), approval-pending and >6 h running actions |
 | integrity | `PRAGMA integrity_check` on portal DBs and `~/tasks/*.db` opened read-only |
-| reviews | `POST /api/review-scan {"scope":"all"}` + read-only `tm.py scan-reviews --json` (untracked requests are listed, never added) |
+| reviews | `POST /api/review-scan {"scope":"all"}`: state refresh of the reviews already tracked (merged PRs complete their review). It discovers nothing and starts no review; finding new HSI reviews is the "Automatic HSI reviews" automation's |
 | prs | `POST /api/pr-scan {"jira_sync":false}` — GitHub only, never transitions Jira |
 | bugs | `POST /api/bug-scan` (Jira read) |
-| ref_sync | For each **local** workspace with purpose Read-only: `POST /api/ws-sync/<slot>` (the guarded owner Sync, same as the button: local changes are stashed, `octl ws sync`, clean baseline verified). Stashes and failures are listed in the brief's "Reference workspaces" section and mark the step `warn`; remote read-only workspaces are not synced |
-| workspaces | `POST /api/ws-refresh` (local, read-only status) |
+| ref_sync | For each **main-VM** workspace with purpose Read-only: `POST /api/ws-sync/<slot>` (the guarded owner Sync, same as the button: local changes are stashed, `octl ws sync`, clean baseline verified). Stashes and failures are listed in the brief's "Reference workspaces" section and mark the step `warn`; remote read-only workspaces are not synced |
+| workspaces | `POST /api/ws-refresh` (main-VM workspaces, read-only status) |
 | team | Per-member `activity-scan`, then activity summary over the configured window (default 24 h) |
 | housekeeping | Portal DB snapshots to `state/backups/daily/YYYY-MM-DD/` (keep N, default 14; other backups untouched), `POST /api/maintenance/queue-retention {"days":N}` (default 90; deletes only `done` and `cancelled` actions), journal `VACUUM`, static export |
 | selftest | Portal Python and JS test suites |
@@ -165,12 +210,43 @@ stop` for AI runs) and records rc=130. A run whose process vanished without an
 rc is shown as `died`. Changing the host timezone changes when cron schedules
 fire; the VM runs Asia/Jerusalem.
 
+### Automatic HSI reviews
+
+The scheduled search for HSI reviews is one **shell** automation named
+"Automatic HSI reviews" with the command
+`python3 ~/.copilot/team-portal/review_auto.py` (seeded from
+`state/automations/seed-hsi-reviews.json`, twice a day at 08:00 and 20:00; change the schedule
+in Automations). While Settings › Reviews › automatic reviews is off, each run is
+a no-op. The script only posts
+`/api/reviews/auto-run` to the served portal, waits for the scan and prints its
+rows; the portal does the work
+([contract](portal-contracts.md#automatic-hsi-reviews)). It exits 0 when the
+scan finished or automatic reviews are off, 1 when the portal could not be
+reached or the scan failed.
+
+```bash
+python3 ~/.copilot/team-portal/review_auto.py --dry-run   # list what would be reviewed; GitHub reads only, nothing tracked or queued
+python3 ~/.copilot/team-portal/review_auto.py --manual    # scan now even when the master switch is off (starts real reviews)
+python3 ~/.copilot/team-portal/review_auto.py --wait 900  # seconds to wait for the scan (default 600)
+```
+
+Without a flag the script does nothing while Settings › Reviews *Automatic HSI
+reviews* is off (it prints why). The master switch and automatic posting ship
+off; turn the switch on only after a dry run lists what you expect. Each review
+is a detached Claude run started with
+`ai-run start -n hsi-review-<task>_<stamp> -m dontAsk --deny <list>`: `--deny`
+takes a comma-separated list of tool patterns the run may not use (passed to
+Claude as `--disallowedTools`), here pushes, GitHub writes, `wip`, `sudo` and
+`review_post.py post`. Inspect a run with `ai-run status <name>` /
+`ai-run log <name>`; the name is in the action's review step and in the detail
+of a failed review.
+
 ## Action queue recovery
 
 User-initiated progress jobs are durably scheduled in
 `~/.copilot-private/team-portal/state/action-queue.db`. The managed portal is
 the only queue scheduler; do not run a second portal process against that store.
-It runs at most three independent actions concurrently, with exclusive resource
+It runs at most four independent actions concurrently, with exclusive resource
 claims and FIFO ordering for conflicts. Unknown/dynamic scopes run exclusively.
 The **Actions** button and read-only `GET /api/actions` show pending/running
 work and the latest 20 results. The database retains older results.
@@ -253,21 +329,30 @@ Do not click refresh/scan/action buttons during a read-only smoke test.
 
 ## AI, terminal, live link and notifications
 
-- **AI runs** show in the Actions dropdown as `Explain …`, `Ask …`, `AI brief`,
-  `Review draft T-…` / `Re-review T-…`, or `Interactive review` / `Review chat` /
-  `Review preview` / `Submit review` / `End interactive review T-…`. A failed run keeps its error on the run record
+- **AI runs** show in the Actions dropdown as `Explain …`, `Ask …` or `AI brief`.
+  A failed run keeps its error on the run record
   (`GET /api/ai/run/<id>`). The CLI binary is resolved from PATH, then
   `~/.nvm/versions/node/*/bin/copilot`; its directory is prepended to PATH because the
   systemd unit has no nvm. A timed-out run kills the whole process group. Usage resets
   daily (`state/ai/usage.json`); raise the cap or turn AI off in Settings > AI.
-- **Auto-review stuck or failed**: check the action's steps. If it failed after
-  occupying and reports "NOT released", free the workspace in Workspaces. Drafts land
-  in `~/.copilot-private/skills/pr-review/drafts/` and are registered on the task.
-- **Interactive review**: a chat that cannot start (manifest mismatch, occupy failure, no
-  CLI session) ends itself and frees the workspace. A stuck chat can be ended from its
-  panel; if its end reports "NOT released", free the workspace in Workspaces. Chats are
-  `state/ai/chats/rc-*.json`; turns whose run aged out (last 300 runs kept) show as
-  expired. The idle sweeper runs every 10 min and ends chats idle for 24 h.
+- **Automatic review stuck or failed**: it shows in Actions as `Review T-…` /
+  `Re-review T-…` with six steps (sync, occupy, checkout, review, verify, free);
+  the scan shows as `Find HSI reviews`. The reason is on the review's **Automatic
+  review** line and in a task note; for a failed Claude run read
+  `ai-run log <name>` and `~/.ai-run/<name>/BLOCKED.md`. If it reports "NOT
+  released", free the workspace in Workspaces. Reports and findings land in
+  `~/.copilot-private/skills/pr-review/drafts/` and are registered on the review.
+  **Stop** in Actions ends the Claude run and frees the workspace. A review that
+  failed `auto_max_attempts` times, was skipped or was cancelled is not retried
+  until a PR head moves; start it by hand with **Review now**. After a portal
+  restart, reviews that were in flight are marked failed ("interrupted by a
+  portal restart") and their workspace is freed, at start and at the next scan.
+- **A feature is never picked up**: run `review_auto.py --dry-run`. *waiting* =
+  quiet period or every fitting review workspace busy; *later* = a per-run,
+  per-day or concurrency limit; *skipped* = no review workspace deploys the
+  PRs' project and base branch, or the review holds a workspace assigned by
+  hand; *blocked* = a watched-repo PR is not classified as software (review it
+  through Neo).
 - **Terminal**: `/term` needs the portal served; pop-ups must be allowed. A closed
   window leaves the remote tmux session `portal` running (`tmux kill-session -t portal`
   on the machine to end it). The `mctl term` subcommand is what runs.

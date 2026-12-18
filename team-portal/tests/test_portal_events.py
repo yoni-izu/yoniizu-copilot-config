@@ -162,12 +162,22 @@ class JobNotificationTests(unittest.TestCase):
         self.assertEqual(events_[-1]["link"], "/flash?id=flash")
 
     def test_quiet_operations_keep_failures_and_cancellations(self):
-        for kind, op in (("vm-refresh", ""), ("review-chat", "turn"), ("review-chat", "preview")):
-            self.bus = events.Bus(lambda: {"windows_toast": False})
-            with patch.object(portal, "EVENTS", self.bus):
-                for status in ("queued", "running", "done", "error", "cancelled"):
-                    portal.notify_action({"kind": kind, "op": op, "status": status})
-            self.assertEqual(len(self.bus.since(0)["events"]), 2)
+        self.bus = events.Bus(lambda: {"windows_toast": False})
+        with patch.object(portal, "EVENTS", self.bus):
+            for status in ("queued", "running", "done", "error", "cancelled"):
+                portal.notify_action({"kind": "vm-refresh", "status": status})
+        self.assertEqual(len(self.bus.since(0)["events"]), 2)
+
+    def test_automatic_reviews_report_under_ai_with_their_own_title(self):
+        with patch.object(portal, "EVENTS", self.bus):
+            portal.notify_action({"kind": "auto-review", "status": "done", "link": "review/T-7",
+                                  "title": "Review T-7 \u00b7 review_01", "message": "3 finding(s)"})
+            portal.notify_action({"kind": "auto-review-scan", "status": "done",
+                                  "slot": "HSI reviews", "title": "Find HSI reviews"})
+        first, second = self.bus.since(0)["events"]
+        self.assertEqual((first["kind"], first["title"], first["link"]),
+                         ("ai", "Review T-7 \u00b7 review_01 finished", "review/T-7"))
+        self.assertEqual((second["kind"], second["title"]), ("queue", "Find HSI reviews finished"))
 
     def test_action_nonterminal_toggle_keeps_approval_and_outcomes(self):
         self.cfg["notify"]["status_updates"] = False

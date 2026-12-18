@@ -225,22 +225,12 @@ class Routine:
         notes = [job.get("message") or ""]
         items = [{"text": f"{tid} merged \u2192 done", "link": {"k": "task", "id": tid}}
                  for tid in (result.get("completed") or []) if isinstance(tid, str)]
-        out = subprocess.run([sys.executable, str(TM), "scan-reviews", "--json"],
-                             capture_output=True, text=True, timeout=300, check=False)
-        untracked: list[dict] = []
-        if out.returncode == 0:
-            candidates = json.loads(out.stdout or "{}").get("candidates") or []
-            untracked = [c for c in candidates if not c.get("tracked")]
-            items += [{"text": f"New request: {c.get('repo')}#{c.get('pr_number')} "
-                               f"{c.get('title') or ''} ({c.get('author')})"[:200],
-                       "link": {"href": c.get("url")}} for c in untracked]
-            notes.append(f"{len(untracked)} untracked review request(s)")
-        else:
-            notes.append("review discovery failed: " + (out.stderr.strip() or "gh error")[:200])
-        tone = "bad" if job.get("status") == "error" else "warn" if untracked else "ok"
+        # Discovery of new reviews is the "Automatic HSI reviews" automation's;
+        # this step only refreshes the state of the reviews already tracked.
         summary = " \u00b7 ".join(n for n in notes if n)
-        self.section("reviews", "Reviews", tone, summary, items)
-        if job.get("status") == "error" or out.returncode != 0:
+        self.section("reviews", "Reviews", "bad" if job.get("status") == "error" else "ok",
+                     summary, items)
+        if job.get("status") == "error":
             raise StepWarning(summary)
         return summary
 
@@ -285,7 +275,7 @@ class Routine:
 
     # 7a. reference sync ---------------------------------------------------
     def ref_sync(self) -> str:
-        """Sync every local Read-only workspace through the guarded owner Sync.
+        """Sync every main-VM Read-only workspace through the guarded owner Sync.
 
         Same path as the Sync button: the owner stashes local changes, runs
         ``octl ws sync`` and verifies a clean baseline. Remote read-only
@@ -295,8 +285,8 @@ class Routine:
         refs = [r for r in roster if r.get("purpose") == "read-only" and not r.get("target")]
         if not refs:
             self.section("ref_sync", "Reference workspaces", "ok",
-                         "No local read-only workspace to sync")
-            return "no local read-only workspace"
+                         "No read-only workspace on the main VM to sync")
+            return "no read-only workspace on the main VM"
         items, synced, failed, stashed = [], 0, 0, 0
         for rec in refs:
             name = rec.get("label") or rec["slot"]
@@ -338,9 +328,9 @@ class Routine:
         dirty = [r for r in rows if r.get("detail") != "clean"]
         items = [{"text": f"{r.get('name')}: {r.get('detail')}"[:200],
                   "link": {"k": "section", "id": "work"}} for r in dirty]
-        summary = f"{len(rows)} local workspace(s) checked \u00b7 {len(dirty)} not at a clean baseline"
+        summary = f"{len(rows)} workspace(s) checked \u00b7 {len(dirty)} not at a clean baseline"
         tone = "bad" if job.get("status") == "error" else "warn" if dirty else "ok"
-        self.section("workspaces", "Local workspaces", tone, summary, items)
+        self.section("workspaces", "Workspaces", tone, summary, items)
         if job.get("status") == "error":
             raise StepWarning(job.get("message") or summary)
         return summary

@@ -142,15 +142,16 @@ class QueueCancelTests(Base):
 
 
 class SettleTests(Base):
-    def test_queued_chat_open_becomes_interrupted_and_its_turn_fails(self):
-        chat = self.store.save_chat(ai.new_chat("T-1", ws_slot="one", workspace="One"))
-        run = self.store.save(ai.new_run("auto-review", section="work", task_id="T-1"))
-        portal._settle_cancelled({"kind": "review-chat", "op": "open",
-                                  "chat_id": chat["id"], "run_id": run["id"]})
-        chat = self.store.get_chat(chat["id"])
-        self.assertEqual(chat["status"], portal.CHAT_INTERRUPTED)
-        self.assertIn("cancelled", chat["interrupted"])
-        self.assertIn("send the message again", self.store.get(run["id"])["error"])
+    def test_queued_ai_run_and_automatic_review_are_closed(self):
+        run = self.store.save(ai.new_run("explain", section="vm"))
+        portal._settle_cancelled({"kind": "ai", "run_id": run["id"]})
+        self.assertEqual(self.store.get(run["id"])["error"], "cancelled before it started")
+        with patch.object(portal.tm, "set_auto_review") as record:
+            portal._settle_cancelled({"kind": "auto-review", "task_id": "T-1"})
+        record.assert_called_once_with("T-1", "skipped", "cancelled before it started")
+        # A review that is gone meanwhile does not break the cancel.
+        with patch.object(portal.tm, "set_auto_review", side_effect=LookupError("gone")):
+            portal._settle_cancelled({"kind": "auto-review", "task_id": "T-1"})
 
     def test_finished_run_is_left_alone(self):
         run = self.store.save(dict(ai.new_run("explain", section="vm"), status="done"))

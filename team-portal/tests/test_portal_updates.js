@@ -31,7 +31,7 @@ function harness(){
 test("job status notifications reuse event delivery and deduplicate stream replay",()=>{
   const notifications=[], context=vm.createContext({
     NOTIFY:{seq:0,instance:null},notifyShow:event=>notifications.push(event),
-    rcLoadOpen(){},syncLiveSettings(){},liveCfg:()=>({enabled:true}),
+    syncLiveSettings(){},liveCfg:()=>({enabled:true}),
     UPDATE_LABELS:{},renderUpdates(){},queueDomainRefresh(){},
   });
   vm.runInContext(block("function parseEventSeq(", "function streamState("),context);

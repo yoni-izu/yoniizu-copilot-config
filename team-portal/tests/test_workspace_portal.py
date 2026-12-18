@@ -45,6 +45,10 @@ class WorkspaceJobTests(unittest.TestCase):
         self.log = patch.object(tm.wm, "log_action")
         self.log.start()
         self.addCleanup(self.log.stop)
+        # An occupy looks its task up when it is submitted: never in the real store.
+        self.tasks = patch.object(tm.tm, "load", return_value={"tasks": []})
+        self.tasks.start()
+        self.addCleanup(self.tasks.stop)
         tm.WORKSPACE_BUSY.clear()
 
     def test_bulk_refresh_never_probes_remote(self):
@@ -52,6 +56,7 @@ class WorkspaceJobTests(unittest.TestCase):
             jid = tm.start_workspace_job("refresh")
         self.assertEqual(request.call_args_list[0].args, ("one", "status"))
         self.assertEqual(request.call_count, 1)
+        self.assertEqual(tm.ALIGN_JOBS[jid]["slot"], "main VM workspaces")
         self.assertEqual(tm.ALIGN_JOBS[jid]["status"], "done")
 
     def test_card_refresh_is_scoped_to_remote(self):
@@ -302,6 +307,32 @@ class WorkspaceJobTests(unittest.TestCase):
             jid = tm.start_workspace_job("occupy", "remote", {"task_id": "T-1"})
         apply.assert_not_called()
         self.assertEqual(tm.ALIGN_JOBS[jid]["status"], "error")
+
+    def test_occupy_can_sync_first_and_never_over_local_work(self):
+        calls = []
+        def request(slot, action="status", **options):
+            calls.append((action, options.get("portal_sync")))
+            return {"clean": True}
+        with patch.object(tm.wm, "workspace_request", side_effect=request), \
+                patch.object(tm.wm, "require_clean", side_effect=lambda slot: calls.append(("clean", None))), \
+                patch.object(tm, "alignment_target_for_ws_payload", return_value=None), \
+                patch.object(tm, "apply_workspace_edit",
+                             side_effect=lambda *a, **kw: calls.append(("occupy", None)) or (True, "ok")):
+            jid = tm.start_workspace_job("occupy", "one", {"task_id": "T-1", "sync": True})
+            self.assertEqual(tm.ALIGN_JOBS[jid]["status"], "done")
+            self.assertEqual(calls, [("sync", {"approved": None}), ("clean", None),
+                                     ("occupy", None), ("status", None)])
+            del calls[:]
+            tm.start_workspace_job("occupy", "one", {"task_id": "T-1"})
+            self.assertEqual([c[0] for c in calls], ["clean", "occupy", "status"])
+        with patch.object(tm.wm, "workspace_request",
+                          return_value={"approval_required": {"token": "a" * 64}}), \
+                patch.object(tm, "alignment_target_for_ws_payload", return_value=None), \
+                patch.object(tm, "apply_workspace_edit") as apply:
+            jid = tm.start_workspace_job("occupy", "one", {"task_id": "T-1", "sync": True})
+        apply.assert_not_called()
+        self.assertEqual(tm.ALIGN_JOBS[jid]["status"], "error")
+        self.assertIn("local work", tm.ALIGN_JOBS[jid]["repos"][-1]["detail"])
 
     def test_busy_workspace_can_be_submitted_for_later_execution(self):
         tm.WORKSPACE_BUSY.add("remote")
