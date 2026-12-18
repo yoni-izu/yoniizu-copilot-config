@@ -1,6 +1,6 @@
 ---
 name: task-manager
-description: "Personal task tracker. Use when: add or edit a task, update status, list tasks, estimate effort, track progress, query workload or assign tasks. For website/dashboard features, questions and serving use portal-maintainer. For incoming review lifecycle use review-mgr; for bug monitoring use bug-monitor."
+description: "Personal task tracker. Use when: add or edit a task, update status, list tasks, estimate effort, track progress, query workload or assign tasks. For website/dashboard features, questions and serving use portal-maintainer. Also tracks the incoming code-review queue (find/add/list reviews, review status, blocked-review scan); for the act of reviewing a PR use pr-review. For bug monitoring use bug-monitor."
 argument-hint: "Action (add/update/list/assign/estimate/done/block/cancel/remove) and task details"
 ---
 
@@ -53,7 +53,55 @@ Run as: `python3 ~/.copilot/skills/task-manager/tm.py <subcommand> ...`
 | `review-draft <id> --file PATH --head PR_URL=SHA [--head ...]` | Attach one saved review report to the task | One report per task per pass: repeat `--head` for every PR it covers (exact task PR URL + full reviewed head SHA). Requires an existing private UTF-8 Markdown file (max 2 MB) under `~/.copilot-private/skills/pr-review/drafts/`. Legacy `--pr-url URL --head-sha SHA` still works as a single `--head`. Returns attachment JSON. Same file updates metadata; new file preserves history. Does not change task/review status or post to GitHub. |
 | `review-draft-combine <id>` | Build one task report from legacy per-PR drafts | Writes a new `T-NNN-combined-<ts>.md` from each PR's latest legacy per-PR draft and attaches it (kind `combined`). Originals and their attachments are untouched. |
 
-> **Code-review subcommands** (`scan-reviews`, `add-review`, `list-reviews`, `review-update`, `review-check`, `review-msg`) also live in `tm.py`, but the review queue lifecycle is owned by the **review-mgr** skill. See `~/.copilot/skills/review-mgr/SKILL.md`.
+### Review queue subcommands
+
+The incoming review queue (PRs other people ask you to review) is tracked here as
+`category: "code-review"` tasks and shown in the portal's **Reviews** section. The act
+of reviewing (findings, report, memoir) is the [pr-review](../pr-review/SKILL.md) skill;
+posting is the portal's.
+
+| Subcommand | Purpose | Notes |
+|------------|---------|-------|
+| `scan-reviews [--fw \| --all] [--limit N] [--json]` | Discover open PRs that request your review | Scope: **hsi** (default) = D2D, PCIe (EP), SE; `--fw` = the broader FW team allowlist; `--all` = every repo GitHub flags. Allowlists: [references/hsi-repos.txt](./references/hsi-repos.txt), [references/fw-repos.txt](./references/fw-repos.txt); keep them current. Drops self-authored PRs, `ip.infra.sw.manifests` and `MODINFSDKSW-*`. Marks each candidate `[new]` or `[tracked T-NNN]` and tags PRs sharing a Jira key as a group. |
+| `add-review <url> [<url>...] [-t TITLE] [-d DESC] [-p PRI] [--complexity X] [--cost N] [--jira K]` | Create a review from one or more PR URLs | Fetches title/author/branch/stats via `gh`, estimates complexity. Several URLs make one multi-PR review (one PR per repo, rule 14). |
+| `list-reviews` | List active reviews | Hides done/cancelled and all-merged ones. |
+| `review-update <id> <review_status> [--pr N]` | Manual review-status update | All PR entries unless `--pr`. Derives the task status; refuses `done` after non-approval feedback. |
+| `re-review <url> [<url>...]` | Mark PRs for re-review | Finds their review, adds untracked PRs to it, sets `waiting-for-re-review`. |
+| `review-check` | Poll GitHub: mark merged PRs, drop closed ones, finish fully merged reviews | Skips done/cancelled. |
+| `review-msg <id>` | Print a templated review-request message | |
+| `blocked-scan [--update] [--json]` | Has the author acted on a `blocked` review? | Per PR: `needs_re_review` (new commits), `replies_only`, `no_activity`, `threads_unchecked`, `merged`, `closed`. `--update` moves PRs with new commits to `waiting-for-re-review` (the task back to `todo`) and drops closed PRs. |
+
+- **HSI reviews are tracked automatically.** The portal's "Automatic HSI reviews"
+  automation finds the open, ready PRs of the HSI repos, bundles the PRs delivered
+  together and tracks each feature as one review through `tm.ensure_feature_review`
+  (`source: "auto-hsi"`; a PR stays where it is already tracked, one PR per repo, a
+  review you closed stays closed). `related_prs[]` lists PRs of the delivery that are
+  shown but not reviewed in a workspace (RTL, unclassified, drafts, your own), and
+  `auto_review` (`state` queued/running/done/failed/skipped, `detail`, `heads`,
+  `attempts`, `run`, `slot`, `log`) says where the automatic review stands; only
+  `tm.set_auto_review` writes it. See the portal contracts for the automation itself.
+- **What changed since the review is recorded, not polled by hand.** Each open PR that
+  was reviewed (a registered draft covers it, else a review posted from the portal;
+  `tm.review_baseline`) carries `updates`: `code` (the head moved off the reviewed one),
+  `reviews[]` (`by`, `state`, `at`) and `comments` by other people, `author` (comments
+  and thread replies by the PR author), `latest`, `since`, `checked_at`. Own and bot
+  activity never counts. It is who-and-when metadata only (`rtl_pr_guard.discussion_times`),
+  so it is read for RTL PRs too. The portal's **Scan open reviews** (`portal_review_scan`)
+  and its automatic scan (`tm.refresh_review_updates`) refresh it; registering a new
+  report of the PR resets it. `tm.review_updates(task)` gives the kinds and one line per
+  changed PR; the portal shows them as *Changed since review* and may start a re-review.
+- **Everything else is curated, never auto-added.** `scan-reviews` (default scope, or
+  `--fw`/`--all` deliberately: GitHub flags many PRs that are noise in a wide reviewers
+  group) only lists candidates. Show them as a multi-select list (`repo#num — title
+  (author)`; tracked ones annotated and unticked), point out Jira groups and ask per
+  group whether they are one multi-PR review or separate ones, then `add-review` the
+  ticked ones (all URLs of a group in one call). Report what was added and skipped.
+- **`blocked-scan` does the polling; judgment stays yours.** Do not fetch each PR to
+  see whether the author acted. Read the summary and decide: is a `replies_only`
+  answer convincing or does it need a re-review; is a `needs_re_review` PR flagged
+  `pushback` brushing off a real concern; should a long-quiet `no_activity` author be
+  nudged. `threads_unchecked` (RTL or unclassified) is not "no activity". Fetch a
+  single non-RTL PR's diff only when its content is actually needed.
 
 The review helpers use [rtl-vm-policy](../rtl-vm-policy/SKILL.md): review
 intake omits the unused PR description for all repositories, and review
@@ -143,6 +191,24 @@ Files remain private documents, not tracked skill content or database copies.
 The private root honors `COPILOT_PRIVATE_DIR`. Earlier review passes remain
 attached when registered with different filenames. In-place refinements must
 rerun `review-draft` to refresh the saved timestamp. Missing files fail explicitly.
+`tm.review_passes(task)` reads the entries as the review's passes, oldest first:
+`{id, n, of, kind, why, moved, feedback}` with `kind` `review` (the first),
+`revision` (applied feedback at unchanged heads) or `re-review`, and `why` built from
+the heads that moved since the pass before, the feedback the pass applied and the
+entry's optional `reason`. `tm.note_review_pass(task_id, draft_id, reason)` keeps
+that `reason` (a short phrase, at most 200 characters; empty removes it); nothing
+else about a pass is stored.
+
+A review task may also carry `review_feedback[]`: the user's feedback on its report
+(`id`, `at`, `text`, `draft_id`, `state` `pending`/`applied`, and once applied
+`applied_at`, `applied_draft`, `lessons[]`). It is written only through
+`tm.add_review_feedback(task_id, text, draft_id="")` (open review with a report, at
+most 4000 characters), `tm.drop_review_feedback(task_id, feedback_id)` (pending only)
+and `tm.settle_review_feedback(task_id, feedback_ids, draft_id, lessons=None)`, which
+the portal calls once a review pass that was shown the feedback registers its revised
+report; it also adds a task note with the lessons the reviewer recorded.
+`tm.pending_review_feedback(task)` lists what still waits. At most 40 entries
+are kept: the oldest applied ones go first, waiting feedback is never dropped.
 
 **Closed PRs are dropped, not stubbed.** When any PR scan (portal **Scan reviews**, CLI
 `review-check`, or `blocked-scan --update`) finds a PR closed **without** merge, that PR entry
@@ -209,7 +275,7 @@ Use judgment for these fields, but persist changes through the CLI:
 1. **Polishing a task `description`** — when the user wants a curated summary, not just the PR title. Use `-d "..."` to pass it to `add` / `add-review`, or use `tm.py edit <id> -d "..."` afterwards.
 2. **Resolving ambiguous category/priority** at `add` time — if truly unclear from context, ask the user before calling the CLI.
 
-> **Code-review workflows** (discover/scan, `start` / `stop` / `done`, the blocked-review author-activity scan) are owned by the **review-mgr** skill; the review memoir is owned by **pr-review**. See `~/.copilot/skills/review-mgr/SKILL.md`.
+> **Code reviews:** tracking (discover, add, status, the blocked-review scan) is the [Review queue subcommands](#review-queue-subcommands) above; reviewing a PR, aligning a workspace for it by hand, closing out a pass and the review memoir are owned by **pr-review**; automatic HSI reviews, viewing and posting are the portal's **Reviews** section.
 
 ## Rules (still mandatory, enforced by CLI where possible)
 
@@ -223,7 +289,7 @@ Use judgment for these fields, but persist changes through the CLI:
 8. `jira` is optional — populate when the user mentions one or when `add-review` extracts it from a PR title.
 9. **Workspace uniqueness:** At most one holder (task or ad-hoc) per workspace slot. The [workspace-manager](../workspace-manager/SKILL.md) enforces this on `assign`/occupy (free the old hold first; `--force` does not override) and `add` defaults to `backlog` if the target slot is occupied.
 10. **Workspace auto-release on done/cancelled:** `tm.py` calls `wm.release_task` so the slot frees when a task is finished.
-11. **Workspace occupancy lives in the workspace-manager store**, not on the task. `tm.py` never hand-edits occupancy — it delegates to `wm.py` (`occupy_task`/`release_task`) through one path, so the **Workspaces** dashboard section and other skills (review-mgr, pr-monitor) all read one truth. A slot can be held by a task **or** an ad-hoc purpose (see the workspace-manager skill).
+11. **Workspace occupancy lives in the workspace-manager store**, not on the task. `tm.py` never hand-edits occupancy — it delegates to `wm.py` (`occupy_task`/`release_task`) through one path, so the **Workspaces** dashboard section and other skills (pr-review, pr-monitor) all read one truth. A slot can be held by a task **or** an ad-hoc purpose (see the workspace-manager skill).
 12. **Workspace auto-assignment on add:** When called from inside `~/projects/<project>/<ws>/...`, the CLI auto-assigns that slot if free and compatible (via `wm.py`); otherwise it parks the task in `backlog`. Read-only reference workspaces never accept tasks or ad-hoc holds, including with `--force`. Pass `--cwd` to override the detected path or `--no-workspace` to disable.
-13. **Code-review tasks** carry review-only fields (`reviews[]`) and their own lifecycle, branch-capture, and multi-PR invariants (all enforced by the `tm.py` review subcommands). A review task is kept until **every** PR merges (only then is it `done`/`merged`); merged tasks persist as a record rather than being purged. These are documented and driven by the **review-mgr** skill — see `~/.copilot/skills/review-mgr/SKILL.md`.
-14. **One PR per repo per task.** A multi-PR review task must never contain two PRs targeting the same repo. `review-mgr start` can only check out one branch per repo in the workspace; a second same-repo PR is unreachable and causes reviewer confusion. When `add-review` receives multiple URLs, verify no two target the same repo — if they do, split into separate tasks.
+13. **Code-review tasks** carry review-only fields (`reviews[]`) and their own lifecycle, branch-capture, and multi-PR invariants (all enforced by the `tm.py` review subcommands). A review task is kept until **every** PR merges (only then is it `done`/`merged`); merged tasks persist as a record rather than being purged. Approval is not completion, and comments or changes-requested park the review as `blocked`, never `done`.
+14. **One PR per repo per task.** A multi-PR review task must never contain two PRs targeting the same repo. A review workspace holds one branch per repo; a second same-repo PR is unreachable there and causes confusion about which code is under review. When `add-review` receives multiple URLs, verify no two target the same repo — if they do, split into separate tasks (the automatic HSI review does this itself). Split an inherited review that violates this before reviewing it.

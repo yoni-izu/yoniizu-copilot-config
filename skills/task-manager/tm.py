@@ -115,16 +115,70 @@ def _parse_draft_heads(heads) -> list[tuple[str, str]]:
     return list(seen.items())
 
 
+REVIEW_FINDING_SEVERITIES = ("blocker", "suggestion", "nit", "question", "praise")
+REVIEW_VERDICTS = ("approve", "comment", "request-changes")
+# GitHub review event -> the PR review status it leaves behind.
+REVIEW_POST_EVENTS = {"COMMENT": "commented", "REQUEST_CHANGES": "changes-requested",
+                      "APPROVE": "approved"}
+
+
+def _review_findings_file(report: Path) -> Path:
+    """The findings file a review pass writes beside its report (pr-review owns the format)."""
+    path = report.with_name(report.stem + ".findings.json")
+    if path.exists() and not path.resolve().is_relative_to(review_drafts_root().resolve()):
+        raise ValueError("review findings must be files inside the private drafts directory")
+    return path
+
+
+def _review_findings_summary(report: Path, pairs: list[tuple[str, str]]) -> dict | None:
+    """Counts, recommended verdicts and impact of the report's findings file; None without one.
+
+    Only what the task record needs is checked: the file must cover exactly the
+    reviewed PRs at the reviewed heads. ``review_post.py validate`` owns the
+    full format.
+    """
+    path = _review_findings_file(report)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(_read_review_draft(path))
+        prs = data["prs"] if data.get("schema") == 1 else None
+        heads = {pr["pr_url"]: str(pr["head_sha"]).lower() for pr in prs}
+        counts = {severity: 0 for severity in REVIEW_FINDING_SEVERITIES}
+        verdicts, impact = {}, {}
+        for pr in prs:
+            if pr["verdict"] not in REVIEW_VERDICTS:
+                raise ValueError("verdict")
+            verdicts[pr["pr_url"]] = pr["verdict"]
+            score = pr["impact"]["score"]
+            if isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 5:
+                raise ValueError("impact")
+            impact[pr["pr_url"]] = {"score": score,
+                                    "reason": " ".join(str(pr["impact"]["reason"]).split())[:300]}
+            for finding in pr.get("findings") or []:
+                counts[finding["severity"]] += 1
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"{path.name} is not a valid findings file "
+                         "(check it with review_post.py validate)") from exc
+    if heads != dict(pairs) or len(prs) != len(heads):
+        raise ValueError(f"{path.name} must cover exactly the reviewed PRs at the reviewed heads")
+    return {"file": str(path.relative_to(review_drafts_root().resolve())),
+            "counts": counts, "verdicts": verdicts, "impact": impact}
+
+
 def attach_review_draft(ident: str, filename: str, heads, kind: str = "report") -> dict:
     """Register one task-level review report covering the PRs in ``heads``.
 
     ``heads`` maps each reviewed PR URL to the full head SHA reviewed in this
     pass. Re-registering the same file refines that attachment; a new file is a
-    new pass. Never changes review status.
+    new pass. A findings file beside the report (``<report>.findings.json``) is
+    summarized on the attachment and makes the report postable. Never changes
+    review status.
     """
     pairs = _parse_draft_heads(heads)
     path = _review_draft_path(str(Path(filename).expanduser().absolute()))
     _read_review_draft(path)
+    findings = _review_findings_summary(path, pairs)
     relative = str(path.relative_to(review_drafts_root().resolve()))
     now = datetime.now(timezone.utc).isoformat()
     with task_store.transaction() as data:
@@ -138,14 +192,85 @@ def attach_review_draft(ident: str, filename: str, heads, kind: str = "report") 
                 raise ValueError(f"PR URL must match exactly one PR on the review task: {pr_url}")
             entries.append({"pr_url": pr_url, "repo": matches[0].get("repo", ""),
                             "pr_number": matches[0].get("pr_number"), "head_sha": sha})
+            matches[0].pop("updates", None)      # counted from this review on
         drafts = task.setdefault("review_drafts", [])
         draft = next((d for d in drafts if d["file"] == relative), None)
         if draft is None:
             draft = {"id": uuid.uuid4().hex, "file": relative, "created_at": now}
             drafts.append(draft)
         draft.update(kind=kind, heads=entries, updated_at=now)
+        if findings:
+            draft["findings"] = findings
+        else:
+            draft.pop("findings", None)
         task["updated"] = TODAY
         result = dict(draft, task_id=task["id"])
+    return result
+
+
+def review_findings_path(ident: str, draft_id: str) -> Path:
+    """The findings file of a registered report, resolved by task and opaque ID."""
+    task = next((t for t in load()["tasks"] if t["id"] == ident), None)
+    if task is None or task.get("category") != "code-review":
+        raise ValueError("unknown review task")
+    draft = next((d for d in task.get("review_drafts", []) if d["id"] == draft_id), None)
+    if draft is None:
+        raise ValueError("unknown review draft")
+    if not draft.get("findings"):
+        raise ValueError("this review has no findings file; it can be viewed but not posted")
+    path = _review_findings_file(_review_draft_path(draft["file"]))
+    if not path.is_file():
+        raise ValueError("the findings file of this review is missing")
+    return path
+
+
+def record_review_post(ident: str, draft_id: str, posts: list[dict]) -> dict:
+    """Record reviews that were posted to GitHub from a registered report.
+
+    ``posts`` holds one entry per posted PR: ``pr_url``, ``event`` (COMMENT,
+    REQUEST_CHANGES or APPROVE) and optionally ``at``, ``review_url``,
+    ``head_sha``, ``stale`` and ``comments``. Each PR gets ``my_review`` and
+    its review status; the task status follows as in ``review-update``. A plain
+    comment never downgrades a verdict that is already recorded.
+    """
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with task_store.transaction() as data:
+        task = find_task(data, ident)
+        if task is None or task.get("category") != "code-review":
+            raise ValueError("a matching code-review task is required")
+        draft = next((d for d in task.get("review_drafts", []) if d["id"] == draft_id), None)
+        if draft is None:
+            raise ValueError("unknown review draft")
+        if not posts:
+            raise ValueError("no posted review to record")
+        recorded = []
+        for post in posts:
+            matches = [r for r in pr_entries(task) if r.get("pr_url") == post.get("pr_url")]
+            if len(matches) != 1:
+                raise ValueError(f"PR URL must match exactly one PR on the review task: "
+                                 f"{post.get('pr_url')}")
+            event = post.get("event")
+            if event not in REVIEW_POST_EVENTS:
+                raise ValueError(f"unknown review event: {event}")
+            review = matches[0]
+            entry = {"at": post.get("at") or now, "pr_url": review["pr_url"], "event": event,
+                     "review_url": post.get("review_url") or "",
+                     "head_sha": post.get("head_sha") or "", "stale": bool(post.get("stale")),
+                     "comments": int(post.get("comments") or 0)}
+            draft.setdefault("posts", []).append(entry)
+            review["my_review"] = {key: entry[key] for key in ("event", "at", "review_url", "head_sha")}
+            review["submitted_at"] = TODAY
+            keep = event == "COMMENT" and review.get("review_status") in (
+                "changes-requested", "approved")
+            if not (keep or review.get("review_status") == "merged" or review.get("merged")):
+                review["review_status"] = REVIEW_POST_EVENTS[event]
+            recorded.append(f"{event.lower().replace('_', '-')} on "
+                            f"{review.get('repo', '')}#{review.get('pr_number')}")
+        consolidated = settle_review_task(task)
+        task["updated"] = TODAY
+        append_note(task, "review posted: " + ", ".join(recorded) + f" (overall: {consolidated})")
+        result = {"task_id": task["id"], "status": task["status"], "overall": consolidated,
+                  "posts": draft["posts"]}
     return result
 
 
@@ -446,6 +571,21 @@ def consolidate_review_status(prs: list[dict]) -> str:
     if any(s == "in-progress" for s in ss):
         return "in-progress"
     return "pending"
+
+
+def settle_review_task(t: dict) -> str:
+    """Set the task status its PRs' review statuses imply; returns the overall review status.
+
+    The workspace is released whenever the ball is no longer with the reviewer
+    (waiting for the author, awaiting re-review, or merged).
+    """
+    consolidated = consolidate_review_status(pr_entries(t))
+    t["status"] = REVIEW_CONSOLIDATED_TO_TASK[consolidated]
+    if t["status"] == "done":
+        t["completed"] = TODAY
+    if t["status"] in ("done", "blocked", "todo"):
+        release_task_slot(t)
+    return consolidated
 
 
 # ----------------------------------------------------------------------------
@@ -1148,16 +1288,7 @@ def cmd_review_update(args: argparse.Namespace) -> int:
                 p["submitted_at"] = TODAY
 
     # Derive task status from the consolidated review status of ALL PRs
-    consolidated = consolidate_review_status(prs)
-    new_status = REVIEW_CONSOLIDATED_TO_TASK[consolidated]
-    if new_status == "done":
-        t["status"] = "done"
-        t["completed"] = TODAY
-        release_task_slot(t)
-    else:
-        t["status"] = new_status
-        if new_status in ("blocked", "todo"):
-            release_task_slot(t)  # free slot when ball is with author / awaiting re-review
+    consolidated = settle_review_task(t)
     t["updated"] = TODAY
     append_note(t, f"review-update: {args.status}" + (f" on #{args.pr}" if args.pr else " on all PRs")
                 + f" (overall: {consolidated})")
@@ -1254,6 +1385,154 @@ def cmd_review_check(args: argparse.Namespace) -> int:
 # approves it, comments, requests changes, or the author re-pushes. This probes
 # every open review PR through `gh` (pure REST, no model/tokens), maps the live
 # GitHub state to the per-PR review_status, and re-derives each task's status.
+# ----------------------------------------------------------------------------
+# Updates since the review
+# ----------------------------------------------------------------------------
+# What happened on a PR after it was last reviewed here: new commits (the head
+# moved), reviews and comments by other people, comments by the author. Read as
+# metadata only (who and when) and kept on the PR entry as ``updates``;
+# registering a new report of the PR clears it.
+
+REVIEW_UPDATE_KINDS = ("code", "others", "author")
+_REVIEW_STATE_TEXT = {"APPROVED": "approved", "CHANGES_REQUESTED": "requested changes",
+                      "COMMENTED": "commented", "DISMISSED": "had a review dismissed"}
+
+
+def _when(stamp) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def review_baseline(t: dict, p: dict) -> tuple[str, str]:
+    """(time, head SHA) of the latest review of PR ``p``; ('', '') when never reviewed.
+
+    The last registered report that covers the PR, else the review last posted
+    from the portal.
+    """
+    at, head = "", ""
+    for draft in sorted(t.get("review_drafts") or [], key=lambda d: d.get("updated_at") or ""):
+        for entry in draft.get("heads") or []:
+            if entry.get("pr_url") == p.get("pr_url") and draft.get("updated_at"):
+                at, head = draft["updated_at"], entry.get("head_sha") or ""
+    mine = p.get("my_review") or {}
+    if not at and mine.get("at"):
+        at, head = mine["at"], mine.get("head_sha") or ""
+    return at, head
+
+
+def _fetch_pr_discussion(owner: str, repo: str, num: int) -> dict:
+    """Who reviewed or commented and when; never a body or a diff hunk."""
+    return rtl_pr_guard.discussion_times(owner, repo, num)
+
+
+def pr_updates(since: str, reviewed_head: str, me: str, seen: dict) -> dict:
+    """The ``updates`` record of a PR that was reviewed at ``since`` / ``reviewed_head``.
+
+    ``seen`` is ``rtl_pr_guard.discussion_times``. Bots and my own reviews and
+    comments do not count; a reply by the author in a review thread does.
+    """
+    start, author = _when(since), seen.get("author") or ""
+
+    def later(item: dict) -> bool:
+        at = _when(item.get("at"))
+        return bool(at and start and at > start and not item.get("bot")
+                    and item.get("login") and item["login"] != me)
+
+    reviews = [r for r in seen.get("reviews") or [] if later(r)]
+    comments = [c for c in seen.get("comments") or [] if later(c)]
+    head = seen.get("head") or ""
+    return {
+        "since": since, "head": head,
+        "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "code": bool(reviewed_head and head and head != reviewed_head),
+        "reviews": [{"by": r["login"], "state": r.get("state") or "", "at": r["at"]}
+                    for r in reviews if r["login"] != author][-20:],
+        "comments": sum(1 for c in comments if c["login"] != author),
+        "author": sum(1 for x in reviews + comments if x["login"] == author),
+        "latest": max((x["at"] for x in reviews + comments), key=_when, default=""),
+    }
+
+
+def update_kinds(updates: dict | None) -> list[str]:
+    """Which of REVIEW_UPDATE_KINDS an ``updates`` record holds."""
+    u = updates or {}
+    return [kind for kind, hit in (("code", u.get("code")),
+                                   ("others", u.get("reviews") or u.get("comments")),
+                                   ("author", u.get("author"))) if hit]
+
+
+def updates_text(updates: dict | None) -> str:
+    u, parts = updates or {}, []
+    if u.get("code"):
+        parts.append("new commits")
+    if u.get("reviews"):
+        parts.append(", ".join(dict.fromkeys(
+            f"{r['by']} {_REVIEW_STATE_TEXT.get(r['state'], 'reviewed')}" for r in u["reviews"])))
+    if u.get("comments"):
+        parts.append(f"{u['comments']} comment(s) by others")
+    if u.get("author"):
+        parts.append(f"{u['author']} author comment(s)")
+    return " · ".join(parts)
+
+
+def review_updates(t: dict) -> dict:
+    """What changed on a review's open PRs since each was reviewed, as of the last scan.
+
+    ``{"kinds", "latest", "text"}``: the REVIEW_UPDATE_KINDS seen, the time of
+    the newest review or comment and one line per changed PR. A record taken
+    against an earlier review of the PR is ignored.
+    """
+    kinds, latest, lines = [], "", []
+    for p in pr_entries(t):
+        u = p.get("updates") or {}
+        if pr_resolved(p) or u.get("since") != review_baseline(t, p)[0]:
+            continue
+        hit = update_kinds(u)
+        if hit:
+            kinds += [kind for kind in hit if kind not in kinds]
+            latest = max(latest, u.get("latest") or "")
+            lines.append(f"{p.get('repo')}#{p.get('pr_number')}: {updates_text(u)}")
+    return {"kinds": kinds, "latest": latest, "text": "; ".join(lines)}
+
+
+def _probe_updates(t: dict, p: dict, me: str | None) -> dict | None:
+    """Fresh ``updates`` of PR ``p``; None when it was never reviewed or cannot be read."""
+    since, reviewed = review_baseline(t, p)
+    if not since or not me:
+        return None
+    try:
+        seen = _fetch_pr_discussion(p["owner"], p["repo"], int(p["pr_number"]))
+    except Exception:                                            # noqa: BLE001
+        return None
+    return pr_updates(since, reviewed, me, seen)
+
+
+def refresh_review_updates(ident: str) -> dict:
+    """Re-read what changed on the open PRs of review ``ident`` since their review.
+
+    GitHub metadata only. Returns ``review_updates`` of the stored result.
+    """
+    task = next((t for t in load()["tasks"] if t["id"] == ident), None)
+    if task is None or task.get("category") != "code-review":
+        raise ValueError("unknown review task")
+    open_prs = [p for p in pr_entries(task) if p.get("pr_url") and not pr_resolved(p)]
+    me = gh_me() if any(review_baseline(task, p)[0] for p in open_prs) else None
+    fresh = {p["pr_url"]: _probe_updates(task, p, me) for p in open_prs}
+    with task_store.transaction() as data:
+        task = find_task(data, ident)
+        if task is None:
+            raise ValueError("unknown review task")
+        for p in pr_entries(task):
+            found = fresh.get(p.get("pr_url"))
+            if found is not None and found["since"] == review_baseline(task, p)[0]:
+                p["updates"] = found
+        result = review_updates(task)
+    return result
+
+
 def _fetch_pr_review_state(owner: str, repo: str, num: int) -> tuple[dict, list]:
     """Fetch review decisions and state without review bodies or diff hunks."""
     return rtl_pr_guard.review_state(owner, repo, num)
@@ -1345,6 +1624,8 @@ def portal_review_scan(progress=None, task_ids=None) -> dict:
     completed: list[str] = []
     removed: list[str] = []
     errors: list[str] = []
+    updated: list[str] = []
+    me: str | None = None
     touched: set[str] = set()
     for t, p in pairs:
         scanned += 1
@@ -1360,6 +1641,17 @@ def portal_review_scan(progress=None, task_ids=None) -> dict:
             if progress:
                 progress(scanned, total, t["id"], label, "error", msg)
             continue
+        if not pr.get("merged") and pr.get("state") != "closed" and review_baseline(t, p)[0]:
+            me = (gh_me() or "") if me is None else me
+            fresh = _probe_updates(t, p, me)
+            if fresh is not None:
+                before = p.get("updates") or {}
+                if update_kinds(fresh) and (update_kinds(fresh), fresh["latest"]) != (
+                        update_kinds(before), before.get("latest")):
+                    updated.append(f"{t['id']} {label}: {updates_text(fresh)}")
+                    if progress:
+                        progress(scanned, total, t["id"], label, "updated", updates_text(fresh))
+                p["updates"] = fresh
         old = p.get("review_status")
         new, detail = _derive_pr_review_status(p, pr, reviews)
         if new == "merged":
@@ -1409,7 +1701,7 @@ def portal_review_scan(progress=None, task_ids=None) -> dict:
         elif new_status in ("blocked", "todo"):
             release_task_slot(t)
     save(d)
-    return {"scanned": scanned, "changed": changed, "removed": removed,
+    return {"scanned": scanned, "changed": changed, "removed": removed, "updated": updated,
             "completed": completed, "cancelled": cancelled, "errors": errors}
 
 
@@ -1559,10 +1851,10 @@ def cmd_review_msg(args: argparse.Namespace) -> int:
 SCAN_EXCLUDE_REPOS = {"ip.infra.sw.manifests"}
 # Jira-key prefixes (families) to drop from the scan, e.g. SDK noise.
 SCAN_EXCLUDE_JIRA_PREFIXES = ("MODINFSDKSW",)
-# Allowlist files (maintained by the review-mgr skill).
-REVIEW_MGR_REFS = Path(os.path.expanduser("~/.copilot/skills/review-mgr/references"))
-HSI_REPOS_FILE = REVIEW_MGR_REFS / "hsi-repos.txt"
-FW_REPOS_FILE = REVIEW_MGR_REFS / "fw-repos.txt"
+# Allowlist files (owner/repo per line), kept beside this file.
+REPO_LISTS = Path(__file__).resolve().parent / "references"
+HSI_REPOS_FILE = REPO_LISTS / "hsi-repos.txt"
+FW_REPOS_FILE = REPO_LISTS / "fw-repos.txt"
 
 
 def jira_key_from_title(title: str | None) -> str | None:
@@ -1602,11 +1894,283 @@ def tracked_pr_index(d: dict) -> dict[tuple[str, str, int], str]:
     return idx
 
 
+# ----------------------------------------------------------------------------
+# Automatic feature reviews (driven by the Team Portal's HSI review automation)
+# ----------------------------------------------------------------------------
+
+AUTO_REVIEW_STATES = ("queued", "running", "done", "failed", "skipped")
+AUTO_REVIEW_LOG = 50
+
+
+def _stamp() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _feature_pr_entry(pr: dict) -> dict:
+    owner, repo, number = parse_pr_url(pr.get("pr_url") or "")
+    return {"pr_url": f"https://github.com/{owner}/{repo}/pull/{number}",
+            "owner": owner, "repo": repo, "pr_number": number,
+            "author": pr.get("author"), "branch": pr.get("branch"),
+            "files_changed": pr.get("files_changed"), "additions": pr.get("additions"),
+            "deletions": pr.get("deletions"), "review_status": "pending",
+            "submitted_at": None, "merged": False, "closed": False}
+
+
+def ensure_feature_review(prs: list[dict], title: str | None = None, jira: str | None = None,
+                          related: list[dict] | None = None, source: str = "auto-hsi") -> dict:
+    """Track the open PRs of one feature delivery as ONE review, from metadata the
+    caller already holds (no GitHub call).
+
+    The open review that already tracks the first of ``prs`` it finds is reused
+    and gains the PRs nobody tracks yet; otherwise a review is created. A PR
+    stays where it is tracked, a second unresolved PR of a repo is never added
+    (one PR per repo per review), and a review the user closed is left closed.
+    Returns ``{"task_id", "created", "added", "closed", "prs"}`` where ``prs``
+    are the URLs the review tracks out of the given ones.
+    """
+    entries = [_feature_pr_entry(pr) for pr in prs]
+    if not entries:
+        raise ValueError("a feature review needs at least one PR")
+    repos = [(e["owner"], e["repo"]) for e in entries]
+    if len(set(repos)) != len(repos):
+        raise ValueError("a feature review takes one PR per repo")
+    titles = [pr.get("title") for pr in prs if pr.get("title")]
+    with task_store.transaction() as d:
+        index = tracked_pr_index(d)
+        owners = [index.get((e["owner"], e["repo"], e["pr_number"])) for e in entries]
+        tracking = [find_task(d, tid) for tid in dict.fromkeys(filter(None, owners))]
+        task = next((t for t in tracking if t.get("status") not in ("done", "cancelled")), None)
+        if task is None and tracking:
+            return {"task_id": tracking[0]["id"], "created": False, "added": [], "closed": True,
+                    "prs": []}
+        created = task is None
+        if created:
+            first = titles[0] if titles else ", ".join(f"{e['repo']}#{e['pr_number']}" for e in entries)
+            files = sum(e["files_changed"] or 0 for e in entries)
+            lines = sum((e["additions"] or 0) + (e["deletions"] or 0) for e in entries)
+            complexity, cost = estimate_review_complexity(files, lines)
+            task = {"id": f"T-{d['next_id']:03d}",
+                    "title": title or "Review: " + (first if len(first) <= 50 else first[:47] + "..."),
+                    "description": " | ".join(titles[:2]), "category": "code-review",
+                    "priority": "medium", "status": "todo", "complexity": complexity,
+                    "cost_hours": cost,
+                    "context": entries[0]["pr_url"] if len(entries) == 1 else "multi-PR review",
+                    "jira": jira or next(filter(None, map(jira_key_from_title, titles)), None),
+                    "created": TODAY, "updated": TODAY, "completed": None,
+                    "notes": [f"{NOW}: tracked by the automatic HSI review ({len(entries)} PR(s))"],
+                    "reviews": [], "source": source}
+            d["tasks"].append(task)
+            d["next_id"] += 1
+        added = []
+        for entry, owner in zip(entries, owners):
+            if owner:
+                continue
+            if any(p.get("owner") == entry["owner"] and p.get("repo") == entry["repo"]
+                   and not pr_resolved(p) for p in pr_entries(task)):
+                continue
+            task.setdefault("reviews", []).append(entry)
+            added.append(entry["pr_url"])
+        if added and not created:
+            append_note(task, "automatic HSI review: added " + ", ".join(
+                f"{parse_pr_url(u)[1]}#{parse_pr_url(u)[2]}" for u in added))
+        if related is not None:
+            task["related_prs"] = [
+                {k: r.get(k) for k in ("pr_url", "repo", "pr_number", "title", "author", "kind",
+                                       "reason")} for r in related]
+        if added or related is not None:
+            task["updated"] = TODAY
+        tracked = {p.get("pr_url") for p in pr_entries(task)}
+        return {"task_id": task["id"], "created": created, "added": added, "closed": False,
+                "prs": [e["pr_url"] for e in entries if e["pr_url"] in tracked]}
+
+
+def set_auto_review(ident: str, state: str, detail: str = "", heads: dict | None = None,
+                    run: str | None = None, slot: str | None = None,
+                    started: bool = False) -> dict:
+    """Record where the automatic review of a review task stands.
+
+    ``heads`` (PR URL -> head SHA the pass covers) restarts the attempt count
+    when it differs from the recorded one; ``started`` counts an attempt and
+    logs its time (the portal's per-day limit reads the log).
+    """
+    if state not in AUTO_REVIEW_STATES:
+        raise ValueError(f"auto-review state must be one of {', '.join(AUTO_REVIEW_STATES)}")
+    with task_store.transaction() as d:
+        task = find_task(d, ident)
+        if task is None or task.get("category") != "code-review":
+            raise LookupError(f"{ident} is not a review task")
+        auto = dict(task.get("auto_review") or {})
+        if heads is not None:
+            if heads != auto.get("heads"):
+                auto["attempts"] = 0
+            auto["heads"] = dict(heads)
+        if started:
+            auto["attempts"] = int(auto.get("attempts") or 0) + 1
+            auto["log"] = ((auto.get("log") or []) + [_stamp()])[-AUTO_REVIEW_LOG:]
+        if run is not None:
+            auto["run"] = run
+        if slot is not None:
+            auto["slot"] = slot
+        auto.update(state=state, detail=(detail or "")[:600], at=_stamp())
+        task["auto_review"] = auto
+        task["updated"] = TODAY
+        return dict(auto)
+
+
+def auto_review_starts(day: str | None = None) -> int:
+    """Automatic review runs started on ``day`` (ISO date, default today), all reviews."""
+    day = day or date.today().isoformat()
+    return sum(1 for t in load()["tasks"]
+               for at in (t.get("auto_review") or {}).get("log") or [] if str(at).startswith(day))
+
+
+# Feedback the user gives on a review report. It waits on the review until a
+# review pass that was shown it registers a new report; the portal starts that
+# pass and tells pr-review to fold reusable lessons into its memoir.
+REVIEW_FEEDBACK_MAX = 4000
+REVIEW_FEEDBACK_KEEP = 40
+
+
+def pending_review_feedback(task: dict) -> list[dict]:
+    """Feedback on the review's reports that no review pass has applied yet, oldest first."""
+    return [dict(item) for item in task.get("review_feedback") or []
+            if item.get("state") == "pending"]
+
+
+def add_review_feedback(ident: str, text: str, draft_id: str = "") -> dict:
+    """Record feedback on a registered report of an open review (the latest by default)."""
+    text = "\n".join(line.rstrip() for line in str(text or "").strip().splitlines())
+    if not text:
+        raise ValueError("feedback is empty")
+    if len(text) > REVIEW_FEEDBACK_MAX:
+        raise ValueError(f"feedback is limited to {REVIEW_FEEDBACK_MAX} characters")
+    with task_store.transaction() as data:
+        task = find_task(data, ident)
+        if task is None or task.get("category") != "code-review":
+            raise LookupError(f"{ident} is not a review task")
+        if task.get("status") in ("done", "cancelled"):
+            raise ValueError("the review is closed")
+        drafts = sorted(task.get("review_drafts") or [], key=lambda d: d.get("updated_at") or "")
+        if not drafts:
+            raise ValueError("the review has no report to give feedback on yet")
+        if draft_id and all(d["id"] != draft_id for d in drafts):
+            raise ValueError("unknown review draft")
+        item = {"id": uuid.uuid4().hex, "at": _stamp(), "text": text,
+                "draft_id": draft_id or drafts[-1]["id"], "state": "pending"}
+        items = task.setdefault("review_feedback", [])
+        items.append(item)
+        # Applied feedback is history: keep the recent part, never drop what still waits.
+        extra = len(items) - REVIEW_FEEDBACK_KEEP
+        for old in [i for i in items if i.get("state") != "pending"][:max(extra, 0)]:
+            items.remove(old)
+        task["updated"] = TODAY
+        return dict(item)
+
+
+def drop_review_feedback(ident: str, feedback_id: str) -> dict:
+    """Withdraw feedback that no review pass has applied yet."""
+    with task_store.transaction() as data:
+        task = find_task(data, ident)
+        if task is None or task.get("category") != "code-review":
+            raise LookupError(f"{ident} is not a review task")
+        items = task.get("review_feedback") or []
+        item = next((i for i in items if i.get("id") == feedback_id), None)
+        if item is None:
+            raise ValueError("unknown feedback")
+        if item.get("state") != "pending":
+            raise ValueError("this feedback was already applied")
+        items.remove(item)
+        task["updated"] = TODAY
+        return dict(item)
+
+
+def settle_review_feedback(ident: str, feedback_ids: list[str], draft_id: str,
+                           lessons: list[str] | None = None) -> list[dict]:
+    """Mark feedback as applied by the report ``draft_id``; ``lessons`` is what the pass taught."""
+    wanted = set(feedback_ids or [])
+    taught = [" ".join(str(lesson).split())[:200] for lesson in lessons or []][:20]
+    with task_store.transaction() as data:
+        task = find_task(data, ident)
+        if task is None or task.get("category") != "code-review":
+            raise LookupError(f"{ident} is not a review task")
+        if all(d["id"] != draft_id for d in task.get("review_drafts") or []):
+            raise ValueError("unknown review draft")
+        settled = [item for item in task.get("review_feedback") or []
+                   if item.get("id") in wanted and item.get("state") == "pending"]
+        for item in settled:
+            item.update(state="applied", applied_at=_stamp(), applied_draft=draft_id,
+                        lessons=list(taught))
+        if settled:
+            append_note(task, f"review feedback applied ({len(settled)}): revised report registered"
+                        + ("; taught the reviewer: " + "; ".join(taught) if taught
+                           else "; no reusable lesson recorded"))
+            task["updated"] = TODAY
+        return [dict(item) for item in settled]
+
+
+# ---- review passes ----
+# Every registered report of a review is one pass over the feature: the first
+# review, a re-review (new commits, or what was said on the PRs since) or a
+# revision of the report with the user's feedback. Derived here, never stored;
+# only the reason the pass was started for is kept on the report.
+REVIEW_PASS_REASON_MAX = 200
+
+
+def note_review_pass(ident: str, draft_id: str, reason: str) -> dict:
+    """Keep why the pass behind the report ``draft_id`` was started (a short phrase)."""
+    reason = " ".join(str(reason or "").split())[:REVIEW_PASS_REASON_MAX]
+    with task_store.transaction() as data:
+        task = find_task(data, ident)
+        if task is None or task.get("category") != "code-review":
+            raise LookupError(f"{ident} is not a review task")
+        draft = next((d for d in task.get("review_drafts") or [] if d["id"] == draft_id), None)
+        if draft is None:
+            raise ValueError("unknown review draft")
+        if reason:
+            draft["reason"] = reason
+        else:
+            draft.pop("reason", None)
+        return dict(draft)
+
+
+def review_passes(task: dict) -> list[dict]:
+    """The passes of a review, oldest first: one per registered report.
+
+    Each is ``{id, n, of, kind, why, moved, feedback}``: ``kind`` is ``review``
+    (the first), ``re-review`` or ``revision`` (the same heads, revised with the
+    user's feedback); ``moved`` names the PRs whose head differs from the one
+    last reviewed; ``feedback`` counts the feedback notes the pass applied.
+    """
+    drafts = sorted(task.get("review_drafts") or [], key=lambda d: d.get("created_at") or "")
+    applied: dict[str, int] = {}
+    for item in task.get("review_feedback") or []:
+        if item.get("state") == "applied":
+            applied[item.get("applied_draft")] = applied.get(item.get("applied_draft"), 0) + 1
+    passes, reviewed = [], {}
+    for n, draft in enumerate(drafts, 1):
+        heads = {h.get("pr_url"): h for h in draft.get("heads") or []}
+        moved = [f"{h.get('repo') or '?'}#{h.get('pr_number')}" for url, h in heads.items()
+                 if n > 1 and reviewed.get(url) != h.get("head_sha")]
+        notes = applied.get(draft["id"], 0)
+        if n == 1:
+            kind, why = "review", "first review"
+        else:
+            kind = "revision" if notes and not moved else "re-review"
+            parts = ([f"new commits in {', '.join(moved)}"] if moved else []) \
+                + (["your feedback"] if notes else []) \
+                + ([draft["reason"]] if draft.get("reason") else [])
+            why = "; ".join(parts) or "no new commits"
+        passes.append({"id": draft["id"], "n": n, "of": len(drafts), "kind": kind, "why": why,
+                       "moved": moved, "feedback": notes})
+        reviewed.update({url: h.get("head_sha") for url, h in heads.items()})
+    return passes
+
+
 def cmd_scan_reviews(args: argparse.Namespace) -> int:
     """Discover open PRs that request the user's review and emit a candidate list.
 
     Mechanical only: queries GitHub, filters noise, dedups against the store,
-    and groups by Jira key. The review-mgr skill drives the checkbox selection
+    and groups by Jira key. The caller drives the checkbox selection
     and calls add-review on the chosen entries.
     """
     me = gh_me()
@@ -1818,7 +2382,7 @@ def _scan_one_pr(me: str, owner: str, repo: str, num: int, submitted_at: str) ->
 def cmd_blocked_scan(args: argparse.Namespace) -> int:
     """For every blocked code-review task, check GitHub for author activity.
 
-    Compact output (~1–3 KB) that the review-mgr skill consumes instead of
+    Compact output (~1–3 KB) for a caller to consume instead of
     fetching PRs one-by-one. Optional --update auto-transitions PRs with new
     commits since submission to `waiting-for-re-review`.
     """
@@ -2189,16 +2753,10 @@ def apply_task_edit(ident: str, payload: dict) -> tuple[bool, str]:
             if new in ("commented", "changes-requested", "approved"):
                 p["submitted_at"] = TODAY
         # Derive the task status from the consolidated review status of all PRs.
-        consolidated = consolidate_review_status(prs)
-        new_task_status = REVIEW_CONSOLIDATED_TO_TASK[consolidated]
-        if new_task_status != t.get("status"):
-            changes.append(f"status {t.get('status')} → {new_task_status}")
-        t["status"] = new_task_status
-        if new_task_status == "done":
-            t["completed"] = TODAY
-            release_task_slot(t)
-        elif new_task_status in ("blocked", "todo"):
-            release_task_slot(t)  # ball with author / awaiting re-review
+        old_task_status = t.get("status")
+        consolidated = settle_review_task(t)
+        if t["status"] != old_task_status:
+            changes.append(f"status {old_task_status} → {t['status']}")
         changes.append(f"review-status → {new} (overall: {consolidated})")
 
     note = (payload.get("add_note") or "").strip()

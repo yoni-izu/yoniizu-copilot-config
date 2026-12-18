@@ -201,5 +201,141 @@ class ReviewDraftTests(unittest.TestCase):
         self.assertIn("draft not attached", error.getvalue())
 
 
+
+class ReviewFindingsTests(unittest.TestCase):
+    """The findings file beside a report, and the record of what was posted from it."""
+
+    setUp = ReviewDraftTests.setUp
+    attach = ReviewDraftTests.attach
+
+    def findings(self, prs=None, **top):
+        import json
+        prs = prs if prs is not None else [
+            {"pr_url": self.url, "head_sha": self.sha, "verdict": "request-changes",
+             "impact": {"score": 4, "reason": "Shared init path."},
+             "findings": [{"id": "F1", "severity": "blocker", "body": "x"},
+                          {"id": "F2", "severity": "nit", "body": "y"}]}]
+        path = self.drafts / "first.findings.json"
+        path.write_text(json.dumps(dict({"schema": 1, "prs": prs}, **top)), encoding="utf-8")
+        return path
+
+    def release(self):
+        mock = patch.object(tm, "release_task_slot")
+        self.addCleanup(mock.stop)
+        return mock.start()
+
+    def test_findings_beside_the_report_are_summarized_on_the_attachment(self):
+        self.assertNotIn("findings", self.attach())
+        path = self.findings()
+        draft = self.attach()
+        self.assertEqual(draft["findings"]["file"], "first.findings.json")
+        self.assertEqual(draft["findings"]["counts"],
+                         {"blocker": 1, "suggestion": 0, "nit": 1, "question": 0, "praise": 0})
+        self.assertEqual(draft["findings"]["verdicts"], {self.url: "request-changes"})
+        self.assertEqual(draft["findings"]["impact"],
+                         {self.url: {"score": 4, "reason": "Shared init path."}})
+        self.assertEqual(tm.review_findings_path("T-001", draft["id"]), path)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            tm.review_findings_path("T-001", draft["id"])
+        self.assertNotIn("findings", self.attach())
+        with self.assertRaisesRegex(ValueError, "viewed but not posted"):
+            tm.review_findings_path("T-001", draft["id"])
+
+    def test_findings_must_cover_exactly_the_reviewed_prs_and_heads(self):
+        original = copy.deepcopy(tm.load())
+        good = {"pr_url": self.url, "head_sha": self.sha, "verdict": "comment", "findings": [],
+                "impact": {"score": 1, "reason": "Docs only."}}
+        cases = {
+            "other head": [dict(good, head_sha="b" * 40)],
+            "missing pr": [],
+            "extra pr": [good, dict(good, pr_url=self.other)],
+            "listed twice": [good, good],
+            "verdict": [dict(good, verdict="lgtm")],
+            "no impact": [{k: v for k, v in good.items() if k != "impact"}],
+            "impact score": [dict(good, impact={"score": 0, "reason": "x"})],
+            "severity": [dict(good, findings=[{"id": "F", "severity": "major", "body": "x"}])],
+            "not objects": ["text"],
+        }
+        for name, prs in cases.items():
+            with self.subTest(name):
+                self.findings(prs)
+                with self.assertRaisesRegex(ValueError, "first.findings.json"):
+                    self.attach()
+                self.assertEqual(tm.load(), original)
+        self.findings(schema=2)
+        with self.assertRaisesRegex(ValueError, "not a valid findings file"):
+            self.attach()
+        (self.drafts / "first.findings.json").write_text("{", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.attach()
+
+    def test_a_findings_link_out_of_the_drafts_directory_is_rejected(self):
+        outside = self.root / "outside.json"
+        outside.write_text("{}")
+        (self.drafts / "first.findings.json").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "inside the private drafts directory"):
+            self.attach()
+
+    def test_posted_reviews_set_my_review_and_move_the_task(self):
+        release = self.release()
+        self.findings()
+        draft = self.attach()
+        result = tm.record_review_post("T-001", draft["id"], [
+            {"pr_url": self.url, "event": "REQUEST_CHANGES", "at": "2026-12-17T10:00:00Z",
+             "review_url": "https://github.com/example/repo/pull/1#pullrequestreview-5",
+             "head_sha": self.sha, "stale": False, "comments": 2}])
+        task = tm.load()["tasks"][0]
+        review, other = task["reviews"]
+        self.assertEqual(review["review_status"], "changes-requested")
+        self.assertEqual(review["my_review"]["event"], "REQUEST_CHANGES")
+        self.assertEqual(review["submitted_at"], tm.TODAY)
+        self.assertEqual((other["review_status"], other.get("my_review")), ("pending", None))
+        self.assertEqual((task["status"], result["overall"]), ("blocked", "waiting-for-author"))
+        release.assert_called_once()
+        self.assertEqual(task["review_drafts"][0]["posts"][0]["comments"], 2)
+        self.assertIn("review posted: request-changes on repo#1", task["notes"][-1])
+        self.assertEqual(task["notes"][0], "keep")
+
+    def test_a_plain_comment_keeps_a_recorded_verdict(self):
+        self.release()
+        draft = self.attach()
+        for event, expected in (("APPROVE", "approved"), ("COMMENT", "approved"),
+                                ("REQUEST_CHANGES", "changes-requested"),
+                                ("COMMENT", "changes-requested")):
+            tm.record_review_post("T-001", draft["id"], [{"pr_url": self.url, "event": event}])
+            review = tm.load()["tasks"][0]["reviews"][0]
+            self.assertEqual((review["review_status"], review["my_review"]["event"]),
+                             (expected, event))
+        self.assertEqual(len(tm.load()["tasks"][0]["review_drafts"][0]["posts"]), 4)
+
+    def test_a_merged_pr_stays_merged(self):
+        self.release()
+        draft = self.attach()
+        with tm.task_store.transaction() as data:
+            data["tasks"][0]["reviews"][0].update(review_status="merged", merged=True)
+        tm.record_review_post("T-001", draft["id"], [{"pr_url": self.url, "event": "COMMENT"}])
+        self.assertEqual(tm.load()["tasks"][0]["reviews"][0]["review_status"], "merged")
+
+    def test_an_invalid_post_record_changes_nothing(self):
+        release = self.release()
+        draft = self.attach()
+        original = copy.deepcopy(tm.load())
+        cases = [
+            ("T-001", "0" * 32, [{"pr_url": self.url, "event": "COMMENT"}]),
+            ("T-002", draft["id"], [{"pr_url": self.url, "event": "COMMENT"}]),
+            ("T-001", draft["id"], []),
+            ("T-001", draft["id"], [{"pr_url": self.url, "event": "DISMISS"}]),
+            ("T-001", draft["id"], [{"pr_url": self.url, "event": "COMMENT"},
+                                    {"pr_url": "https://github.com/example/wrong/pull/1",
+                                     "event": "COMMENT"}]),
+        ]
+        for args in cases:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                tm.record_review_post(*args)
+            self.assertEqual(tm.load(), original)
+        release.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
