@@ -325,7 +325,7 @@ def probe(pr: dict) -> dict:
                url=f"https://github.com/{slug}/pull/{pr['number']}", error=None)
     ok, raw = _gh(["pr", "view", str(pr["number"]), "--repo", slug, "--json",
                    "state,mergeable,mergeStateStatus,reviewDecision,isDraft,"
-                   "updatedAt,title,url"])
+                   "createdAt,updatedAt,title,url"])
     if not ok:
         out["error"] = raw.splitlines()[0][:160] if raw else "gh failed"
         return out
@@ -341,6 +341,7 @@ def probe(pr: dict) -> dict:
     out.update(review=v.get("reviewDecision") or None,
                merge_state=v.get("mergeStateStatus"), mergeable=v.get("mergeable"),
                draft=bool(v.get("isDraft")), updated=(v.get("updatedAt") or "")[:10],
+               created=(v.get("createdAt") or "")[:10] or pr.get("created", ""),
                url=v.get("url") or out["url"], title=v.get("title") or pr["title"])
     if state == "MERGED":
         out["status"] = "merged"

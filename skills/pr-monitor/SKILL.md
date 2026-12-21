@@ -369,7 +369,8 @@ a call per PR would have tripled the scan. The same query returns `autoMergeRequ
 armed with auto-merge shows `auto-merge` in the portal's Gate column. If the GraphQL call fails
 the scan carries on without queue information rather than aborting.
 
-The richer probe output (per-PR check counts, review decision, merge state, URL, and
+The richer probe output (per-PR check counts, review decision, merge state, URL, the UTC days
+the PR was opened and last updated on GitHub as `created` / `updated`, and
 `failed_runs` — up to four GitHub Actions run URLs of the failing checks, job suffix stripped) is cached at
 the PR owner's `~/tasks/prs.db` for the portal. Owner mutations preserve applicable
 probe details transactionally; the old JSON cache is only a migration input.

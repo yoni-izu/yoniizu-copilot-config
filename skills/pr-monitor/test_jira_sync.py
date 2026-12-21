@@ -252,6 +252,25 @@ class JiraSyncTests(unittest.TestCase):
             result = pm.probe(pr)
         self.assertIn("unknown", result["error"])
 
+    def test_probe_keeps_the_dates_the_pr_was_opened_and_last_updated(self):
+        pr = self.feature()["prs"][0]
+        seen = []
+
+        def gh(args):
+            seen.append(args)
+            if args[1] == "checks":
+                return True, "[]"
+            return True, json.dumps({"state": "OPEN", "createdAt": "2026-11-02T23:10:00Z",
+                                     "updatedAt": "2026-12-01T08:00:00Z"})
+        with patch.object(pm, "_gh", side_effect=gh):
+            result = pm.probe(pr)
+            self.assertIn("createdAt", seen[0][-1])
+            self.assertEqual((result["created"], result["updated"]), ("2026-11-02", "2026-12-01"))
+            # An answer without the open date keeps the one already observed.
+            with patch.object(pm, "_gh", side_effect=lambda args: (
+                    True, "[]" if args[1] == "checks" else '{"state": "MERGED"}')):
+                self.assertEqual(pm.probe(result)["created"], "2026-11-02")
+
     def test_no_jira_sync_refreshes_github_only_and_skips_archived_retries(self):
         self.confirm()
         with patch.object(jira_sync, "JiraClient", side_effect=AssertionError("jira disabled")), \
