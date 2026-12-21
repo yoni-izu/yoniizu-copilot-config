@@ -2,14 +2,54 @@
 
 ## 1) 1:1 workflow
 
-1. Resolve member by stable key.
-2. Read prior finalized session(s), active assignments, and running entries from DB.
-3. Build prep draft (private + shared projection).
-4. During live capture, append tagged entries (notes, decisions, feedback, actions, roadblocks).
-5. Finalize into:
-   - private archive record
-   - shared summary projection
-6. Optional: export approved shared summary to Confluence.
+The 1:1 is a notepad plus one Open Loops list per member
+([data contract](data-contract.md#11-notepad-and-open-loops)). Nothing is
+recorded or transcribed; paper notes are typed or pasted into the same notepad
+afterwards and follow the same flow.
+
+1. **Prep**: read the member's open loops (theirs, mine, blockers, age in
+   meetings) and the last recap. Nothing to fill in. The portal can also show
+   the member's prep text (read from their Confluence page with GET only, on the
+   lead's click, or pasted) and an AI prep digest; both are portal-side derived
+   text, see [portal contracts](../../../team-portal/references/portal-contracts.md).
+   `one-on-one-prep-ref {id, prep_ref}` records on the draft which prep text the
+   lead had (`confluence:<page id>@<version>` or `pasted`).
+2. **Start** (`one-on-one-start {member_key, meeting_date?}`): creates the draft,
+   or resumes the member's existing draft; there is one draft per member.
+3. **Live**: type into the notepad; it is saved with
+   `one-on-one-notes {id, notes, base, force?, meeting_date?}` (`base` is the
+   hash of the text the edit started from; a mismatch is a stale revision).
+   Optional line markers: `>` action for them, `*` action for me, `!` blocker,
+   `=` decision, `?` raise next time, `(p)` private. Carried loops are marked
+   with `one-on-one-mark {id, loop_id, mark: done|open|dropped, note?}`.
+4. **Wrap-up**: the non-private marked lines are the read-back list.
+5. **Finish**: `one-on-one-propose {id, loops?, discussed?, marks?}` returns the
+   proposals parsed from the markers and a recap draft (`discussed` lines and
+   the loops closed by `marks` are included in the draft; `discussed` lines
+   that repeat a private line are withheld and counted); the lead edits and
+   accepts, then `one-on-one-finish {id, loops, recap, base, marks?}` opens the
+   loops, applies the accepted `marks` (`{loop_id, mark: done|open|dropped,
+   note?}`), carries the still-open ones and stores the recap. A recap
+   containing a private line is rejected. The recap is copy-ready text for Teams
+   (`one-on-one-recap-copied {id}` records the copy); nothing is posted anywhere.
+   **AI pass (optional, portal)**: on Finish the portal may ask a model without
+   any tools for more loops, loop updates and recap lines. Its answer is never
+   used as is: `check_ai_result` drops every item that cites no existing note
+   line, makes a loop that cites or repeats a private line private, withholds
+   such recap lines and flags such loop updates, and offers a Jira key that is
+   not literally in the notes only as a suggestion. Everything is a proposal
+   until the lead saves; without the AI the marked lines alone are proposed.
+6. **Afterwards**: `one-on-one-reopen {id}` turns a finished 1:1 back into the
+   draft; `one-on-one-discard {id}` removes a draft that opened no loops.
+   Between meetings, `loop-add {member_key, text, kind, owner?, due?, jira_key?,
+   private?, note?}` and `loop-set {id, revision, …fields, status?, note?}`
+   maintain the list.
+
+All of these are private portal mutations (`POST /api/team`). Jira keys on loops
+are references only; Jira is never written.
+
+The old log is converted once with `team.py loops-migrate` (preview) and
+`team.py loops-migrate --apply`, with a backup first and the portal stopped.
 
 ## 2) Assignment workflow
 

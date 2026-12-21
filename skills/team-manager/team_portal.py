@@ -227,6 +227,8 @@ class TeamPortalMixin:
                     )
         if audience == "private":
             row["revision"] = revision
+            # The notepad text is served on demand by one-on-one-get.
+            row.pop("notes_raw", None)
             row["history"] = [
                 {"revision": r["revision"], "recorded_at": r["recorded_at"],
                  "snapshot": json.loads(r["snapshot_json"])}
@@ -747,7 +749,11 @@ class TeamPortalMixin:
                 scopes = ["total", "quarter", "last-sprint", "current-sprint"]
                 scopes += [m["milestone_id"] for m in calendar["milestones"]]
                 result["metrics"][key] = {scope: self.metrics(key, scope, when) for scope in scopes}
-            for row in conn.execute("SELECT meeting_id FROM meetings ORDER BY meeting_date DESC,meeting_id"):
+            # Notepad 1:1s have no entries; they are served under "one_on_one".
+            for row in conn.execute(
+                "SELECT meeting_id FROM meetings WHERE source_kind!='notepad' "
+                "ORDER BY meeting_date DESC,meeting_id"
+            ):
                 projected = self._meeting_projection(conn, row[0], audience)
                 if projected is not None:
                     result["meetings"].append(projected)
@@ -757,6 +763,7 @@ class TeamPortalMixin:
                     result["assignments"].append(projected)
             if audience == "private":
                 result["feedback"] = self.list_entities("feedback", None)
+            result["one_on_one"] = self.one_on_one_payload(conn, audience, when)
         import team_onboarding
         result["onboarding"] = {}
         for member in result["members"]:
@@ -1353,6 +1360,11 @@ class TeamPortalMixin:
             return self._bulk_set(data)
         if action == "meeting-prepare":
             return {"ok": True, "action": action, "entity": self._prepare_meeting(data)}
+        if action.startswith(("one-on-one-", "loop-")):
+            done = self.loops_mutate(action, data)
+            if done is None:
+                raise ValueError(f"unsupported team mutation: {action}")
+            return done
         if action == "onboarding-preview":
             import team_onboarding
             return {"ok": True, "action": action, "entity": team_onboarding.preview(self, data)}

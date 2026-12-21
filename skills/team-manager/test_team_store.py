@@ -178,7 +178,7 @@ class TeamStoreTests(unittest.TestCase):
                 "SELECT value FROM meta WHERE key='team_schema_version'"
             ).fetchone()[0]
         self.assertIn("deleted_at", columns)
-        self.assertEqual(version, "11")
+        self.assertEqual(version, "12")
 
     def test_group_prs_by_single_jira_key(self) -> None:
         grouped = self.store.group_prs_by_jira_title(

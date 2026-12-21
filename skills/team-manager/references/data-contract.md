@@ -63,7 +63,11 @@ With scope: `total`, `quarter`, `last-sprint`, `current-sprint`, plus coverage/f
 
 ## Schema versioning
 
-`meta.team_schema_version` is currently `11`. V11 adds tracked items, item updates,
+`meta.team_schema_version` is currently `12`. V12 adds the 1:1 notepad columns
+`meetings.notes_raw/recap_copied_at/prep_ref` and the `loops` and `loop_events`
+tables (see [1:1 notepad and Open Loops](#11-notepad-and-open-loops)); it is
+additive only, and converting the old log is a separate explicit command, never
+part of the upgrade. V11 adds tracked items, item updates,
 `meeting_entries.item_id/follow_up_from`, and repeat-safe registration of existing
 and imported rows. Existing non-task lifecycle states remain Unspecified unless
 explicitly recorded; existing task statuses and discussion follow-up flags are
@@ -136,6 +140,90 @@ Session saves do not require `state`: omitted state preserves legacy metadata
 does not expose workflow-state or session-visibility controls. Presentation
 session presence is derived only from shared entries, irrespective of the legacy
 session visibility flag; topic visibility controls title disclosure separately.
+
+## 1:1 notepad and Open Loops
+
+A 1:1 is a plain notepad; structure is derived after the meeting. One Open
+Loops list per member is the record between meetings. Code: `team_loops.py`
+(`TeamLoopsMixin` of `TeamStore`).
+
+- **Notepad meeting**: a `meetings` row with `session_type='one_on_one'` and
+  `source_kind='notepad'`. `state='working'` is the draft (at most one per
+  member), `state='finalized'` is done. `notes_raw` holds the full notepad text
+  and is **always private**: it is never part of the portal payload and is
+  served only by the private `one-on-one-get` / `one-on-one-notes` replies.
+  `shared_summary` is the recap (the only text of a notepad meeting a shared
+  audience receives). `recap_copied_at` records the last copy for Teams;
+  `prep_ref` records which prep text the lead had (`confluence:<page id>@<version>`
+  or `pasted`; private, set by `one-on-one-prep-ref` on a draft). The prep text
+  itself is not stored here; the portal keeps it as derived private state.
+- **Markers** (one spec, `MARKERS`, also served to the portal cheat-sheet): a
+  line starting with `>` action for the member, `*` action for the lead, `!`
+  blocker, `=` decision, `?` raise next time; `(p)` marks the line private and
+  may precede a marker. A leading bullet is ignored. A marker counts only when
+  text follows that does not itself start with a marker character. The word tags
+  of the old live grammar (`action:`, `followup:`, `blocker:`, `roadblock:`,
+  `decision:`, `next:`, `private:`) are aliases. Parsing is deterministic code
+  (`parse_notes`), not AI; unmarked lines are plain notes. A Jira key in a
+  marked line becomes the proposal's `jira_key`.
+- **`loops`**: `loop_id`, `member_key`, `text` (max 500), `kind`
+  (`action|blocker|decision|topic`), `owner` (`me|member|NULL`), `status`
+  (`open|done|dropped`), `opened_meeting_id`, `closed_meeting_id`, optional
+  `due` and `jira_key`, `private`, `legacy_item_id` / `legacy_assignment_id`
+  (trace of migrated rows; unique per legacy item), `opened_at`, `closed_at`.
+  Updates are revision-checked.
+- **`loop_events`** (append-only): `loop_id`, `meeting_id`, `event`
+  (`opened|progress|carried|done|dropped|edited|reopened`), `note`, `at`. A
+  loop's age is derived: the number of distinct meetings with a `carried` event.
+  Nothing else is stored about staleness; the threshold is a portal setting.
+- **Finish** (`one-on-one-finish`) writes, in one transaction: the accepted
+  proposals as loops opened in that meeting (a proposal equal in kind and text
+  to a loop already opened there is skipped), a `carried` event for every loop
+  of the member that was open before, the recap and `state='finalized'`.
+  A recap that contains the text of a `(p)` line or of an accepted private
+  proposal is **rejected**; this filter is code, not a convention.
+- **Loop marks at finish**: `one-on-one-finish` also takes `marks`
+  (`{loop_id, mark: done|open|dropped, note?}`, one per loop, note at most 500
+  characters), applied in the same transaction as `one-on-one-mark` would:
+  `done`/`dropped` close the loop in that meeting, `open` records a `progress`
+  note. Event notes are private-only.
+- **AI consolidation is validated, never trusted** (`check_ai_result(raw, notes,
+  open_loops, candidates, taken)`; pure code, no I/O). Input is the model's
+  JSON (`loops`, `updates`, `discussed`, each item citing note `lines`). Output:
+  `loops` (new proposals, `source='ai'`), `enrich` (a due date or Jira
+  suggestion for a line the lead marked; the lead's wording is kept),
+  `updates` (for loops that were open, addressed by the `ref` the model was
+  shown), `discussed` (recap lines) and `filtered` counts. Rules: an item that
+  cites no existing note line is dropped (`invalid`); a loop that cites a
+  private line or repeats its words becomes a private loop (`private`); such a
+  recap line is withheld (`withheld`); such a loop update is returned with
+  `from_private` set; a Jira key is taken only when it is literally in the
+  notes, a key from the supplied candidates becomes `jira_suggest`, anything
+  else is ignored; duplicates of marked lines, open loops and loops already
+  opened in the meeting are skipped; at most 30 loops, 30 updates and 8 recap
+  lines of 240 characters. Limit: a free paraphrase of a private line that
+  shares no words with it and cites no private line cannot be detected by
+  code; the lead reviews every proposal, and the literal check at finish
+  remains.
+- **Privacy projection**: a shared audience receives only non-private loops
+  (event timeline without notes) and, per notepad meeting, the date and recap of
+  finished meetings that have a recap. Drafts, notes, private loops, event notes
+  and the old meetings' private summaries are private-only.
+- **Discard** of a draft soft-deletes the meeting (`deleted_at`) and reopens the
+  loops closed in it; a draft that already opened loops must be finished.
+- **Migration of the old log** (`team.py loops-migrate`, preview by default,
+  `--apply` to write, `--meetings` adds the per-meeting table): every
+  `tracked_items` row except Personal becomes a **closed** loop (start clean, no
+  open loops), with its origin meeting, owner, due date, Jira key and privacy
+  carried over and the old priority/category/task id kept in the `opened` event
+  note; each old meeting's `notes_raw` is rebuilt from its entries and
+  narrative. The old tables are read, never changed. It refuses to run twice.
+  Items created in the old tables after the migration are not converted.
+
+`tracked_items`, `item_updates`, `assignments`, `assignment_updates`,
+`roadblocks`, `meeting_entries` and `meeting_revisions` are superseded by this
+model but remain in place and readable; the sections below describe them as they
+still work for the Log tab, member tasks and onboarding until they are retired.
 
 ## Tracked items and recurring follow-ups
 

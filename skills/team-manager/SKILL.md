@@ -24,7 +24,15 @@ This skill is the unified owner replacing legacy `one-on-one` and `team-planner`
 1. **Member records**
    - identifiers, personal-space URLs, goals, onboarding date, birthday fields, IP ownership.
 2. **1:1 lifecycle**
-   - prep/live/finalization/history with private vs shared separation.
+   - a plain notepad per meeting plus one Open Loops list per member: prep from
+     the open loops, live notes with optional line markers, proposals and a
+     copy-ready recap after the meeting, history. Notes are always private and
+     lines marked `(p)` never reach the recap. No recording or transcription.
+     An optional AI pass may propose more loops, loop updates and recap lines;
+     its answer is validated by code (`check_ai_result`) and nothing is saved
+     before the lead accepts it.
+     See [workflows.md](references/workflows.md#1-11-workflow) and the
+     [data contract](references/data-contract.md#11-notepad-and-open-loops).
 3. **Managerial assignments**
    - nuanced directions/outcomes beyond literal Jira tracking; may reference a single Jira ticket.
 4. **Feedback and roadblocks**
@@ -153,13 +161,19 @@ There are two pages, each judged against its own project's milestone:
 - A1 (page 757335732) is judged against AQUA_PRE_PROD.
 - A2 (page 1637780367) is judged against RTL freeze per block.
 
-Style rules come from Oded:
-- Write short, human sentences.
+The page is for upper management — an executive summary (rules from Oded and the lead):
+- Each item is one or two sentences, mostly one, and stands alone: the
+  background, the issue with its impact on the plan, and how we are solving it.
+- Sentences are short: no filler words, no long chained clauses.
+- Write at the level of functionality and plan impact, in words upper
+  management understands; no implementation detail.
+- No noise: nothing internal to the team or between the lead and a member
+  (ownership, reviews, CI, ticket hygiene, people's availability).
+- Human-readable; no Jira keys, links, PR numbers or sprint names.
 - Every Red states what, why, and the impact.
-- Do not include Jira keys or links on the page.
 - Green is switchable and on by default.
 
-Evidence goes in a private appendix. **Never write to Confluence until the lead
+Evidence and everything filtered out go in a private appendix. **Never write to Confluence until the lead
 approves the specific draft.** Full procedure, inputs, page format, and the
 live-doc publishing path are in
 [rolling-status.md](references/rolling-status.md).

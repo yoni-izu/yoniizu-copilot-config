@@ -16,10 +16,11 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 import domain_db
 from team_portal import TeamPortalMixin
+from team_loops import TeamLoopsMixin
 
 
 DB_PATH = Path(os.environ.get("TEAM_DB", "~/tasks/team.db")).expanduser()
-SCHEMA_VERSION = "11"
+SCHEMA_VERSION = "12"
 EMPLOYMENT_TYPES = ("full-time", "part-time", "student", "part-time-student", "contractor")
 ROSTER_ROLES = ("member", "lead")
 # Additive column upgrades keyed by the version that introduced them.
@@ -72,6 +73,12 @@ SCHEMA_UPGRADES: dict[str, list[tuple[str, str, str]]] = {
     "10": [
         ("meetings", "deleted_at", "TEXT"),
     ],
+    # 1:1 notepad; the loops tables are new and come from SCHEMA.
+    "12": [
+        ("meetings", "notes_raw", "TEXT"),
+        ("meetings", "recap_copied_at", "TEXT"),
+        ("meetings", "prep_ref", "TEXT"),
+    ],
 }
 
 SCHEMA = """
@@ -119,7 +126,43 @@ CREATE TABLE IF NOT EXISTS meetings (
   title_visibility TEXT NOT NULL DEFAULT 'private',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+  ,notes_raw TEXT
+  ,recap_copied_at TEXT
+  ,prep_ref TEXT
 );
+
+CREATE TABLE IF NOT EXISTS loops (
+  loop_id TEXT PRIMARY KEY,
+  member_key TEXT NOT NULL REFERENCES members(member_key),
+  text TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('action','blocker','decision','topic')),
+  owner TEXT CHECK(owner IN ('me','member')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','done','dropped')),
+  opened_meeting_id TEXT REFERENCES meetings(meeting_id),
+  closed_meeting_id TEXT REFERENCES meetings(meeting_id),
+  due TEXT,
+  jira_key TEXT,
+  private INTEGER NOT NULL DEFAULT 0 CHECK(private IN (0,1)),
+  legacy_item_id TEXT,
+  legacy_assignment_id TEXT,
+  opened_at TEXT NOT NULL,
+  closed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS loops_member_status ON loops(member_key, status);
+CREATE UNIQUE INDEX IF NOT EXISTS loops_legacy_item ON loops(legacy_item_id)
+  WHERE legacy_item_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS loop_events (
+  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  loop_id TEXT NOT NULL REFERENCES loops(loop_id) ON DELETE CASCADE,
+  meeting_id TEXT REFERENCES meetings(meeting_id),
+  event TEXT NOT NULL CHECK(event IN ('opened','progress','carried','done','dropped','edited','reopened')),
+  note TEXT,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS loop_events_loop ON loop_events(loop_id, event_id);
 
 CREATE TABLE IF NOT EXISTS meeting_entries (
   entry_id TEXT PRIMARY KEY,
@@ -433,7 +476,7 @@ class Revisioned:
     revision: str
 
 
-class TeamStore(TeamPortalMixin):
+class TeamStore(TeamLoopsMixin, TeamPortalMixin):
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = Path(db_path)
 

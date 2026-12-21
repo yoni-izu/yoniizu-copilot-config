@@ -309,7 +309,7 @@ class TeamPortalTests(unittest.TestCase):
             priority = conn.execute(
                 "SELECT priority FROM meeting_entries WHERE entry_id=?", (action["entry_id"],)
             ).fetchone()[0]
-        self.assertEqual(version, "11")
+        self.assertEqual(version, "12")
         self.assertEqual(priority, "low")
         refreshed = next(m for m in self.store.portal_payload("private")["meetings"]
                          if m["meeting_id"] == created["meeting_id"])

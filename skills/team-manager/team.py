@@ -103,6 +103,14 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_loops_migrate(args: argparse.Namespace) -> int:
+    summary = TeamStore().loops_migrate(apply=args.apply)
+    if not args.meetings:
+        summary.pop("meetings", None)
+    _print(summary)
+    return 0
+
+
 def cmd_members(args: argparse.Namespace) -> int:
     _print(TeamStore().list_members())
     return 0
@@ -203,6 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--source", default="~/team-planner/members")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_migrate)
+
+    p = sub.add_parser("loops-migrate",
+                       help="old 1:1 log to closed Open Loops history (preview unless --apply)")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--meetings", action="store_true", help="include the per-meeting table")
+    p.set_defaults(func=cmd_loops_migrate)
 
     p = sub.add_parser("members")
     p.set_defaults(func=cmd_members)

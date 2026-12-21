@@ -82,7 +82,7 @@ class TeamIngestTests(unittest.TestCase):
         self.assertIn("status", cols)
         self.assertIn("external_ref", cols)
         self.assertIn("deleted_at", meeting_cols)
-        self.assertEqual(version, "11")
+        self.assertEqual(version, "12")
 
     def test_leave_import_preview_then_apply_idempotent(self) -> None:
         path = self._csv("hr.csv", (
