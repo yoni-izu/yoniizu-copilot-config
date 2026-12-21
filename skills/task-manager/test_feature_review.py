@@ -89,6 +89,42 @@ class FeatureReviewTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             tm.set_auto_review("T-999", "queued")
 
+    def test_token_use_adds_up_per_review_and_per_day_and_survives_state_changes(self):
+        tid = tm.ensure_feature_review([pr("ip.d2d.sw.fw", 7)])["task_id"]
+        other = tm.ensure_feature_review([pr("ip.se.sw.fw", 3, branch="other")])["task_id"]
+        self.assertEqual(tm.auto_review_tokens(), 0)
+        auto = tm.add_auto_review_usage(tid, "r1", {"input": 10, "output": 200, "cache_read": 3000,
+                                                    "cache_write": 40000}, "claude-opus-5-5")
+        self.assertEqual(auto["tokens"], 43210)
+        entry = auto["usage"][0]
+        self.assertEqual((entry["run"], entry["total"], entry["model"], entry["cache_read"]),
+                         ("r1", 43210, "claude-opus-5-5", 3000))
+        self.assertTrue(entry["at"].startswith(tm.date.today().isoformat()))
+        tm.add_auto_review_usage(tid, "r2", {"output": 790})
+        # The same run recorded again replaces its figures, it is not counted twice.
+        auto = tm.add_auto_review_usage(tid, "r1", {"input": 10, "output": 200})
+        self.assertEqual((auto["tokens"], [e["run"] for e in auto["usage"]]), (1000, ["r2", "r1"]))
+        tm.add_auto_review_usage(other, "r3", {"cache_read": 5000})
+        self.assertEqual(tm.auto_review_tokens(), 6000)
+        self.assertEqual(tm.auto_review_tokens("1999-01-01"), 0)
+        auto = tm.set_auto_review(tid, "queued", heads={"u": "b" * 40})
+        self.assertEqual((auto["tokens"], len(auto["usage"])), (1000, 2))
+        for bad in ({"input": -1}, {"output": 1.5}, {"cache_read": True}, {"cache_write": "9"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                tm.add_auto_review_usage(tid, "r4", bad)
+        with self.assertRaises(ValueError):
+            tm.add_auto_review_usage(tid, " ", {"input": 1})
+        with self.assertRaises(LookupError):
+            tm.add_auto_review_usage("T-999", "r4", {"input": 1})
+        self.assertEqual(self.task(tid)["auto_review"]["tokens"], 1000)
+
+    def test_the_total_outlives_the_runs_that_are_kept(self):
+        tid = tm.ensure_feature_review([pr("ip.d2d.sw.fw", 7)])["task_id"]
+        for n in range(tm.AUTO_REVIEW_LOG + 3):
+            auto = tm.add_auto_review_usage(tid, f"r{n}", {"output": 10})
+        self.assertEqual((auto["tokens"], len(auto["usage"]), auto["usage"][0]["run"]),
+                         (10 * (tm.AUTO_REVIEW_LOG + 3), tm.AUTO_REVIEW_LOG, "r3"))
+
 
 if __name__ == "__main__":
     unittest.main()

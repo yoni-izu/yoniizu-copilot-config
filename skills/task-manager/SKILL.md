@@ -69,6 +69,7 @@ posting is the portal's.
 | `re-review <url> [<url>...]` | Mark PRs for re-review | Finds their review, adds untracked PRs to it, sets `waiting-for-re-review`. |
 | `review-check` | Poll GitHub: mark merged PRs, drop closed ones, finish fully merged reviews | Skips done/cancelled. |
 | `review-msg <id>` | Print a templated review-request message | |
+| `review-handled <id> [--clear]` | Put an open review aside as handled by hand; `--clear` says it needs me again | Prints `{handled, how, at, back}`. Refuses a closed review and one without an open PR. Never changes the review status. The portal's **✓ Mark handled** / **↺ Needs my attention**. |
 | `blocked-scan [--update] [--json]` | Has the author acted on a `blocked` review? | Per PR: `needs_re_review` (new commits), `replies_only`, `no_activity`, `threads_unchecked`, `merged`, `closed`. `--update` moves PRs with new commits to `waiting-for-re-review` (the task back to `todo`) and drops closed PRs. |
 
 - **HSI reviews are tracked automatically.** The portal's "Automatic HSI reviews"
@@ -84,12 +85,26 @@ posting is the portal's.
   was reviewed (a registered draft covers it, else a review posted from the portal;
   `tm.review_baseline`) carries `updates`: `code` (the head moved off the reviewed one),
   `reviews[]` (`by`, `state`, `at`) and `comments` by other people, `author` (comments
-  and thread replies by the PR author), `latest`, `since`, `checked_at`. Own and bot
+  and thread replies by the PR author), `latest` (and per kind `author_latest`,
+  `others_latest`), `since`, `checked_at`. Own and bot
   activity never counts. It is who-and-when metadata only (`rtl_pr_guard.discussion_times`),
   so it is read for RTL PRs too. The portal's **Scan open reviews** (`portal_review_scan`)
   and its automatic scan (`tm.refresh_review_updates`) refresh it; registering a new
   report of the PR resets it. `tm.review_updates(task)` gives the kinds and one line per
   changed PR; the portal shows them as *Changed since review* and may start a re-review.
+- **A handled review needs nothing from me until something new comes in.**
+  `tm.review_handled(task, wake)` derives `{handled, how, at, back}`: *posted* when
+  every open PR has `my_review` (a review posted from the portal), *marked* when
+  `tm.set_review_handled(task_id, True)` (CLI `review-handled`) put it aside by hand.
+  The mark is the only stored part: `handled_mark` `{state: "handled", at, prs: {pr_url:
+  head}}`, or `{state: "open", at}` after `set_review_handled(task_id, False)`, which
+  voids every post and mark that is not newer. `back` lists, per PR, what is newer
+  than the post or the mark: a review pass, a PR added to the feature, and the `wake`
+  kinds of `updates` (`code`, `author`, `others`; default `code` and `author`, the
+  portal passes its Settings). A PR marked before any review of it has no review
+  baseline, so its `updates` are kept from the mark on (`tm.watch_baseline`); those
+  never count as "changed since review" and never start a re-review. All of it is as
+  of the last scan.
 - **Everything else is curated, never auto-added.** `scan-reviews` (default scope, or
   `--fw`/`--all` deliberately: GitHub flags many PRs that are noise in a wide reviewers
   group) only lists candidates. Show them as a multi-select list (`repo#num — title
@@ -209,6 +224,16 @@ the portal calls once a review pass that was shown the feedback registers its re
 report; it also adds a task note with the lessons the reviewer recorded.
 `tm.pending_review_feedback(task)` lists what still waits. At most 40 entries
 are kept: the oldest applied ones go first, waiting feedback is never dropped.
+
+A review task may carry `review_instructions` (`text`, `at`): what the user asked the
+next review pass to focus on, follow or leave out. One text per review, at most 4000
+characters, written only through `tm.set_review_instructions(task_id, text)` (open
+review; an empty text withdraws it) and read with `tm.pending_review_instructions(task)`.
+`tm.settle_review_instructions(task_id, draft_id, text)`, which the portal calls once a
+pass that was shown the text registers its report, keeps it on that report as
+`instructions`, takes it off the review when it is still the waiting text and adds a
+task note; `tm.review_passes` then names *your instructions* in the pass's `why`. A
+failed or stopped pass settles nothing, so the text keeps waiting.
 
 **Closed PRs are dropped, not stubbed.** When any PR scan (portal **Scan reviews**, CLI
 `review-check`, or `blocked-scan --update`) finds a PR closed **without** merge, that PR entry

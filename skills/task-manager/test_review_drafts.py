@@ -270,6 +270,38 @@ class ReviewFindingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.attach()
 
+    def test_a_withdrawn_report_leaves_the_review_and_keeps_its_files(self):
+        first = self.attach()
+        second_file = self.drafts / "second.md"
+        second_file.write_text("# Review 2", encoding="utf-8")
+        second = self.attach(filename=str(second_file))
+        gone = tm.withdraw_review_draft("T-001", second["id"])
+        self.assertEqual((gone["id"], gone["task_id"], gone["file"]),
+                         (second["id"], "T-001", "second.md"))
+        task = tm.load()["tasks"][0]
+        self.assertEqual([d["id"] for d in task["review_drafts"]], [first["id"]])
+        self.assertTrue(second_file.is_file())
+        self.assertEqual(task["notes"], ["keep"])
+        with self.assertRaisesRegex(ValueError, "unknown review draft"):
+            tm.withdraw_review_draft("T-001", second["id"])
+        for ident in ("T-002", "T-999"):
+            with self.assertRaises(LookupError):
+                tm.withdraw_review_draft(ident, first["id"])
+
+    def test_a_report_that_was_posted_from_or_has_feedback_stays(self):
+        first = self.attach()
+        tm.add_review_feedback("T-001", "finding 1 is wrong", first["id"])
+        with self.assertRaisesRegex(ValueError, "feedback"):
+            tm.withdraw_review_draft("T-001", first["id"])
+        second_file = self.drafts / "second.md"
+        second_file.write_text("# Review 2", encoding="utf-8")
+        second = self.attach(filename=str(second_file))
+        with patch.object(tm, "settle_review_task", return_value="commented"):
+            tm.record_review_post("T-001", second["id"], [{"pr_url": self.url, "event": "COMMENT"}])
+        with self.assertRaisesRegex(ValueError, "posted"):
+            tm.withdraw_review_draft("T-001", second["id"])
+        self.assertEqual(len(tm.load()["tasks"][0]["review_drafts"]), 2)
+
     def test_a_findings_link_out_of_the_drafts_directory_is_rejected(self):
         outside = self.root / "outside.json"
         outside.write_text("{}")

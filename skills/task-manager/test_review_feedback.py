@@ -136,6 +136,46 @@ class ReviewFeedbackTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             tm.note_review_pass("T-002", first["id"], "x")
 
+    def test_instructions_wait_on_the_review_until_a_pass_registers_a_report_with_them(self):
+        self.assertEqual(tm.pending_review_instructions(self.task()), "")
+        with self.assertRaisesRegex(ValueError, "limited"):
+            tm.set_review_instructions("T-001", "x" * (tm.REVIEW_INSTRUCTIONS_MAX + 1))
+        for ident in ("T-002", "T-999"):
+            with self.assertRaises(LookupError):
+                tm.set_review_instructions(ident, "ok")
+        # A first review takes instructions too: no report is needed.
+        text = tm.set_review_instructions("T-001", "  focus on the locking:  \n ignore the tests \n")
+        self.assertEqual(text, "focus on the locking:\n ignore the tests")
+        self.assertEqual(tm.pending_review_instructions(self.task()), text)
+        first = self.attach()
+        with self.assertRaisesRegex(ValueError, "unknown review draft"):
+            tm.settle_review_instructions("T-001", "f" * 32, text)
+        self.assertEqual(tm.settle_review_instructions("T-001", first["id"], text)["instructions"],
+                         text)
+        self.assertNotIn("review_instructions", self.task())
+        self.assertIn("followed your instructions: focus on the locking: ignore the tests",
+                      str(self.task()["notes"][-1]))
+        self.assertEqual(tm.review_passes(self.task())[0]["why"],
+                         "first review; your instructions")
+        # A text written while the pass ran keeps waiting; a pass without one records nothing.
+        tm.set_review_instructions("T-001", "skip the docs")
+        second = self.attach("second.md", "b" * 40)
+        tm.settle_review_instructions("T-001", second["id"], "an older text")
+        self.assertEqual(tm.pending_review_instructions(self.task()), "skip the docs")
+        self.assertEqual(tm.review_passes(self.task())[1]["why"],
+                         "new commits in repo#1; your instructions")
+        third = self.attach("third.md", "b" * 40)
+        self.assertNotIn("instructions", tm.settle_review_instructions("T-001", third["id"], ""))
+        self.assertEqual(tm.pending_review_instructions(self.task()), "skip the docs")
+        # Withdrawn with an empty text; a closed review takes none, but can still drop them.
+        self.assertEqual(tm.set_review_instructions("T-001", " \n"), "")
+        self.assertNotIn("review_instructions", self.task())
+        with tm.task_store.transaction() as data:
+            data["tasks"][0]["status"] = "done"
+        with self.assertRaisesRegex(ValueError, "closed"):
+            tm.set_review_instructions("T-001", "late")
+        self.assertEqual(tm.set_review_instructions("T-001", ""), "")
+
 
 if __name__ == "__main__":
     unittest.main()
