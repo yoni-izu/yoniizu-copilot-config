@@ -38,7 +38,7 @@ class FeedbackBase(base.Base):
         def pin(ws_dir, prs, revision):
             return [dict(p, path=f"src/{p['repo']}", local_branch=p["branch"]) for p in prs]
 
-        def claude(job, name, ws_path, prompt, cfg, cancel):
+        def claude(job, name, ws_path, prompt, cfg, cancel, task=None):
             self.prompts.append(prompt)
             if self.writes:
                 self.write_review(self.tid, self.heads, name=f"pass{len(self.prompts)}")

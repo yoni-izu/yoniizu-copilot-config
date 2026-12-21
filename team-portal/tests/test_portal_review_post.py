@@ -218,7 +218,9 @@ class ReviewPostTests(unittest.TestCase):
                           if not key.startswith("auto_")},
                          {"post_blocker": True, "post_suggestion": True, "post_nit": True,
                           "post_question": True, "post_praise": False,
-                          "impact_full_from": 4, "impact_skim_from": 3})
+                          "impact_full_from": 4, "impact_skim_from": 3,
+                          "handled_back_code": True, "handled_back_author": True,
+                          "handled_back_others": False})
         # Automatic reviews and automatic posting ship switched off.
         self.assertEqual((reviews["auto_review"], reviews["auto_post_comments"],
                           reviews["auto_post_verdict"]), (False, False, False))

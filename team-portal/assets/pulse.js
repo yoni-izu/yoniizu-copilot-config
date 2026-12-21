@@ -50,6 +50,8 @@
   }
   const taskOpen = t => !["done","cancelled"].includes(t.status);
   const prs = t => t.reviews&&t.reviews.length ? t.reviews : (t.review?[t.review]:[]);
+  // A handled review (my review is posted, or marked by hand; tm.py derives it) waits on nobody.
+  const rvHandled = t => !!(t.handled&&t.handled.handled);
 
   // ---- development hygiene: each rule is "bad out of total" ----
   function hygieneRules(d, now){
@@ -57,7 +59,7 @@
     const live=[].concat(...feats.map(f=>f.prs||[])).filter(p=>!["merged","closed"].includes(p.status));
     const tasks=d.tasks||[];
     const rv=tasks.filter(t=>t.category==="code-review"&&taskOpen(t)&&prs(t).length);
-    const rvWaiting=rv.filter(t=>!["approved","merged","waiting-for-author"].includes(consolidateReviewStatus(prs(t))));
+    const rvWaiting=rv.filter(t=>!rvHandled(t)&&!["approved","merged","waiting-for-author"].includes(consolidateReviewStatus(prs(t))));
     const wip=tasks.filter(t=>t.status==="in-progress");
     const rule=(id,label,bad,total,hint)=>({id,label,bad,total,hint});
     return [
@@ -204,7 +206,7 @@
     // Reviews on me
     const rvAll=(d.tasks||[]).filter(t=>t.category==="code-review"&&taskOpen(t)&&prs(t).length);
     const st=t=>consolidateReviewStatus(prs(t));
-    const waiting=rvAll.filter(t=>!["approved","merged","waiting-for-author"].includes(st(t))).length;
+    const waiting=rvAll.filter(t=>!rvHandled(t)&&!["approved","merged","waiting-for-author"].includes(st(t))).length;
     const sla=rule("sla").bad;
     out.push({id:"reviews", label:"Reviews on me", icon:"✎", section:"reviews", value:waiting, sub:"waiting on me",
       tone:sla?"bad":waiting?"warn":"ok",

@@ -335,6 +335,18 @@ Do not click refresh/scan/action buttons during a read-only smoke test.
   `~/.nvm/versions/node/*/bin/copilot`; its directory is prepended to PATH because the
   systemd unit has no nvm. A timed-out run kills the whole process group. Usage resets
   daily (`state/ai/usage.json`); raise the cap or turn AI off in Settings > AI.
+- **1:1 AI pass or prep digest failed**: the review screen or the Prep tile
+  shows the reason and the marked lines stay usable. Runs show in Actions as
+  `1:1 AI pass` / `1:1 prep digest`; the run record holds the error, never
+  note text. "the notes changed after the AI pass was started" means the
+  notepad was edited while the pass ran: go back to the notes and press Finish
+  again. A leftover `state/one-on-one/ai-homes/home-*`
+  directory (after a crash) is removed by the next run once it is an hour old.
+  **Read prep page** needs the Atlassian credentials of `jira_client` and reads
+  only the member's `confluence_host_url` page tree; an HTTP 401/403/404 is
+  shown as such. Tests (`tests/test_one_on_one.py`,
+  `lib/tests/test_confluence_reader.py`) use a fake opener and a mocked
+  `ai.run_copilot`; they never reach Confluence or the CLI.
 - **Automatic review stuck or failed**: it shows in Actions as `Review T-…` /
   `Re-review T-…` with six steps (sync, occupy, checkout, review, verify, free);
   the scan shows as `Find HSI reviews`. The reason is on the review's **Automatic

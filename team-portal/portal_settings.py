@@ -24,6 +24,7 @@ from typing import Any
 PORTAL_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PORTAL_ROOT.parent / "lib"))
 from private_paths import private_root  # noqa: E402
+import review_evidence  # noqa: E402
 
 STATE_DIR = private_root() / "team-portal" / "state"
 SETTINGS_PATH = STATE_DIR / "portal-settings.json"
@@ -58,6 +59,20 @@ DEFAULTS: dict[str, Any] = {
         "lock_lease_min": 45,
         "lock_dead_grace_min": 10,
     },
+    # 1:1 tab of a member page: a 1:1 older than cadence_days is overdue; an
+    # open loop carried through stale_carry meetings is flagged for keep/drop.
+    # ai_pass: Finish asks the AI for proposals (marker lines alone when off).
+    # ai_model: model of the 1:1 AI runs; empty uses the AI group's model.
+    # prep_digest: offer the AI prep digest. confluence_fetch: offer the
+    # GET-only read of the member's prep page (paste stays available).
+    "one_on_one": {
+        "cadence_days": 14,
+        "stale_carry": 3,
+        "ai_pass": True,
+        "ai_model": "",
+        "prep_digest": True,
+        "confluence_fetch": True,
+    },
     # Automations section: cron-tick scheduled jobs (ai via ai-run, shell).
     "automations": {
         "enabled": True,
@@ -80,7 +95,12 @@ DEFAULTS: dict[str, Any] = {
     # PRs that target a branch in auto_skip_bases and, unless already tracked, PRs opened
     # more than auto_max_age_days ago (0 = no limit). auto_rereview* choose what, since
     # the last review, starts a new one: commits, the author's comments, other people's
-    # reviews and comments.
+    # reviews and comments. handled_back_* choose what brings a handled review (my review
+    # is posted, or it was marked handled by hand) back to the list of those that need me.
+    # auto_required_checks are the knowledge sources (review_evidence.SOURCES) a review of
+    # new code must be seen consulting in its Claude transcript, or it fails; with
+    # auto_check_waivers the run may declare one not applicable, with a reason.
+    # auto_budget_*_ktok cap the tokens of automatic reviews, in thousands (0 = no limit).
     "reviews": {
         "post_blocker": True,
         "post_suggestion": True,
@@ -104,11 +124,18 @@ DEFAULTS: dict[str, Any] = {
         "auto_timeout_s": 2400,
         "auto_model": "",
         "auto_max_attempts": 2,
+        "auto_required_checks": ["kb", "threads", "ip", "neo", "morpheus", "hw-arch", "sw-arch"],
+        "auto_check_waivers": False,
+        "auto_budget_feature_ktok": 0,
+        "auto_budget_day_ktok": 0,
         # feedback on a report: the revising run also records its lessons in pr-review's KB
         "auto_feedback_teach": True,
         "auto_post_comments": False,
         "auto_post_verdict": False,
         "auto_post_max_impact": 2,
+        "handled_back_code": True,
+        "handled_back_author": True,
+        "handled_back_others": False,
     },
     # Machines kept on a persistent SSH live-status link. Every registered
     # target gets a terminal; the old "terminal_targets" key is ignored.
@@ -182,6 +209,7 @@ GROUP_INT_RANGES = {"automations": {"max_concurrent": (1, 8), "retention_days": 
                     "ai": {"daily_cap": (0, 500), "timeout_s": (30, 1800)},
                     "maintenance": {"lock_lease_min": (5, 480),
                                     "lock_dead_grace_min": (1, 120)},
+                    "one_on_one": {"cadence_days": (1, 90), "stale_carry": (1, 20)},
                     "machines": {"live_interval_s": (5, 300),
                                  "power_grace_s": (0, 300),
                                  "power_retry_s": (5, 300),
@@ -194,7 +222,9 @@ GROUP_INT_RANGES = {"automations": {"max_concurrent": (1, 8), "retention_days": 
                                 "auto_concurrency": (1, 4), "auto_quiet_min": (0, 1440),
                                 "auto_timeout_s": (300, 14400), "auto_max_attempts": (1, 5),
                                 "auto_post_max_impact": (1, 5),
-                                "auto_max_age_days": (0, 3650)},
+                                "auto_max_age_days": (0, 3650),
+                                "auto_budget_feature_ktok": (0, 10_000_000),
+                                "auto_budget_day_ktok": (0, 10_000_000)},
                     "terminals": {"max_sessions": (8, 64), "idle_close_min": (0, 480)},
                     "live_updates": {"scan_interval_s": (1, 60), "quiet_ms": (0, 10000),
                                      "replay_events": (50, 2000), "keepalive_s": (5, 40),
@@ -313,7 +343,7 @@ def validate(data: Any) -> dict:
             raise SettingsError(f"routine.steps maps {', '.join(ROUTINE_STEPS)} to true/false")
     extra = {"routine": routine}
     for group in ("ai", "reviews", "machines", "terminals", "notify", "live_updates",
-                  "automations", "maintenance"):
+                  "automations", "maintenance", "one_on_one"):
         values = data.get(group, {})
         if isinstance(values, dict) and LEGACY_KEYS.get(group):
             values = {k: v for k, v in values.items() if k not in LEGACY_KEYS[group]}
@@ -343,6 +373,17 @@ def _validate_group(group: str, values: Any) -> dict:
             if not isinstance(value, list) or len(value) > 20 or len(set(value)) != len(value) \
                     or any(not isinstance(b, str) or not REVIEW_BRANCH_RE.match(b) for b in value):
                 raise SettingsError("reviews.auto_skip_bases must be up to 20 distinct branch names")
+            continue
+        if (group, key) == ("reviews", "auto_required_checks"):
+            if not isinstance(value, list) \
+                    or any(not isinstance(c, str) or c not in review_evidence.SOURCES
+                           for c in value) or len(set(value)) != len(value):
+                raise SettingsError("reviews.auto_required_checks must be distinct names out of "
+                                    + ", ".join(review_evidence.SOURCES))
+            continue
+        if (group, key) == ("one_on_one", "ai_model"):
+            if not isinstance(value, str) or (value and not AI_MODEL_RE.match(value)):
+                raise SettingsError("one_on_one.ai_model must be a model id or empty")
             continue
         if (group, key) == ("reviews", "auto_model"):
             if not isinstance(value, str) or (value and not AI_MODEL_RE.match(value)):

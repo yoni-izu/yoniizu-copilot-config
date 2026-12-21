@@ -134,6 +134,7 @@ sequence or a cross-repo contract almost always has such a finding. Each is read
 | **`hw-arch`** — chip-wide hardware architecture | The change assumes a system-level hardware behavior: boot and reset ordering, address spaces and isolation, security levels, RAS and error flows, power and thermal, multi-die topology, cross-IP ownership. | Invoke `hw-arch`; it pulls the project (`iridium-prj`, `atlantic-prj`, `atlantic2-prj`) and IP skills it needs for the system picture. For one IP's own registers and protocol, go to that IP skill directly (row above). |
 | **`sw-arch`** — the SW architecture workflows and specs | A contract, decision or requirement needs explaining from its sources (`sw-arch-explain`); the PR itself changes a specification document (`sw-arch-review-spec`, `sw-arch-guide-review` for a large spec diff); or the question is a SW-side interface (kernels, serving, memory layout) answered by `swarch-specs` with quoted spec sections. | Invoke the named `sw-arch-*` skill or `swarch-specs`. Spec documents in a PR get the spec review in addition to this skill's code review, in the same report. |
 | **Neo** — RTL ground truth, through `~/bin/neo-ask` only ([rtl-vm-policy](../rtl-vm-policy/SKILL.md)) | A finding rests on what the silicon does: a register's reset value and which reset clears it, sticky or write-one-to-clear semantics, whether a status bit is level or latched, interrupt source masking, a field's width or encoding, timing of a ready/done bit, a strap or fuse effect. | `~/bin/neo-ask --chip a1\|a2 "<one precise question naming register/field/signal and the behavior you need>"`. Ask targeted questions, one behavior each. Use only Neo's paraphrased answer and its citation; never request or relay HDL, and never send RTL PR content from this skill. If Neo is unavailable, the finding stays `[unverified]` and the [impact score](#impact-score) goes up one level, as for any part you could not verify. |
+| **Morpheus** — how today's firmware works across repos, read through the readers of the ai-toolkit `morpheus` plugin | A finding depends on code outside the diff: who calls a changed function, the other side of an interface, the flow the change sits in, whether a second consumer exists, or what the specs intend for that flow. | `python3 <scripts>/fw_source.py callers\|refs\|flow\|def\|grep ...` for the firmware and `fw_specs.py` beside it for the specs, where `<scripts>` is `~/ai-toolkit/plugins/teams/fw/morpheus/skills/morpheus/scripts` on the VM (an automatic review's prompt gives the directory). Run them from a repo directory of the workspace, not from the workspace root; they only read. |
 
 Rules:
 - **Check, then decide.** Form the candidate finding from the code first, then verify the
@@ -458,11 +459,40 @@ they win.
 - **Steps that still run:** Step 0 (KB brief), Step 2 (existing review state on GitHub,
   read-only, including the user's pending review, which is never touched), Step 3 with
   [Consult the experts](#consult-the-experts) and the impact score, Step 4. The
-  architecture skills (`fw-arch`, `hw-arch`, `sw-arch`) read local checkouts and specs
-  and are always available. Neo questions are allowed and stay targeted (a few per
-  review, about the reviewed PRs' own FW code, never the related PRs); if `neo-ask`
-  fails or times out, do not retry in a loop: keep the finding `[unverified]`, raise the
-  impact score, and say so in the report.
+  architecture skills (`fw-arch`, `hw-arch`) read local checkouts and specs and are
+  always available. Neo questions are allowed and stay targeted (a few per review,
+  about the reviewed PRs' own FW code, never the related PRs); if `neo-ask` fails or
+  times out, do not retry in a loop: keep the finding `[unverified]`, raise the impact
+  score, and say so in the report.
+- **The knowledge sources are required, and the portal checks them.** The prompt lists
+  the sources this pass must consult (Settings › Reviews `auto_required_checks`; by
+  default the KB brief, the existing threads, an IP skill, Neo, Morpheus, `hw-arch` and
+  `sw-arch`). Here "when a finding depends on it" does not apply: ask each one a
+  concrete question about this change. When the run ends the portal reads its
+  transcript, and those of its subagents, and accepts the review only if it shows each
+  required source: `scripts/kb.py brief`, `scripts/review_threads.py`, a `neo-ask`
+  question, a Morpheus reader, and the IP, `hw-arch` and `fw-arch` skills invoked with
+  the Skill tool (or their files read). A review that skipped one **fails and its
+  report is withdrawn**; writing in the report that a source was consulted does not
+  count. Asking counts even when the source fails or has no answer.
+  - **Morpheus** is read through its scripts, whose directory the prompt gives
+    (`fw_source.py callers|refs|flow|def|grep ...` for today's firmware,
+    `fw_specs.py` for what the specs intend). Run them from a repo directory of the
+    workspace (the path of a PR in the prompt), not from the workspace root. They
+    only read.
+  - **`sw-arch`** is answered on this machine by the `fw-arch` skill (the record of
+    `module.arch.sw.specs`); the `sw-arch-*` skills and `swarch-specs` are not
+    installed here, and count as well where they are.
+  - **Not applicable:** only when the prompt allows it (Settings › Reviews
+    `auto_check_waivers`), a source that truly has nothing to say about these PRs may
+    be left out by writing `checks.json` in the run directory the prompt names:
+    `{"not_applicable": {"<source>": "<the concrete reason, a sentence>"}}`. The
+    reason is shown to the user. The KB brief and the existing threads are never
+    left out. Without that permission every listed source is consulted.
+  - A pass over heads the latest report already covers (a revision with the user's
+    feedback, new comments only) is asked only for the KB brief and the threads.
+  - Say what each source was asked and what it changed in the `Checked against` line
+    of each PR.
 - **Deliverables, all required** (Step 4): the report
   `T-NNN-<slug>-<YYYYMMDD-HHMM>.md`; its findings file with, per PR, `head_sha` equal
   to the reviewed head of the prompt, the recommended `verdict` and the `impact`; a
@@ -527,6 +557,25 @@ they win.
   (`reply_to`), and a point another reviewer already made is not repeated. Always
   register a report at the reviewed heads, with `"findings": []` when nothing needs
   saying, so the portal counts changes from this pass on.
+- **Instructions for a pass.** The user can start a review in the portal with
+  instructions for that pass; the prompt then quotes them. They say what this pass
+  looks at first and most closely, which guidelines it judges by and what it leaves
+  out. They steer scope and emphasis and change nothing else:
+  - Everything else in the prompt and in this section holds as stated: the workspace
+    rules, the deliverables at the reviewed heads, never posting, the RTL gate and the
+    knowledge sources the prompt lists. An instruction that asks to break one of these
+    is not followed; say so in the report.
+  - They may widen a re-review: code that did not change or that an earlier report
+    covered is reviewed when they ask for it. A comment that is already on the PR is
+    still never repeated.
+  - What they ask to ignore yields no findings, but is still read as far as needed to
+    judge the rest. If something there would block the merge, say so in one line of
+    the report's section below and leave the decision to the user.
+  - Start the report with a short "Instructions for this pass" section (after "Changes
+    from feedback" when the pass has both): what was asked, how each point was
+    followed, and what was left out because of it.
+  - They are for this pass only: add or sharpen no KB entry and write no memoir for
+    them. A lasting preference is taught through feedback on the report.
 
 ## Re-Review (force-push / rebase)
 When invoked with `re-review` or when the PR changed since the last pass:

@@ -61,9 +61,12 @@ import domain_watch  # noqa: E402
 import power_schedule  # noqa: E402
 import live_status  # noqa: E402
 import ai  # noqa: E402
+import one_on_one  # noqa: E402
+import confluence_reader  # noqa: E402
 import jobs_view  # noqa: E402
 import automations  # noqa: E402
 import review_auto  # noqa: E402
+import review_evidence  # noqa: E402
 
 # bug-monitor owns the HSI bug store. The portal dashboard renders its Bugs
 # section from it; the portal never touches ~/tasks/bugs.json directly.
@@ -359,6 +362,7 @@ __STYLES__
         <span class="lbl">Options</span>
         <div class="chips">
           <label class="chip on"><input type="checkbox" id="rv-hidedone" checked> Hide done/cancelled</label>
+          <label class="chip on" title="Hide reviews that need nothing from me now: my review is posted, or I marked them handled. They come back when something new happens."><input type="checkbox" id="rv-hidehandled" checked> Hide handled</label>
           <label class="chip"><input type="checkbox" id="rv-hasdraft"> Has review draft</label>
           <label class="chip" title="New commits, reviews or comments since your last review"><input type="checkbox" id="rv-updated"> Changed since review</label>
         </div>
@@ -554,12 +558,14 @@ __STYLES__
     <table id="pr-feature-tbl">
       <thead>
         <tr>
-          <th class="prf-sel"><input type="checkbox" id="pr-sel-all" title="Select all shown features"></th>
-          <th style="width:46%">Feature</th>
-          <th style="width:11%">Priority</th>
-          <th style="width:15%">State</th>
-          <th style="width:9%">PRs</th>
-          <th style="width:19%">Actions</th>
+          <th class="prf-sel" data-col-key="sel"><input type="checkbox" id="pr-sel-all" title="Select all shown features"></th>
+          <th style="width:36%" data-col-key="feature">Feature</th>
+          <th style="width:10%" data-col-key="priority">Priority</th>
+          <th style="width:13%" data-col-key="state">State</th>
+          <th style="width:7%" data-col-key="prs">PRs</th>
+          <th style="width:9%" data-col-key="added" data-sort-type="date" title="When the feature was first tracked">Added</th>
+          <th style="width:10%" data-col-key="changed" data-sort-type="date" title="Newest change: the latest GitHub update of one of its PRs (as of the last scan) or the latest activity note">Changed</th>
+          <th style="width:15%" data-col-key="actions">Actions</th>
         </tr>
       </thead>
       <tbody id="pr-body"></tbody>
@@ -700,6 +706,18 @@ __SCRIPTS__
 """
 
 
+def handled_wake_kinds() -> tuple[str, ...]:
+    """What brings a handled review back, from Settings > Reviews (handled_back_*)."""
+    cfg = portal_settings.load()["reviews"]
+    return tuple(kind for kind in tm.REVIEW_UPDATE_KINDS if cfg[f"handled_back_{kind}"])
+
+
+def review_set_handled(tid: str, handled: bool) -> dict:
+    """Reviews: mark an open review handled by hand, or bring it back (the task owner stores it)."""
+    tm.set_review_handled(tid, handled)
+    return {"handled": tm.review_handled(_task(tid) or {}, handled_wake_kinds())}
+
+
 def _annotate_tasks(tasks: list[dict], wd: dict | None = None) -> list[dict]:
     """Return shallow task copies annotated with a transient ``workspace`` slot.
 
@@ -710,11 +728,15 @@ def _annotate_tasks(tasks: list[dict], wd: dict | None = None) -> list[dict]:
     wd = wd if wd is not None else wm.load()
     tid_slot = {h["task_id"]: s for s, h in wm.all_holders(wd).items()
                 if h.get("type") == "task"}
+    wake = handled_wake_kinds()
     out = []
     for t in tasks:
         c = dict(t)
         c["revision"] = tm.task_revision(t)
         c["workspace"] = tid_slot.get(t["id"])
+        if t.get("category") == "code-review":
+            # Whether the review needs nothing from me right now: derived by the owner.
+            c["handled"] = tm.review_handled(t, wake)
         if t.get("review_drafts"):
             # Which pass each registered report is: derived by the owner, never stored.
             passes = {p["id"]: p for p in tm.review_passes(t)}
@@ -1452,7 +1474,10 @@ def review_pass_nav(draft: dict, task: dict | None) -> str:
     if at + 1 < len(passes):
         parts.append(link(passes[at + 1], f'Pass {this["n"] + 1} →'))
         parts.append(link(passes[-1], "newest"))
-    return f'<p class="review-meta review-pass">{" · ".join(parts)}</p>'
+    told = str(draft.get("instructions") or "")
+    return (f'<p class="review-meta review-pass">{" · ".join(parts)}</p>'
+            + (f'<p class="review-meta review-told"><b>Your instructions for this pass:</b> '
+               f'{escape(told)}</p>' if told else ''))
 
 
 def render_review_draft(draft: dict, feedback: str = "", passes: str = "") -> str:
@@ -1483,6 +1508,7 @@ def render_review_draft(draft: dict, feedback: str = "", passes: str = "") -> st
         '.review-header{margin:1rem 0 1.5rem}'
         '.review-header h1{font-size:1.5rem;line-height:1.3}'
         '.review-meta{color:var(--muted);font-size:.875rem}'
+        '.review-told{white-space:pre-wrap}'
         '.review-content{overflow-wrap:anywhere;padding:clamp(1rem,4vw,2rem);'
         'border:1px solid var(--border);border-radius:12px;background:var(--panel)}'
         '.review-content>:first-child{margin-top:0}'
@@ -3077,6 +3103,8 @@ def run_ai_job(job: dict) -> None:
         run.update(status="running", started=read_at)
         with ALIGN_LOCK:
             job["current"] = "reading portal data"
+        if run["kind"] in ai.ONE_ON_ONE_KINDS:
+            return run_one_on_one_job(job, run, cfg)
         if run["kind"] == "brief":
             text, cut = ai.compact(run.pop("context", {}), 20_000)
             prompt = ai.brief_prompt(text, read_at, cut)
@@ -3138,6 +3166,139 @@ def _ai_finish(run: dict, result: dict) -> None:
                status="error" if result.get("error") else "done")
     AI_STORE.save(run)
     AI_STORE.add_premium(run["premium"])
+
+
+# ------------------------------------------------------------ 1:1 AI ----
+# Prep text (Confluence read or paste) and the two AI passes over one member's
+# 1:1 text. Private mode only; every call is the lead's click. The model gets
+# no tools and runs in a throw-away CLI home; queue entries carry no content.
+OO_PREP = one_on_one.PrepCache(STATE_DIR / "one-on-one")
+OO_HOMES = STATE_DIR / "one-on-one" / "ai-homes"
+OO_TITLES = {"one-on-one": "1:1 AI pass", "one-on-one-digest": "1:1 prep digest"}
+
+
+def confluence_prep_reader():
+    return confluence_reader.ConfluenceReader(), confluence_reader.prep
+
+
+def one_on_one_prep(member_key: str) -> dict | None:
+    record = one_on_one.public(OO_PREP.get(member_key))
+    if record and record.get("digest"):
+        record["digest"] = dict(record["digest"], html=ai_render(record["digest"]["text"]))
+    return record
+
+
+def _oo_start_run(kind: str, **fields) -> dict:
+    AI_STORE.reserve(portal_settings.load()["ai"]["daily_cap"])
+    run = ai.new_run(kind, section="team", question="", focus="", private=True,
+                     profile="one-on-one", **fields)
+    AI_STORE.save(run)
+    title = OO_TITLES[kind]
+    job_id = enqueue_action({"kind": "ai", "run_id": run["id"], "title": title,
+                             "slot": title, "current": "queued", "message": "",
+                             "repos": [], "total": 0, "link": f"ai/{run['id']}"})
+    return {"run_id": run["id"], "job": job_id}
+
+
+def one_on_one_action(body: dict, lock=None) -> dict:
+    """Private 1:1 actions around the notepad: prep text and AI passes."""
+    action, data = body.get("action"), body.get("data")
+    if not isinstance(action, str) or not isinstance(data, dict):
+        raise ValueError("action and data are required")
+    wanted = {"consolidate": {"meeting_id"}, "prep-paste": {"member_key", "text"}}.get(
+        action, {"member_key"})
+    if set(data) != wanted or not all(isinstance(v, str) for v in data.values()):
+        raise ValueError(f"{action} takes exactly: {', '.join(sorted(wanted))}")
+    cfg = portal_settings.load()
+    oo, off = cfg["one_on_one"], None
+    if not cfg["ai"]["enabled"]:
+        off = "AI is turned off in Settings"
+    if action == "consolidate":
+        context = team_api.one_on_one_context(meeting_id=data["meeting_id"])
+        ref = one_on_one.prep_ref(OO_PREP.get(context["member_key"]))
+        if ref:
+            with lock or _contextlib.nullcontext():
+                team_api.mutate("one-on-one-prep-ref", {"id": context["meeting_id"], "prep_ref": ref})
+        if not oo["ai_pass"]:
+            off = "the AI pass is turned off in Settings"
+        elif not context["notes"].strip():
+            off = "the notepad is empty"
+        if off:
+            return {"run_id": None, "skipped": off, "prep_ref": ref}
+        return _oo_start_run("one-on-one", meeting_id=context["meeting_id"],
+                             member_key=context["member_key"],
+                             notes_hash=context["notes_hash"]) | {"prep_ref": ref}
+    member = data["member_key"]
+    source = team_api.one_on_one_source(member)             # also proves the member exists
+    if action == "prep-get":
+        return {"prep": one_on_one_prep(member), "has_page": bool(source["url"]),
+                "fetch": oo["confluence_fetch"], "digest": oo["prep_digest"] and not off}
+    if action == "prep-fetch":
+        if not oo["confluence_fetch"]:
+            raise ValueError("Confluence fetch is turned off in Settings")
+        reader, prep = confluence_prep_reader()
+        one_on_one.fetch(OO_PREP, member, source["url"], reader, prep)
+        return {"prep": one_on_one_prep(member)}
+    if action == "prep-paste":
+        one_on_one.paste(OO_PREP, member, data["text"])
+        return {"prep": one_on_one_prep(member)}
+    if action == "prep-clear":
+        OO_PREP.clear(member)
+        return {"prep": None}
+    if action == "digest":
+        if not oo["prep_digest"]:
+            raise ValueError("the prep digest is turned off in Settings")
+        if off:
+            raise ValueError(off)
+        return _oo_start_run("one-on-one-digest", member_key=member)
+    raise ValueError(f"unsupported 1:1 action: {action}")
+
+
+def run_one_on_one_job(job: dict, run: dict, cfg: dict) -> None:
+    oo = portal_settings.load()["one_on_one"]
+    consolidate = run["kind"] == "one-on-one"
+    if consolidate:
+        context = team_api.one_on_one_context(meeting_id=run["meeting_id"])
+        if context["notes_hash"] != run.get("notes_hash"):
+            raise ValueError("the notes changed after the AI pass was started; run it again")
+    else:
+        context = team_api.one_on_one_context(member_key=run["member_key"])
+    prep_text = (OO_PREP.get(context["member_key"]) or {}).get("text") or ""
+    if consolidate:
+        candidates = one_on_one.jira_candidates(
+            team_api.one_on_one_source(context["member_key"])["jira"], context["notes"], prep_text,
+            *[f"{loop['text']} {loop.get('jira_key') or ''}" for loop in context["open_loops"]])
+        prompt = one_on_one.consolidate_prompt(
+            context, team_api.parse_notes(context["notes"]), prep_text, candidates)
+    else:
+        prompt = one_on_one.digest_prompt(context, prep_text)
+    run.update(context_bytes=len(prompt), truncated=False)
+    AI_STORE.save(run)
+    with ALIGN_LOCK:
+        job["current"] = "thinking"
+    with ai.isolated_home(OO_HOMES) as (home, cwd):
+        argv = ai.build_argv(prompt, model=oo["ai_model"] or cfg["model"], profile="one-on-one",
+                             allow_reads=False)
+        with ai_cancellable(job) as cancel:
+            result = ai.run_copilot(argv, cwd=str(cwd), timeout=cfg["timeout_s"],
+                                    env=ai.cli_env(argv) | {"COPILOT_HOME": str(home)},
+                                    cancel=cancel)
+    # The raw answer is never kept and the session is gone with its home.
+    answer = result.get("answer") or ""
+    result = dict(result, answer="", session_id=None)
+    if not result.get("error"):
+        try:
+            if consolidate:
+                run["result"] = team_api.check_ai_result(
+                    one_on_one.parse_answer(answer), context, candidates)
+            else:
+                one_on_one.set_digest(OO_PREP, context["member_key"], answer.strip()[:6000], run["id"])
+        except ValueError as error:
+            result["error"] = str(error)
+    _ai_finish(run, result)
+    with ALIGN_LOCK:
+        job.update(status="error" if run["error"] else "done", current=None,
+                   message=run["error"][:200] or "ready")
 
 
 # ------------------------------------------------------- PR CI triage ----
@@ -3290,6 +3451,7 @@ def _ci_triage_record(run: dict) -> None:
 # and never approves.
 AUTO_REVIEW_WAIT = 3600
 AUTO_REVIEW_POLL = 5
+AUTO_REVIEW_USAGE_EVERY = 30      # seconds between reads of a running review's transcript
 # What the unattended review may not run, on top of ai-run's dontAsk mode. The
 # skill needs GraphQL reads, so `gh api` is denied only where it can write.
 AUTO_REVIEW_DENY = (
@@ -3452,18 +3614,53 @@ def review_feature(task: dict) -> dict:
     return result
 
 
+def _feature_budget_spent(task: dict | None, cfg: dict, running: int = 0) -> str:
+    """'' or that the automatic reviews of this feature used up their token budget.
+
+    Counted over every run recorded on the review, plus ``running`` tokens of
+    a run that is not recorded yet.
+    """
+    limit = cfg["auto_budget_feature_ktok"] * 1000
+    used = int(((task or {}).get("auto_review") or {}).get("tokens") or 0) + running
+    if not limit or used < limit:
+        return ""
+    return (f"the token budget of this review is used up ({review_evidence.short(used)} of "
+            f"{review_evidence.short(limit)} tokens, Settings › Reviews)")
+
+
+def _day_budget_spent(cfg: dict) -> str:
+    """'' or that today's automatic reviews used up their token budget."""
+    limit = cfg["auto_budget_day_ktok"] * 1000
+    used = tm.auto_review_tokens() if limit else 0
+    if not limit or used < limit:
+        return ""
+    return (f"today's token budget for automatic reviews is used up "
+            f"({review_evidence.short(used)} of {review_evidence.short(limit)} tokens, "
+            "Settings › Reviews)")
+
+
 def start_auto_review(tid: str, prs: list[dict] | None = None,
-                      exclude: set[str] | None = None, why: str = "") -> dict:
+                      exclude: set[str] | None = None, why: str = "",
+                      instructions: str | None = None) -> dict:
     """Queue one automatic review of ``tid``; ValueError says why it cannot start.
 
     ``prs`` are the classified, head-pinned PRs when the caller (the scan)
     already has them; a manual start reads and classifies them here. ``why`` is
     what asked for the pass; it is kept on the report the pass registers.
+    ``instructions`` is what the user asks this pass to focus on, follow or
+    leave out ('' for nothing): saved on the review once the pass can start,
+    in place of instructions still waiting. None leaves those as they are.
     """
     task = _review_task(tid)
+    if instructions is not None:
+        instructions = tm.clean_review_instructions(instructions)
     busy = _review_busy(tid)
     if busy:
         raise ValueError(busy)
+    cfg = portal_settings.load()["reviews"]
+    spent = _feature_budget_spent(task, cfg) or _day_budget_spent(cfg)
+    if spent:
+        raise ValueError(spent)
     if prs is None:
         prs = review_feature(task)["prs"]
     need = review_auto.requirement(prs)
@@ -3472,6 +3669,8 @@ def start_auto_review(tid: str, prs: list[dict] | None = None,
     again = has_review_draft(task)
     revise = bool(_latest_report(task) and tm.pending_review_feedback(task))
     title = f"{'Revise' if revise else 'Re-review' if again else 'Review'} {tid} · {rec['label']}"
+    if instructions is not None:
+        tm.set_review_instructions(tid, instructions)
     tm.set_auto_review(tid, "queued", f"queued for {rec['label']}", heads=heads)
     try:
         job_id = enqueue_action({
@@ -3487,6 +3686,15 @@ def start_auto_review(tid: str, prs: list[dict] | None = None,
         raise
     return {"job": job_id, "workspace": rec["label"], "slot": rec["slot"],
             "manifest": _need_text(need)}
+
+
+def review_set_instructions(tid: str, text: str) -> dict:
+    """Keep or withdraw (empty ``text``) the instructions for the review's next pass."""
+    busy = _review_busy(tid)
+    if busy:
+        # The pass under way was shown the waiting text and settles it by that text.
+        raise ValueError(busy)
+    return {"instructions": tm.set_review_instructions(tid, text)}
 
 
 def review_feedback(tid: str, action: str, text: str = "", draft_id: str = "",
@@ -3654,12 +3862,104 @@ def _feedback_prompt(task: dict, last: dict, prs: list[dict], feedback: list[dic
     return lines
 
 
+MORPHEUS_SCRIPTS = ("~/.copilot/installed-plugins/ai-toolkit/morpheus/skills/morpheus/scripts",
+                    "~/ai-toolkit/plugins/teams/fw/morpheus/skills/morpheus/scripts")
+
+
+def _morpheus_scripts() -> str:
+    """Where the Morpheus firmware readers are on this machine; '' when not installed."""
+    for place in MORPHEUS_SCRIPTS:
+        path = Path(place).expanduser()
+        if (path / "fw_source.py").is_file():
+            return str(path)
+    return ""
+
+
+def review_checks(cfg: dict, task: dict, heads: dict) -> list[str]:
+    """The knowledge sources this pass must be seen consulting (Settings › Reviews).
+
+    A pass over code the latest report already covers (a revision with the
+    user's feedback, new comments only) repeats only the steps of every review.
+    Morpheus is not asked for on a machine without its readers.
+    """
+    required = [c for c in review_evidence.SOURCES if c in cfg["auto_required_checks"]]
+    last = _latest_report(task)
+    if last and {h.get("pr_url"): h.get("head_sha") for h in last.get("heads") or []} == heads:
+        required = [c for c in required if c in review_evidence.ALWAYS]
+    if "morpheus" in required and not _morpheus_scripts():
+        logging.warning("Morpheus is a required review check but its readers are not installed")
+        required.remove("morpheus")
+    return required
+
+
+def _checks_prompt(checks: list[str], ws_path: str, prs: list[dict], run_dir: str,
+                   waivers: bool) -> list[str]:
+    """The part of the review prompt that names the checks the portal verifies."""
+    asks = {
+        "kb": "**KB brief** (Step 0): run `scripts/kb.py brief` for the PRs' paths and diff "
+              "and apply what it returns.",
+        "threads": "**Existing threads** (Step 2): run `scripts/review_threads.py <PR URL>` "
+                   "for every PR above.",
+        "ip": "**IP skill**: invoke, with the Skill tool, the IP skill of every block the "
+              "change touches or relies on (`d2d-ip`, `pcie-ep-ip`, `su-ip`, `noc-ip`, "
+              "`psoc-ip`, any other `*-ip`, `ras-manageability`) and check the registers, "
+              "sequences and states the diff uses against it.",
+        "neo": "**Neo**: ask at least one targeted question with "
+               "`~/bin/neo-ask --chip a1|a2 \"...\"` about the hardware behaviour the change "
+               "depends on (a reset value, a sticky or latched bit, masking, ordering). Never "
+               "send it a related PR.",
+        "morpheus": "**Morpheus**: read how today's firmware does what the PRs change (the "
+                    "callers, the flow around the change, the other side of an interface) with "
+                    f"the Morpheus readers, run from a repo of the workspace such as "
+                    f"`{ws_path}/{prs[0]['path']}`: `python3 {_morpheus_scripts()}/fw_source.py "
+                    "callers|refs|flow|def|grep ...` (`--help` lists them all); `fw_specs.py` "
+                    "beside it reads what the specs intend.",
+        "hw-arch": "**hw-arch**: invoke the `hw-arch` skill for the system-level behaviour the "
+                   "change assumes (boot and reset order, address spaces, error flows, "
+                   "cross-IP ownership).",
+        "sw-arch": "**sw-arch**: invoke the `fw-arch` skill, the record of the SW architecture "
+                   "specs, for the contracts, ownership and requirements the change touches.",
+    }
+    lines = [
+        "",
+        "Knowledge sources, all required for this review. The portal reads this run's "
+        "transcript when it ends and accepts the review only if it shows each of them; a "
+        "review that skipped one fails and its report is withdrawn:",
+        "",
+        *(f"- {asks[check]}" for check in checks),
+        "",
+        "Ask each source a concrete question about this change (\"Check, then decide\" under "
+        "the skill's \"Consult the experts\"), and say in each PR's `Checked against` line, "
+        "per source, what was asked and what it changed in the review. A source that fails or "
+        "times out still counts once it was asked: keep the finding `[unverified]` and raise "
+        "the impact score, as the skill says.",
+    ]
+    optional = [check for check in checks if check not in review_evidence.ALWAYS]
+    if waivers and optional:
+        lines.append(
+            "Only when a source truly has nothing to say about these PRs, leave it out and "
+            f"write `{run_dir}/{review_evidence.CHECKS_FILE}` as "
+            f"`{{\"not_applicable\": {{\"<{'|'.join(optional)}>\": \"<the concrete reason>\"}}}}`; "
+            "the reason is shown to the user. The KB brief and the existing threads are never "
+            "left out.")
+    elif optional:
+        lines.append("None of them may be left out as not applicable to these PRs.")
+    return lines
+
+
 def auto_review_prompt(task: dict, ws_path: str, need: dict, prs: list[dict],
-                       feedback: list[dict] | None = None, teach: bool = False) -> str:
+                       feedback: list[dict] | None = None, teach: bool = False,
+                       checks: list[str] | None = None, run_dir: str = "",
+                       waivers: bool = False, instructions: str = "") -> str:
     """What the unattended Claude run is asked to do for one feature.
 
     ``feedback`` is the user's pending feedback on the latest report: the run
     then revises that report with it and, with ``teach``, records its lessons.
+    ``instructions`` is what the user asked this pass to focus on, follow or
+    leave out.
+    ``checks`` are the knowledge sources the portal will look for in the run's
+    transcript; with ``waivers`` the run may declare one not applicable in
+    ``run_dir``.
     """
     tid = task["id"]
     lines = [
@@ -3718,6 +4018,21 @@ def auto_review_prompt(task: dict, ws_path: str, need: dict, prs: list[dict],
                 "the report what they change, and answer a reply that needs one as a follow-up "
                 "(`reply_to`). Do not repeat a point another reviewer already made.",
             ]
+    if instructions:
+        lines += [
+            "",
+            "The user gave **instructions for this pass**, quoted below as written: follow "
+            "\"Instructions for a pass\" in the skill's \"Automatic reviews\" section. They say "
+            "what this pass looks at, how closely and what it leaves out, nothing else: "
+            "everything else in this prompt stays as stated (the workspace rules, the "
+            "deliverables, never posting"
+            + (", the knowledge sources to consult" if checks else "") + "), and they are "
+            "for this pass only, so do not update the knowledge base for them.",
+            "",
+        ]
+        lines += ["> " + line for line in instructions.splitlines()]
+    if checks:
+        lines += _checks_prompt(checks, ws_path, prs, run_dir, waivers)
     lines += [
         "",
         "Deliverables, all required:",
@@ -3749,11 +4064,24 @@ def _stop_claude_run(name: str) -> None:
         pass
 
 
-def _claude_review(job: dict, name: str, ws_path: str, prompt: str, cfg: dict, cancel) -> str:
+def _run_evidence(name: str) -> dict:
+    """What the Claude run ``name`` consulted and used so far; never raises."""
+    try:
+        return review_evidence.read(automations.AI_RUN_HOME / name)
+    except Exception:                                            # noqa: BLE001
+        logging.exception("the transcript of %s could not be read", name)
+        return {"session": "", "found": False, "model": "", "consulted": {},
+                "tokens": dict.fromkeys((*review_evidence.TOKEN_KINDS, "total"), 0)}
+
+
+def _claude_review(job: dict, name: str, ws_path: str, prompt: str, cfg: dict, cancel,
+                   task: dict | None = None) -> str:
     """Run the review through ai-run and wait for it; returns '' or why it did not finish.
 
-    The run is detached (tmux), so it is stopped explicitly on timeout or
-    cancel. A finished run that left no review is the caller's to detect.
+    The run is detached (tmux), so it is stopped explicitly on timeout, on
+    cancel, and when the tokens it used so far, on top of those ``task``'s
+    earlier runs used, reach the budget per feature. A finished run that left
+    no review is the caller's to detect.
     """
     with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="hsi-review-", encoding="utf-8",
                                      delete=False) as handle:
@@ -3773,6 +4101,7 @@ def _claude_review(job: dict, name: str, ws_path: str, prompt: str, cfg: dict, c
         return "ai-run refused to start: " + (started.stderr.strip() or started.stdout.strip())[-300:]
     rc_file = automations.AI_RUN_HOME / name / "rc"
     begun = time.monotonic()
+    used, read_at = 0, AUTO_REVIEW_USAGE_EVERY
     while True:
         if rc_file.exists():
             rc = rc_file.read_text(encoding="utf-8").strip()
@@ -3786,8 +4115,16 @@ def _claude_review(job: dict, name: str, ws_path: str, prompt: str, cfg: dict, c
             return f"stopped after {cfg['auto_timeout_s']} s (Settings › Reviews timeout)"
         if not automations._tmux_alive(name) and not rc_file.exists():
             return "the Claude run ended without a result"
+        if elapsed >= read_at:
+            read_at = elapsed + AUTO_REVIEW_USAGE_EVERY
+            used = _run_evidence(name)["tokens"]["total"]
+            spent = _feature_budget_spent(task, cfg, used)
+            if spent:
+                _stop_claude_run(name)
+                return f"stopped: {spent}"
         with ALIGN_LOCK:
-            job["current"] = f"Claude is reviewing ({int(elapsed // 60)} min)"
+            job["current"] = (f"Claude is reviewing ({int(elapsed // 60)} min"
+                              + (f" · {review_evidence.short(used)} tokens" if used else "") + ")")
         cancel.wait(AUTO_REVIEW_POLL)
 
 
@@ -3853,6 +4190,47 @@ def auto_post_requests(tid: str, draft: dict, cfg: dict) -> tuple[list[dict], st
            for event in (request.get("events") or {}).values()):
         raise RuntimeError("an approval is never posted automatically")
     return requests, "" if requests else "nothing to post automatically"
+
+
+def _record_usage(tid: str, name: str, evidence: dict) -> str:
+    """Keep the tokens the run used on the review; '' or how to say them in the outcome."""
+    tokens = evidence["tokens"]
+    if not tokens["total"]:
+        return ""
+    try:
+        tm.add_auto_review_usage(tid, name, tokens, evidence["model"])
+    except (LookupError, ValueError) as error:
+        logging.warning("token use of %s not recorded: %s", name, error)
+    return (f"{review_evidence.short(tokens['total'])} tokens"
+            + (f" ({evidence['model']})" if evidence["model"] else ""))
+
+
+def _checks_verdict(checks: list[str], evidence: dict, name: str,
+                    cfg: dict) -> tuple[str, str, dict]:
+    """(why the run fails its required checks or '', what it consulted, its waivers).
+
+    The evidence is the run's own transcript; a source the run declared not
+    applicable counts only with Settings › Reviews "auto_check_waivers" on.
+    """
+    label = review_evidence.SOURCES
+    seen = [check for check in label if check in evidence["consulted"]]
+    stated = (review_evidence.waivers(automations.AI_RUN_HOME / name)
+              if cfg["auto_check_waivers"] else {})
+    waived = {check: why for check, why in stated.items()
+              if check in checks and check not in seen}
+    consulted = "; ".join(filter(None, (
+        "consulted " + ", ".join(label[check] for check in seen) if seen else "",
+        "not applicable: " + ", ".join(label[check] for check in waived) if waived else "")))
+    lacking = [check for check in checks if check not in seen and check not in waived]
+    if not lacking:
+        return "", consulted, waived
+    if not evidence["found"]:
+        return ("the transcript of the Claude run was not found, so its required checks ("
+                + ", ".join(label[check] for check in checks) + ") could not be verified",
+                consulted, waived)
+    return ("the review skipped required checks: its run shows no "
+            + ", ".join(label[check] for check in lacking) + " (Settings › Reviews)",
+            consulted, waived)
 
 
 def _review_outcome(draft: dict) -> str:
@@ -3970,13 +4348,20 @@ def run_auto_review(job: dict) -> None:
             feedback = tm.pending_review_feedback(task) if _latest_report(task) else []
             teach = bool(feedback) and cfg["auto_feedback_teach"]
             learned = _kb_marks() if teach else None
+            instructions = tm.pending_review_instructions(task)
+            checks = review_checks(cfg, task, heads)
             step("review", f"Claude {'revision with your feedback' if feedback else 'review'} "
                            f"in {rec['label']}", detail=f"ai-run {name}")
-            trouble = _claude_review(job, name, rec["path"],
-                                     auto_review_prompt(task, rec["path"], need, prs, feedback,
-                                                        teach), cfg, cancel)
+            trouble = _claude_review(
+                job, name, rec["path"],
+                auto_review_prompt(task, rec["path"], need, prs, feedback, teach, checks,
+                                   str(automations.AI_RUN_HOME / name), cfg["auto_check_waivers"],
+                                   instructions),
+                cfg, cancel, task)
+            evidence = _run_evidence(name)
+            used = _record_usage(tid, name, evidence)
             if trouble == "cancelled":
-                return close("skipped", "cancelled by you", rec)
+                return close("skipped", "; ".join(filter(None, ("cancelled by you", used))), rec)
             step("verify", "Checking the registered review")
             draft, missing = _registered_review(tid, before, heads, since)
             if draft is None:
@@ -3984,8 +4369,25 @@ def run_auto_review(job: dict) -> None:
                 note = (" ".join(blocked.read_text(encoding="utf-8", errors="replace").split())[:300]
                         if blocked.is_file() else "")
                 return close("failed", "; ".join(filter(None, (
-                    trouble or missing, note, f"see: ai-run log {name}"))), rec)
-            outcome = _review_outcome(draft)
+                    trouble or missing, note, used, f"see: ai-run log {name}"))), rec)
+            skipped, consulted, waived = _checks_verdict(checks, evidence, name, cfg)
+            if skipped:
+                # Not a review pass: taken off the record so that the next run reviews again.
+                kept = f"its report {draft['file']} is kept in the drafts directory, not accepted"
+                if ("task", draft["id"]) in before:
+                    kept = f"its report {draft['file']} was registered before this pass and stays"
+                else:
+                    try:
+                        tm.withdraw_review_draft(tid, draft["id"])
+                    except (LookupError, ValueError) as error:
+                        kept = f"its report {draft['file']} could not be withdrawn: {error}"
+                return close("failed", "; ".join(filter(None, (
+                    skipped, kept, consulted, used, f"see: ai-run log {name}"))), rec)
+            if waived:
+                tm_note(tid, "automatic review, not applicable according to the run: "
+                        + "; ".join(f"{review_evidence.SOURCES[check]}: {why[:200]}"
+                                    for check, why in waived.items()))
+            outcome = "; ".join(filter(None, (_review_outcome(draft), consulted, used)))
             # Applied feedback tells its own part of why; keep the rest on the report.
             reason = "; ".join(part for part in (job.get("why") or "").split("; ")
                                if part and part != "your feedback on the report")
@@ -4004,6 +4406,12 @@ def run_auto_review(job: dict) -> None:
                                    if lessons else ""))
                 except (LookupError, ValueError) as error:
                     outcome += f"; the feedback could not be marked applied: {error}"
+            if instructions:
+                try:
+                    tm.settle_review_instructions(tid, draft["id"], instructions)
+                    outcome += "; followed your instructions"
+                except (LookupError, ValueError) as error:
+                    outcome += f"; your instructions could not be recorded on the report: {error}"
             return close("done", outcome, rec, draft if draft.get("findings") else None)
     except Exception as error:                                   # noqa: BLE001
         logging.exception("automatic review of %s failed", tid)
@@ -4025,6 +4433,8 @@ def reconcile_auto_reviews() -> list[str]:
             continue
         if auto.get("run") and automations._tmux_alive(auto["run"]):
             _stop_claude_run(auto["run"])
+        if auto.get("run"):
+            _record_usage(task["id"], auto["run"], _run_evidence(auto["run"]))
         left, holds = auto.get("slot") or "", wm.slot_of_task(task["id"])
         if left and holds and wm.record(holds)["slot"] == left:
             try:
@@ -4118,6 +4528,7 @@ def run_auto_review_scan(job: dict) -> None:
                            (ACTION_QUEUE.max_workers if ACTION_QUEUE else 4) - 2))
         running, started, claimed = len(_live_auto_reviews()), 0, set()
         day_left = cfg["auto_max_per_day"] - tm.auto_review_starts()
+        day_spent = _day_budget_spent(cfg)
         for number, feature in enumerate(found["features"], 1):
             upd(current=f"{feature['key']} ({number}/{len(found['features'])})", scanned=number)
             tracking = [tasks[tid] for tid in dict.fromkeys(
@@ -4142,6 +4553,13 @@ def run_auto_review_scan(job: dict) -> None:
             if verdict != "review":
                 if why:
                     row(feature, "waiting" if verdict == "wait" else "skipped", why)
+                continue
+            spent = _feature_budget_spent(task, cfg)
+            if spent:
+                row(feature, "skipped", f"{task['id']}: {spent}")
+                continue
+            if day_spent:
+                row(feature, "later", day_spent)
                 continue
             if started >= cfg["auto_max_per_run"]:
                 row(feature, "later", f"this run already started {started} review(s)")
@@ -5424,6 +5842,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     else:
                         with lock:
                             result = team_api.mutate(data["action"], data.get("data"))
+                    if data["action"] in ("one-on-one-finish", "one-on-one-discard"):
+                        # The AI proposals of a closed 1:1 are not kept.
+                        AI_STORE.drop_field("result", meeting_id=data["data"].get("id"))
                     return self._send(200, json.dumps({"result": result}, ensure_ascii=False))
                 except (ValueError, KeyError, TypeError) as exc:
                     status = 409 if "revision" in str(exc).lower() else 400
@@ -5431,6 +5852,32 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 except Exception as exc:
                     print(f"[portal/team] save failed: {exc}", file=sys.stderr)
                     return self._send(500, json.dumps({"error": "Team record was not saved; check service logs"}))
+
+            # 1:1 prep text and AI passes. Private mode only; same-origin only.
+            if self.path == "/api/team/one-on-one":
+                origin = self.headers.get("Origin")
+                if ((origin and origin != f"http://{self.headers.get('Host')}")
+                        or self.headers.get("X-Team-Private") != "1"):
+                    return self._send(403, json.dumps({"error": "Enable private mode for 1:1 prep and AI"}))
+                try:
+                    size = int(self.headers.get("Content-Length") or 0)
+                    if not 0 < size <= 200_000:
+                        raise ValueError("Request must be between 1 byte and 200 kB")
+                    data = json.loads(self.rfile.read(size))
+                    if not isinstance(data, dict):
+                        raise ValueError("action and data are required")
+                    return self._send(200, json.dumps({"result": one_on_one_action(data, lock)},
+                                                      ensure_ascii=False))
+                except ai.CapReached as exc:
+                    return self._send(429, json.dumps({"error": str(exc)}))
+                except (ValueError, KeyError, TypeError) as exc:
+                    return self._send(400, json.dumps({"error": str(exc)}))
+                except confluence_reader.ConfluenceError as exc:
+                    # Reader errors name the HTTP status only; never the page text.
+                    return self._send(502, json.dumps({"error": str(exc)}))
+                except Exception as exc:
+                    print(f"[portal/one-on-one] {type(exc).__name__}", file=sys.stderr)
+                    return self._send(500, json.dumps({"error": "1:1 action failed; check service logs"}))
 
             # The PR scan shells out to `gh` and can run long. An optional
             # {"feature_ids": [..]} body limits it to the selected features.
@@ -5579,7 +6026,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             # Portal-owned settings. Same-origin only; revision-checked; each
             # change is journaled. Schedule edits rewrite the timer drop-in.
             if self.path in ("/api/ai/run", "/api/ai/ci-triage", "/api/reviews/auto-review",
-                             "/api/reviews/auto-run", "/api/reviews/feedback"):
+                             "/api/reviews/auto-run", "/api/reviews/feedback",
+                             "/api/reviews/handled", "/api/reviews/instructions"):
                 origin = self.headers.get("Origin")
                 if origin and origin != f"http://{self.headers.get('Host')}":
                     return self._send(403, json.dumps({"error": "cross-origin request rejected"}))
@@ -5613,11 +6061,31 @@ def cmd_serve(args: argparse.Namespace) -> int:
                         if action == "drop" and not ids[1]:
                             raise ValueError("feedback_id is required")
                         result = review_feedback(tid, action, text, *ids)
-                    else:
+                    elif self.path == "/api/reviews/handled":
+                        # Reviews: mark handled by hand / needs my attention.
                         tid = payload.get("task_id")
                         if not isinstance(tid, str) or not re.fullmatch(r"T-\d+", tid):
                             raise ValueError("task_id must be a review id")
-                        result = start_auto_review(tid, why="requested with Review now")
+                        if payload.get("handled") not in (True, False):
+                            raise ValueError("handled must be true or false")
+                        result = review_set_handled(tid, payload["handled"])
+                    elif self.path == "/api/reviews/instructions":
+                        # Reviews: keep or withdraw the instructions for the next pass.
+                        tid, text = payload.get("task_id"), payload.get("text")
+                        if not isinstance(tid, str) or not re.fullmatch(r"T-\d+", tid):
+                            raise ValueError("task_id must be a review id")
+                        if not isinstance(text, str):
+                            raise ValueError("text must be a string")
+                        result = review_set_instructions(tid, text)
+                    else:
+                        # Review now / Re-review now, with the dialog's instructions.
+                        tid, text = payload.get("task_id"), payload.get("instructions")
+                        if not isinstance(tid, str) or not re.fullmatch(r"T-\d+", tid):
+                            raise ValueError("task_id must be a review id")
+                        if text is not None and not isinstance(text, str):
+                            raise ValueError("instructions must be a string")
+                        result = start_auto_review(tid, why="requested with Review now",
+                                                   instructions=text)
                 except LookupError as e:
                     return self._send(404, json.dumps({"error": str(e)}))
                 except ai.CapReached as e:

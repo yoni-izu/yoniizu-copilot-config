@@ -138,7 +138,7 @@ test("the expanded review lists its passes, newest first, with why each ran and 
       {findings:{counts:{blocker:1},verdicts:{[url]:"request-changes"}},
         posts:[{pr_url:url,event:"REQUEST_CHANGES",at:"2026-12-01T10:00:00Z"}]}),
     draft("p2","2026-12-05","b",{n:2,of:3,kind:"re-review",why:"new commits in one#1; author comments since the review"},
-      {findings:{counts:{nit:2},verdicts:{[url]:"comment"}}}),
+      {findings:{counts:{nit:2},verdicts:{[url]:"comment"}},instructions:"Focus on <locking>\nIgnore tests"}),
     draft("p3","2026-12-06","b",{n:3,of:3,kind:"revision",why:"your <feedback>"},
       {findings:{counts:{},verdicts:{[url]:"approve"}}}),
   ],reviews:[{repo:"one",pr_number:1,pr_url:url,drafts:[{id:"legacy",updated_at:"2026-10-20",head_sha:"d".repeat(40)}]}]};
@@ -153,12 +153,18 @@ test("the expanded review lists its passes, newest first, with why each ran and 
   assert.match(items[1],/2 nit<\/span> <span class="muted">· recommends<\/span> <b class="rv-verdict rv-verdict-comment">comment</);
   assert.match(items[2],/>Pass 1<\/a> <span class="badge rv-kind rv-kind-review">review<\/span> <small>01\/12\/2026 · first review · one#1 <code>a{40}/);
   assert.match(items[2],/1 blocker<\/span>[^]*✓ posted request-changes</);
+  // The instructions a pass was given are shown on that pass only.
+  assert.match(items[1],/<div class="rv-pass-told"><b>Your instructions:<\/b> <span>Focus on &lt;locking&gt;\nIgnore tests<\/span><\/div>$/);
+  assert.equal((html.match(/rv-pass-told/g)||[]).length,1);
   // Drafts from before passes existed stay under "Earlier drafts".
   assert.match(html,/Earlier drafts \(1\)[^]*Per-PR draft · Saved 20\/10\/2026/);
 
   // One pass needs no list; the static export names the passes without links.
   const single=context.reviewDraftsHtml({id:"T-002",review_drafts:[draft("only","2026-12-01","a",{n:1,of:1,kind:"review",why:"first review"})]});
-  assert.doesNotMatch(single,/Review passes|Pass 1/);
+  assert.doesNotMatch(single,/Review passes|Pass 1|rv-pass-told/);
+  const told=context.reviewDraftsHtml({id:"T-002",review_drafts:[draft("only","2026-12-01","a",
+    {n:1,of:1,kind:"review",why:"first review; your instructions"},{instructions:"Skip the docs"})]});
+  assert.match(told,/<\/small><div class="rv-pass-told"><b>Your instructions:<\/b> <span>Skip the docs<\/span><\/div>/);
   const exported=draftHarness(false).reviewDraftsHtml(task);
   assert.match(exported,/<b class="rv-pass-n">Pass 2<\/b>/);
   assert.doesNotMatch(exported,/href=/);
@@ -1167,7 +1173,7 @@ function reviewHarness(served=true) {
   const elements = {
     "rv-q": {value: ""}, "rv-stats": {innerHTML: ""},
     "rv-hidedone": {checked: true}, "rv-hasdraft": {checked: false},
-    "rv-updated": {checked: false},
+    "rv-updated": {checked: false}, "rv-hidehandled": {checked: true},
   };
   const tasks = [
     {id: "T-001", category: "development", status: "todo", title: "Not a review"},
@@ -1266,6 +1272,183 @@ test("A review is taken on by hand in a free review workspace, whatever the auto
   assert.equal(vm.runInContext("reviewWorkspaceLine", context)(merged), "");
   const fixed = reviewHarness(false);
   assert.equal(vm.runInContext("reviewWorkspaceLine", fixed.context)(fixed.tasks[3]), "");
+});
+
+test("instructions waiting for the next pass are shown in the expanded review and marked on the row", () => {
+  const {context, tasks} = reviewHarness();
+  const fresh = tasks.find(task => task.id === "T-008");
+  const line = (task = fresh) => vm.runInContext("reviewInstructionsLine", context)(task);
+  const marker = (task = fresh) => vm.runInContext("reviewInstructionsMarker", context)(task);
+  assert.equal(line() + marker(), "");
+
+  fresh.review_instructions = {text: "Focus on <locking>\nIgnore tests", at: "2026-12-12T08:00:00Z"};
+  assert.match(line(), /^<div class="rv-told" data-review-told="T-008"><b>Instructions for the next pass<\/b> <small class="muted">12\/12\/2026[^<]* · waiting: the next review of this feature follows them<\/small>/);
+  assert.match(line(), /data-told-drop title="Withdraw these instructions"/);
+  assert.match(line(), /<div class="rv-told-text">Focus on &lt;locking&gt;\nIgnore tests<\/div><\/div>$/);
+  assert.match(marker(), /class="rv-fb-mark" title="Instructions wait for the next review[^"]*">✎ instructions</);
+
+  // The review under way was given them: no withdrawing behind its back, no marker.
+  context.ACTION_UI.jobs = [{kind: "auto-review", task_id: "T-008", status: "running"}];
+  assert.match(line(), /<b>Instructions for this pass<\/b> <small class="muted">[^<]*given to the review that is queued or running</);
+  assert.doesNotMatch(line(), /data-told-drop/);
+  assert.equal(marker(), "");
+  context.ACTION_UI.jobs = [];
+
+  // A closed review shows no marker; the static export cannot withdraw.
+  assert.equal(marker({...fresh, status: "done"}), "");
+  const fixed = reviewHarness(false);
+  fixed.tasks[3].review_instructions = fresh.review_instructions;
+  const exported = vm.runInContext("reviewInstructionsLine", fixed.context)(fixed.tasks[3]);
+  assert.match(exported, /rv-told-text/);
+  assert.doesNotMatch(exported, /data-told-drop/);
+});
+
+function nowDialogHarness({fail = ""} = {}) {
+  const {context, tasks} = reviewHarness();
+  const element = () => {
+    const handlers = {};
+    return {handlers, className: "", innerHTML: "", textContent: "", value: "", disabled: false,
+      isConnected: true, focused: 0, parts: {},
+      addEventListener(type, handler) { handlers[type] = handler; },
+      querySelector(selector) { return this.parts[selector] ||= element(); },
+      querySelectorAll: () => [], focus() { this.focused++; }, remove() { this.isConnected = false; },
+      submitted: 0, requestSubmit() { this.submitted++; }};
+  };
+  const overlays = [], calls = [], cards = [], polled = [];
+  let rendered = 0;
+  Object.assign(context.document, {activeElement: null, body: {appendChild() {}},
+    createElement: () => { overlays.push(element()); return overlays.at(-1); }});
+  Object.assign(context, {
+    notifyCard: card => cards.push(card), refreshActionQueue() {}, render() { rendered++; }, WORKSPACES: {},
+    pollAlign: job => polled.push(job),
+    fetch: async (path, options) => {
+      if (!options || !options.method) return {ok: true, json: async () => ({tasks: [{id: "T-reloaded"}]})};
+      calls.push([path, JSON.parse(options.body)]);
+      return fail ? {ok: false, status: 400, json: async () => ({error: fail})}
+        : {ok: true, json: async () => ({ok: true, job: "action-7", workspace: "review_01", manifest: "iridium @ main"})};
+    },
+  });
+  vm.runInContext(block("function reviewNow(", "document.addEventListener("), context);
+  const overlay = () => overlays.at(-1);
+  return {context, tasks, overlay, calls, cards, polled, rendered: () => rendered,
+    area: () => overlay().parts[".rv-now-text"], error: () => overlay().parts[".task-bulk-error"],
+    type(text) { this.area().value = text; this.area().handlers.input(); },
+    submit: () => overlay().parts.form.handlers.submit({preventDefault() {}})};
+}
+
+test("Review now opens a dialog that takes instructions for the pass; nothing starts before Start", async () => {
+  let h = nowDialogHarness();
+  const button = {disabled: false};
+  h.context.reviewNow("T-008", button);
+  const html = h.overlay().innerHTML;
+  assert.match(html, /role="dialog" aria-modal="true" aria-labelledby="rv-now-title"/);
+  assert.match(html, /<h3 id="rv-now-title">Re-review T-008 now<\/h3>/);
+  assert.match(html, /\(only what changed since the reviewed heads\)[^<]*Nothing is posted unless automatic posting is on/);
+  assert.match(html, /<label for="rv-now-text"><b>Instructions for this pass<\/b> <small class="muted">optional<\/small><\/label>/);
+  assert.match(html, /<textarea id="rv-now-text" class="rv-now-text" rows="6" maxlength="4000"[^>]*placeholder="What to focus on, guidelines to follow, what to ignore\./);
+  assert.match(html, /For this pass only[^<]*They do not teach the reviewer/);
+  assert.doesNotMatch(html, /left by a pass/);
+  assert.match(html, /data-rv-submit>Start re-review</);
+  assert.equal(h.area().focused, 1);
+  assert.equal(h.area().value, "");
+  assert.deepEqual(h.calls, []);
+
+  // Cancel, Escape and a click on the backdrop start nothing and keep what was typed.
+  h.type("Focus on the locking");
+  h.overlay().parts["[data-rv-cancel]"].handlers.click();
+  assert.equal(h.overlay().isConnected, false);
+  h.context.reviewNow("T-008", button);
+  assert.equal(h.area().value, "Focus on the locking");
+  h.overlay().handlers.keydown({key: "Escape", preventDefault() {}});
+  assert.equal(h.overlay().isConnected, false);
+  h.context.reviewNow("T-008", button);
+  // A selection dragged out of the box ends on the backdrop: that does not close.
+  h.overlay().handlers.mousedown({target: h.area()});
+  h.overlay().handlers.click({target: h.overlay()});
+  assert.equal(h.overlay().isConnected, true);
+  h.overlay().handlers.mousedown({target: h.overlay()});
+  h.overlay().handlers.click({target: h.overlay()});
+  assert.equal(h.overlay().isConnected, false);
+  assert.deepEqual(h.calls, []);
+
+  // Start sends the instructions with the request and reloads the review.
+  h.context.reviewNow("T-008", button);
+  await h.submit();
+  assert.deepEqual(h.calls, [["/api/reviews/auto-review", {task_id: "T-008", instructions: "Focus on the locking"}]]);
+  assert.equal(h.overlay().isConnected, false);
+  assert.equal(button.disabled, true);
+  assert.deepEqual(h.cards.map(card => [card.title, card.tone]), [["Review of T-008 queued", "ok"]]);
+  assert.match(h.cards[0].body, /Workspace review_01 \(iridium @ main\), with your instructions\./);
+  assert.deepEqual(h.polled, ["action-7"]);
+  assert.equal(h.context.TASKS[0].id, "T-reloaded");
+  assert.equal(h.rendered(), 1);
+  // What was sent is not offered again.
+  h.context.TASKS = h.tasks;
+  h.context.reviewNow("T-008", button);
+  assert.equal(h.area().value, "");
+
+  // A first review, started from the menu (no button), with nothing typed.
+  h = nowDialogHarness();
+  h.tasks.find(task => task.id === "T-008").review_drafts = [];
+  h.context.reviewNow("T-008", {});
+  assert.match(h.overlay().innerHTML, /<h3 id="rv-now-title">Review T-008 now<\/h3>/);
+  assert.doesNotMatch(h.overlay().innerHTML, /only what changed/);
+  assert.match(h.overlay().innerHTML, /data-rv-submit>Start review</);
+  h.overlay().handlers.keydown({key: "Enter", ctrlKey: true, preventDefault() {}});
+  assert.equal(h.overlay().parts.form.submitted, 1);
+  await h.submit();
+  assert.deepEqual(h.calls, [["/api/reviews/auto-review", {task_id: "T-008", instructions: ""}]]);
+  assert.doesNotMatch(h.cards[0].body, /instructions/);
+
+  // The static export has no dialog.
+  const fixed = reviewHarness(false);
+  vm.runInContext(block("function reviewNow(", "document.addEventListener("), fixed.context);
+  assert.equal(fixed.context.reviewNow("T-008", {}), undefined);
+});
+
+test("the Review now dialog offers instructions left by an unfinished pass and stays open on an error", async () => {
+  const h = nowDialogHarness({fail: "no free review workspace"});
+  h.tasks.find(task => task.id === "T-008").review_instructions = {text: "Ignore the tests", at: "2026-12-12T08:00:00Z"};
+  h.context.reviewNow("T-008", {});
+  assert.match(h.overlay().innerHTML, /These instructions were left by a pass that did not register a report; edit or clear them\./);
+  assert.equal(h.area().value, "Ignore the tests");
+  await h.submit();
+  assert.deepEqual(h.calls, [["/api/reviews/auto-review", {task_id: "T-008", instructions: "Ignore the tests"}]]);
+  assert.equal(h.overlay().isConnected, true);
+  assert.equal(h.error().textContent, "no free review workspace");
+  assert.equal(h.overlay().parts["[data-rv-submit]"].disabled, false);
+  assert.deepEqual(h.cards, []);
+  // Clearing the box is remembered over the waiting text.
+  h.type("");
+  h.overlay().parts["[data-rv-cancel]"].handlers.click();
+  h.context.reviewNow("T-008", {});
+  assert.equal(h.area().value, "");
+});
+
+test("the ✕ of waiting instructions withdraws them through the task owner; other clicks on the line do nothing", async () => {
+  for (const fail of ["", "a review of T-008 is already queued"]) {
+    const h = nowDialogHarness({fail});
+    let click;
+    h.context.document.addEventListener = (type, handler) => { click = handler; };
+    vm.runInContext(block("// Withdraw the instructions that wait", "// ---- manual review"), h.context);
+    vm.runInContext('RV_NOW_TEXT.set("T-008", "typed earlier")', h.context);
+    const message = {textContent: ""}, drop = {disabled: false};
+    const line = {dataset: {reviewTold: "T-008"}, querySelector: () => message};
+    const event = hit => ({stopped: 0, prevented: 0, stopPropagation() { this.stopped++; },
+      preventDefault() { this.prevented++; },
+      target: {closest: selector => selector === ".rv-told" ? line : hit && drop}});
+    // Outside the line the row keeps its click; on the text the row does not toggle.
+    const outside = {target: {closest: () => null}, stopPropagation() { throw new Error("stopped"); }};
+    await click(outside);
+    const text = event(false);
+    await click(text);
+    assert.deepEqual([text.stopped, text.prevented, h.calls.length], [1, 0, 0]);
+    await click(event(true));
+    assert.deepEqual(h.calls, [["/api/reviews/instructions", {task_id: "T-008", text: ""}]]);
+    const kept = vm.runInContext('RV_NOW_TEXT.has("T-008")', h.context);
+    if (fail) assert.deepEqual([message.textContent, drop.disabled, kept, h.rendered()], [fail, false, true, 0]);
+    else assert.deepEqual([message.textContent, drop.disabled, kept, h.rendered()], ["", true, false, 1]);
+  }
 });
 
 test("Feedback on a report is typed in the expanded review, revises the report and shows what it taught", () => {
@@ -1409,6 +1592,70 @@ test("review summary counts open reviews by state", () => {
   assert.match(html, />3<\/div><div class="l">Open&nbsp;PRs/);
 });
 
+test("a handled review is hidden, marked and no longer waits on me until it is back", () => {
+  const {context, elements, tasks, ids} = reviewHarness();
+  const fresh = tasks[3], at = "2026-12-12T09:00:00Z";
+  assert.equal(context.reviewHandledMarker(fresh), "");
+  assert.equal(context.reviewHandledLine(fresh), "");
+  fresh.handled = {handled: true, how: "marked", at, back: []};
+  assert.deepEqual(ids(), ["T-003"]);                              // Hide handled is on
+  assert.deepEqual(Array.from(context.reviewMatches(), t => t.id), ["T-008", "T-003"]);
+  assert.deepEqual(Array.from(tasks.filter(context.reviewWaitsOnMe), t => t.id), []);
+  elements["rv-hidehandled"].checked = false;
+  assert.deepEqual(ids(), ["T-008", "T-003"]);
+  const row = context.reviewRowHtml(fresh);
+  assert.match(row, /class="badge rv-pending">pending<\/span> <span class="rv-handled" title="Handled: marked handled by hand 12\/12\/2026 09:00:00Z\. It comes back[^"]+">✓ handled</);
+  assert.match(context.reviewHandledLine(fresh), /<b>Handled<\/b> <span class="rv-handled">✓ handled<\/span> <small>marked handled by hand 12\/12\/2026/);
+  context.renderReviewStats();
+  assert.match(elements["rv-stats"].innerHTML, />0<\/div><div class="l">Waiting&nbsp;on&nbsp;me/);
+  assert.match(elements["rv-stats"].innerHTML, />1<\/div><div class="l">Handled</);
+
+  fresh.handled = {handled: true, how: "posted", at, back: []};
+  assert.match(context.reviewRowHtml(fresh), /title="Handled: your review was posted 12\/12\/2026/);
+
+  fresh.handled = {handled: false, how: "posted", at, back: ["ip.se.sw.fw#11: new commits", "x#1: the <author> commented"]};
+  elements["rv-hidehandled"].checked = true;
+  assert.deepEqual(ids(), ["T-008", "T-003"]);                     // back: listed again
+  assert.deepEqual(Array.from(tasks.filter(context.reviewWaitsOnMe), t => t.id), ["T-008"]);
+  const back = context.reviewRowHtml(fresh);
+  assert.match(back, /<span class="rv-back" title="Was handled \(your review was posted 12\/12\/2026 09:00:00Z\); needs you again:\nip\.se\.sw\.fw#11: new commits\nx#1: the &lt;author&gt; commented">↺ back</);
+  assert.doesNotMatch(back, /rv-handled/);
+  assert.match(context.reviewHandledLine(fresh), /<span class="rv-back">↺ back<\/span> <small>your review was posted [^<]+; since then:<\/small><ul><li>ip\.se\.sw\.fw#11: new commits<\/li><li>x#1: the &lt;author&gt; commented<\/li><\/ul>/);
+
+  // A closed review is never "handled": Hide done/cancelled is the filter for it.
+  assert.equal(context.reviewIsHandled(tasks[2]), false);
+});
+
+test("the review menu marks a review handled and brings a handled one back", () => {
+  const {context} = reviewHarness();
+  const menu = task => context.reviewMenuHtml(context.reviewActions(task));
+  assert.match(menu(postableReview()), /data-act="handled" title="Nothing for you to do here now[^"]+">✓ Mark handled</);
+  const handled = {...postableReview(), handled: {handled: true, how: "marked", at: "2026-12-17T08:00:00Z", back: []}};
+  assert.match(menu(handled), /data-act="unhandled" title="List this review as needing you again[^"]+">↺ Needs my attention</);
+  assert.doesNotMatch(menu(handled), /Mark handled/);
+  const back = {...postableReview(), handled: {handled: false, how: "marked", at: "2026-12-17T08:00:00Z", back: ["x#1: new commits"]}};
+  assert.match(menu(back), /data-act="handled" title="[^"]+">✓ Mark handled</);
+  assert.match(menu({...postableReview(), status: "done"}), /data-act="handled" disabled title="This review is closed\.">✓ Mark handled</);
+});
+
+test("marking a review handled posts to the task owner's route and re-reads the reviews", async () => {
+  const {context} = reviewHarness();
+  const calls = [], drawn = [];
+  context.fetch = async (url, options = {}) => {
+    calls.push([url, options.body ? JSON.parse(options.body) : null]);
+    return {ok: true, json: async () => url === "/api/tasks" ? {tasks: [{id: "T-900"}]} : {ok: true}};
+  };
+  Object.assign(context, {buildFilters: () => drawn.push("filters"), render: () => drawn.push("render"),
+    buildSections: () => drawn.push("sections")});
+  vm.runInContext(block("async function reviewPostCall(", "// Post comments / Post verdict"), context);
+  await context.reviewAct("T-008", {dataset: {act: "handled"}});
+  await context.reviewAct("T-900", {dataset: {act: "unhandled"}});
+  assert.deepEqual(calls, [["/api/reviews/handled", {task_id: "T-008", handled: true}], ["/api/tasks", null],
+    ["/api/reviews/handled", {task_id: "T-900", handled: false}], ["/api/tasks", null]]);
+  assert.deepEqual(drawn, ["filters", "render", "sections", "filters", "render", "sections"]);
+  assert.equal(vm.runInContext("TASKS[0].id", context), "T-900");
+});
+
 const RV_URL = "https://github.com/example/ip.se.sw.fw/pull/11";
 function postableReview(extra = {}) {
   return {id: "T-009", category: "code-review", status: "in-progress", title: "Feature <x>",
@@ -1486,8 +1733,8 @@ test("a review row keeps its actions in one menu; what cannot run is listed disa
   const labels = html => Array.from(html.matchAll(/role="menuitem"[^>]*>([^<]+)</g), m => m[1]);
 
   const open = menu(postableReview());
-  assert.deepEqual(labels(open), ["View review", "Post comments…", "Post verdict…", "↻ Re-review now",
-    "✎ Give feedback…", "⌂ Take on by hand…"]);
+  assert.deepEqual(labels(open), ["View review", "Post comments…", "Post verdict…", "↻ Re-review now…",
+    "✎ Give feedback…", "⌂ Take on by hand…", "✓ Mark handled"]);
   assert.match(open, /<a role="menuitem" href="\/review-drafts\/T-009\/e{32}" target="_blank" rel="noopener"/);
   assert.match(open, /data-act="post-comments" data-draft="e{32}" title="Post the findings[^"]+">Post comments…</);
   assert.match(open, /data-act="post-verdict" data-draft="e{32}" title="[^"]+">Post verdict…</);
@@ -1505,13 +1752,13 @@ test("a review row keeps its actions in one menu; what cannot run is listed disa
   const none = menu(tasks[1]);  // no review written yet
   assert.match(none, /<button type="button" role="menuitem" data-act="" disabled title="No review was written yet\.">View review</);
   assert.match(none, /data-act="post-verdict" disabled title="No review was written yet\."/);
-  assert.match(none, /data-act="review-now" title="Review now[^"]+">✦ Review now</);
+  assert.match(none, /data-act="review-now" title="Review now[^"]+">✦ Review now…</);
   assert.match(none, /data-focus="\.rv-fb-text" disabled title="Feedback is given on a written review; there is none yet\."/);
 
   const closed = menu({...postableReview(), status: "done"});
   assert.match(closed, /<a role="menuitem" href=/);
   assert.match(closed, /data-act="post-verdict"[^>]* disabled title="This review is closed\."/);
-  assert.match(closed, /data-act="review-now" disabled title="This review is closed\.">↻ Re-review now</);
+  assert.match(closed, /data-act="review-now" disabled title="This review is closed\.">↻ Re-review now…</);
   assert.match(closed, /data-focus="\.rv-fb-text" disabled title="This review is closed\."/);
   assert.match(closed, /disabled title="This review is closed\.">⌂ Take on by hand…</);
 
@@ -1718,7 +1965,7 @@ test("Tasks keeps the work route without category tabs; review controls live in 
   const work = template.slice(template.indexOf('<div id="sec-work"'), template.indexOf("<!-- /sec-work -->"));
   const reviews = template.slice(template.indexOf('<div id="sec-reviews"'), template.indexOf("<!-- /sec-reviews -->"));
   assert.doesNotMatch(work, /id="(row-review|o-review|review-scan|dd-reviewstatus|dd-author)"/);
-  for (const id of ["rv-q","rv-state","rv-impact","rv-author","rv-repo","rv-hidedone","rv-hasdraft","review-scan","rv-body"])
+  for (const id of ["rv-q","rv-state","rv-impact","rv-author","rv-repo","rv-hidedone","rv-hidehandled","rv-hasdraft","review-scan","rv-body"])
     assert.match(reviews, new RegExp('id="'+id+'"'));
   assert.doesNotMatch(source, /\{key:"(reviewstatus|prs|author)"/);
   assert.match(source, /btn\.style\.display=SERVED\?"":"none"/);
@@ -1889,7 +2136,32 @@ test("Reviews keeps the widths and sort saved before its columns moved and got n
   // A browser with nothing saved is marked, so its later sort is not shifted.
   const fresh = vm.createContext({});
   vm.runInContext(block("const TABLE_STD_KEY", "function tableStdSkips(") + "\nthis.api={tableStd};", fresh);
-  assert.deepEqual(plain(fresh.api.tableStd), {"rv-tbl": {named: 1}});
+  assert.deepEqual(plain(fresh.api.tableStd), {"rv-tbl": {named: 1}, "pr-feature-tbl": {named: 1}});
+});
+
+test("PRs feature table keeps the widths and sort saved before Added and Changed went in", () => {
+  const stored = {"pr-feature-tbl": {widths: {0: 40, 1: 480, 5: 210}, sort: {index: 5, dir: -1}},
+    "pr-list": {widths: {1: 300}, sort: {index: 5, dir: 1}}};
+  const context = vm.createContext({localStorage: {getItem: () => JSON.stringify(stored),
+    setItem: (key, value) => { context.saved = JSON.parse(value); }}});
+  vm.runInContext(block("const TABLE_STD_KEY", "function tableStdSkips(")
+    + "\nthis.api={tableStd,tableStdSaved};", context);
+  const {tableStd, tableStdSaved} = context.api;
+  const plain = value => JSON.parse(JSON.stringify(value));
+  // The old Actions width and sort follow Actions past the two new columns.
+  assert.deepEqual(plain(tableStd["pr-feature-tbl"]),
+    {widths: {sel: 40, feature: 480, actions: 210}, sort: {index: 7, dir: -1}, named: 1});
+  assert.equal(tableStdSaved(tableStd["pr-feature-tbl"], "added", 5), 0);
+  assert.equal(tableStdSaved(tableStd["pr-feature-tbl"], "actions", 7), 210);
+  assert.deepEqual(plain(context.saved["pr-feature-tbl"]), plain(tableStd["pr-feature-tbl"]));
+  // The PR list only gained columns at its end: a width saved by position still applies.
+  assert.deepEqual(plain(tableStd["pr-list"]), stored["pr-list"]);
+  assert.equal(tableStdSaved(tableStd["pr-list"], "title", 1), 300);
+  assert.equal(tableStdSaved(tableStd["pr-list"], "opened", 6), 0);
+  const header = fs.readFileSync(path.join(__dirname, "..", "portal.py"), "utf8")
+    .split('<table id="pr-feature-tbl">')[1].split("</thead>")[0];
+  assert.deepEqual([...header.matchAll(/data-col-key="([a-z]+)"/g)].map(match => match[1]),
+    ["sel", "feature", "priority", "state", "prs", "added", "changed", "actions"]);
 });
 
 test("resized tables keep every other column and grow sideways", () => {
@@ -2935,6 +3207,15 @@ test("pulse cards count each section and pick the worst tone", () => {
   assert.equal(rv.section, "reviews");                 // the card opens the Reviews section
   assert.equal(statOf(rv,"sla"), 1);
   assert.equal(statOf(rv,"author"), 1);
+  // A handled review (my review is posted, or marked by hand) waits on nobody.
+  const handled = pulseFixture();
+  handled.tasks[3].handled = {handled: true, how: "marked", at: "2026-11-14T08:00:00Z", back: []};
+  const quiet = card(Pulse.cards(handled, NOW),"reviews");
+  assert.equal(quiet.value, 0);
+  assert.equal(statOf(quiet,"sla"), 0);
+  assert.equal(statOf(quiet,"queue"), 2);
+  handled.tasks[3].handled = {handled: false, how: "marked", at: "2026-11-14T08:00:00Z", back: ["x#1: new commits"]};
+  assert.equal(card(Pulse.cards(handled, NOW),"reviews").value, 1);
   const ws = card(cards,"workspaces");
   assert.equal(ws.value, 1); assert.equal(ws.total, 2);
   assert.equal(statOf(ws,"dirty"), 1);
@@ -3075,10 +3356,10 @@ test("an open review offers one Review now button, Re-review once it has a draft
     {repo:"one",pr_number:1,pr_url:"https://github.com/example/one/pull/1"}]};
   const served=draftHarness();
   const fresh=served.detailRow(task,8);
-  assert.match(fresh,/<button[^>]*data-review-now="T-009"[^>]*>✦ Review now</);
+  assert.match(fresh,/<button[^>]*data-review-now="T-009"[^>]*takes instructions for the pass\.">✦ Review now…</);
   assert.doesNotMatch(fresh,/data-review-now="T-009" disabled/);
   const drafted=served.detailRow({...task,review_drafts:[{id:"d",file:"x.md",heads:[]}]},8);
-  assert.match(drafted,/data-review-now="T-009"[^>]*>↻ Re-review now</);
+  assert.match(drafted,/data-review-now="T-009"[^>]*>↻ Re-review now…</);
   assert.doesNotMatch(fresh+drafted,/data-ai-review|Online review|Interactive review/);
   // the Copilot switch does not gate automatic reviews
   served.AI_USAGE={enabled:false};
@@ -3158,6 +3439,31 @@ test("the expanded review shows the last automatic review and the related PRs th
   assert.equal((html.match(/<li><a /g)||[]).length,2);
   const done=served.detailRow({...task,auto_review:{state:"done",detail:"1 draft registered"}},8);
   assert.match(done,/rv-auto-done">reviewed<\/span> 1 draft registered/);
+  assert.doesNotMatch(done+html,/rv-tokens/);
+});
+
+test("the expanded review shows the tokens its automatic reviews used, against the budget when one is set", () => {
+  const usage=[{run:"r1",at:"2026-12-19T20:01:00+02:00",total:900,input:0,output:900,cache_read:0,cache_write:0},
+    {run:"r2",at:"2026-12-20T08:03:00+02:00",model:"claude-opus-5-5",total:3400000,input:40,
+      output:21000,cache_read:3200000,cache_write:178960}];
+  const task={id:"T-009",category:"code-review",status:"in-progress",reviews:[
+    {repo:"one",pr_number:1,pr_url:"https://github.com/example/one/pull/1"}],
+    auto_review:{state:"done",detail:"review registered",tokens:3400900,usage}};
+  const served=draftHarness();
+  assert.deepEqual([0,999,1000,812345,999499,999500,3400900].map(served.fmtTokens),
+    ["0","999","1k","812k","999k","1.0M","3.4M"]);
+  const free=served.detailRow(task,8);
+  assert.match(free,/<small class="muted rv-tokens" title="[^"]*no budget per feature is set[^"]*">3\.4M tokens<\/small><\/div>/);
+  assert.match(free,/Last run \(claude-opus-5-5\): 3\.4M = input 40, output 21k, cache read 3\.2M, cache write 179k/);
+  served.BOOT={settings:{settings:{reviews:{auto_budget_feature_ktok:5000}}}};
+  assert.match(served.detailRow(task,8),/class="muted rv-tokens" title="[^"]*the budget per feature is 5\.0M[^"]*">3\.4M of 5\.0M tokens</);
+  served.BOOT={settings:{settings:{reviews:{auto_budget_feature_ktok:3000}}}};
+  assert.match(served.detailRow(task,8),/class="muted rv-tokens rv-tokens-over"[^>]*>3\.4M of 3\.0M tokens</);
+  assert.equal(served.autoReviewTokensOn("2026-12-20",[task,{id:"T-010"},{...task,id:"T-011"}]),6800000);
+  assert.equal(served.autoReviewTokensOn("2026-12-19",[task]),900);
+  assert.equal(served.autoReviewTokensOn("2026-12-18",[task]),0);
+  assert.equal(served.tokensOfBudget(6800000,0),"6.8M tokens");
+  assert.equal(served.tokensOfBudget(6800000,20000),"6.8M of 20.0M tokens");
 });
 
 test("Settings lists the automatic review parameters and no interactive-review ones", () => {
@@ -3170,7 +3476,9 @@ test("Settings lists the automatic review parameters and no interactive-review o
   assert.deepEqual([...keys("reviews")].slice(7),["auto_review","auto_repos","auto_max_per_run","auto_max_per_day",
     "auto_concurrency","auto_max_age_days","auto_skip_bases","auto_quiet_min","auto_rereview",
     "auto_rereview_author","auto_rereview_others","auto_timeout_s","auto_model","auto_max_attempts",
-    "auto_feedback_teach","auto_post_comments","auto_post_verdict","auto_post_max_impact"]);
+    "auto_required_checks","auto_check_waivers","auto_budget_feature_ktok","auto_budget_day_ktok",
+    "auto_feedback_teach","auto_post_comments","auto_post_verdict","auto_post_max_impact",
+    "handled_back_code","handled_back_author","handled_back_others"]);
   assert.deepEqual([...keys("ai")],["enabled","model","daily_cap","timeout_s","allow_jira_github_reads"]);
   assert.deepEqual([...keys("maintenance")],["lock_lease_min","lock_dead_grace_min"]);
   assert.doesNotMatch(block("const SETTING_GROUPS=", "function settingField("),/[Ii]nteractive/);

@@ -63,7 +63,18 @@ class SettingsTests(unittest.TestCase):
                     {"reviews": {"auto_timeout_s": 60}},
                     {"reviews": {"auto_post_max_impact": 6}},
                     {"reviews": {"auto_post_verdict": "approve"}},
-                    {"reviews": {"auto_review": "yes"}}):
+                    {"reviews": {"auto_review": "yes"}},
+                    {"reviews": {"handled_back_code": 1}},
+                    {"reviews": {"handled_back_author": "on"}},
+                    {"reviews": {"handled_back_others": None}},
+                    {"reviews": {"auto_required_checks": ["kb", "kb"]}},
+                    {"reviews": {"auto_required_checks": ["memory"]}},
+                    {"reviews": {"auto_required_checks": "kb"}},
+                    {"reviews": {"auto_required_checks": [["kb"]]}},
+                    {"reviews": {"auto_check_waivers": "yes"}},
+                    {"reviews": {"auto_budget_feature_ktok": -1}},
+                    {"reviews": {"auto_budget_day_ktok": 10_000_001}},
+                    {"reviews": {"auto_budget_day_ktok": 1.5}}):
             with self.assertRaises(ps.SettingsError, msg=bad):
                 ps.save(bad, self.rev())
         self.assertFalse(ps.SETTINGS_PATH.exists())
@@ -114,6 +125,32 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(ps.payload(include_status=False)["group_limits"]["maintenance"],
                          {"lock_lease_min": [5, 480], "lock_dead_grace_min": [1, 120]})
+
+    def test_one_on_one_settings_validated_and_saved(self):
+        self.assertEqual(ps.load()["one_on_one"], {
+            "cadence_days": 14, "stale_carry": 3, "ai_pass": True, "ai_model": "",
+            "prep_digest": True, "confluence_fetch": True})
+        for bad in ({"cadence_days": 0}, {"cadence_days": 91}, {"cadence_days": "14"},
+                    {"stale_carry": 0}, {"stale_carry": 21}, {"stale_carry": True},
+                    {"ai_pass": "yes"}, {"prep_digest": 1}, {"confluence_fetch": None},
+                    {"ai_model": "Bad Model"}, {"ai_model": 5}, {"ai_model": "x" * 65},
+                    {"unknown": 1}):
+            with self.assertRaises(ps.SettingsError, msg=bad):
+                ps.validate({"one_on_one": bad})
+        self.dropin.parent.mkdir(parents=True)
+        self.dropin.write_text("x")
+        result = ps.save({"one_on_one": {"cadence_days": 7, "stale_carry": 2}}, self.rev())
+        self.assertEqual(sorted(result["changed"]),
+                         ["one_on_one.cadence_days: 14 -> 7", "one_on_one.stale_carry: 3 -> 2"])
+        ps.save({"one_on_one": {"ai_pass": False, "ai_model": "gpt-6-luna", "prep_digest": False,
+                                "confluence_fetch": False}}, self.rev())
+        self.assertEqual(ps.load()["one_on_one"], {
+            "cadence_days": 7, "stale_carry": 2, "ai_pass": False, "ai_model": "gpt-6-luna",
+            "prep_digest": False, "confluence_fetch": False})
+        self.assertEqual(ps.validate({"one_on_one": {"ai_model": ""}})["one_on_one"]["ai_model"], "")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(ps.payload(include_status=False)["group_limits"]["one_on_one"],
+                         {"cadence_days": [1, 90], "stale_carry": [1, 20]})
 
     def test_power_schedule_settings_validated_without_touching_timer(self):
         for bad in ({"power_checks": "yes"}, {"power_grace_s": -1},

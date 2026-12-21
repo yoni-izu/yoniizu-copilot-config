@@ -24,6 +24,7 @@ NFS or share them between machines without a supported database service.
 | Daily maintenance brief (derived) | `../team-portal/routine.py` | `~/.copilot-private/team-portal/state/morning-brief.json` |
 | Portal settings (routine schedule/behaviour) | `../team-portal/portal_settings.py` via `/api/settings` | `~/.copilot-private/team-portal/state/portal-settings.json` |
 | AI runs and daily usage (derived answers, not domain data) | `../team-portal/ai.py`, `portal.py` | `~/.copilot-private/team-portal/state/ai/` (`runs/*.json`, `usage.json`) |
+| 1:1 prep text and prep digest (derived, private; the 1:1 itself is team-manager's) | `../team-portal/one_on_one.py`, `portal.py`; Confluence read by `~/.copilot/lib/confluence_reader.py` (GET only) | `~/.copilot-private/team-portal/state/one-on-one/` (`prep-<member>.json`, mode 0600; `ai-homes/` is empty between runs) |
 | Automatic HSI reviews (discovery and orchestration only; owns no store) | `../team-portal/review_auto.py`, `portal.py` | none: review state in `tasks.db` via `tm.py`, reports and findings in pr-review's private `drafts/`, run records in `~/.ai-run/hsi-review-<task>_<stamp>/` |
 
 Paths in the API column are relative to `~/.copilot/skills/`.
@@ -100,6 +101,11 @@ routine's `PRAGMA integrity_check`, which opens `~/tasks/*.db` with
   context builder. Context comes from the same payloads the section renders (owner APIs),
   never from direct database reads. AI output is advisory and stored as portal-owned
   derived records; it changes no domain data. Reviews do not run here.
+  The two 1:1 passes (`one-on-one`, `one-on-one-digest`) are the strict case: a
+  profile without any tools, a throw-away CLI home, no stored prompt or raw
+  answer, and an answer that team-manager validates (`check_ai_result`) before
+  the lead sees proposals. `lib/confluence_reader.py` is the only Confluence
+  access of the portal and can send nothing but GET to `/wiki/api/v2/pages/`.
 - **Automatic reviews** (`review_auto.py` and the `auto-review` actions in `portal.py`)
   run Claude through `ai-run`, not the Copilot CLI. They write only through owners:
   workspace sync/occupy/free via the workspace actions, review tracking, state and

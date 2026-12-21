@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -62,6 +63,10 @@ class Base(unittest.TestCase):
         self.kinds: dict[str, str] = {}
         self.discussion: dict[str, dict] = {}
         self.discussion_reads: list[str] = []
+        # What the transcript of a Claude run shows; by default every source, no tokens.
+        self.evidence = {"session": "s", "found": True, "model": "",
+                         "consulted": dict.fromkeys(portal.review_evidence.SOURCES, 1),
+                         "tokens": dict.fromkeys((*portal.review_evidence.TOKEN_KINDS, "total"), 0)}
 
         def enqueue(job):
             ident = f"action-{len(self.queued) + 1}"
@@ -121,6 +126,8 @@ class Base(unittest.TestCase):
             (portal.rtl_pr_guard, "classify_pr_details", classify),
             (portal.automations, "AI_RUN_HOME", self.runs),
             (portal.automations, "_tmux_alive", lambda name: False),
+            (portal, "_run_evidence", lambda name: self.evidence),
+            (portal, "_morpheus_scripts", lambda: "/opt/morpheus/scripts"),
         ):
             patch.object(target, name, value).start()
         self.addCleanup(patch.stopall)
@@ -136,6 +143,18 @@ class Base(unittest.TestCase):
 
     def task(self, tid):
         return next(t for t in portal.tm.load()["tasks"] if t["id"] == tid)
+
+    def used(self, total, model="claude-opus-5-5"):
+        """The run's transcript shows ``total`` tokens."""
+        self.evidence = dict(self.evidence, model=model, tokens={
+            "input": total, "output": 0, "cache_read": 0, "cache_write": 0, "total": total})
+
+    def consulted(self, *sources, found=True):
+        self.evidence = dict(self.evidence, found=found, consulted=dict.fromkeys(sources, 1))
+
+    def spend(self, tid, total, run="hsi-review-earlier"):
+        portal.tm.add_auto_review_usage(tid, run, {"input": total, "output": 0, "cache_read": 0,
+                                                   "cache_write": 0})
 
     def write_review(self, tid, heads, verdict="comment", impact=2, findings=None, register=True,
                      name="pass"):
@@ -282,9 +301,13 @@ class RunTests(Base):
             self.ws_calls.append(("pin", ws_dir.name, [p["head"] for p in prs]))
             return [dict(p, path=f"src/{p['repo']}", local_branch=p["branch"]) for p in prs]
 
-        def claude(job, name, ws_path, prompt, cfg, cancel):
+        def claude(job, name, ws_path, prompt, cfg, cancel, task=None):
             self.ws_calls.append(("claude", Path(ws_path).name, name))
             self.prompts.append(prompt)
+            if self.claude.get("not_applicable"):
+                (self.runs / name).mkdir(parents=True, exist_ok=True)
+                (self.runs / name / "checks.json").write_text(json.dumps(
+                    {"not_applicable": self.claude["not_applicable"]}), encoding="utf-8")
             if self.claude["write"]:
                 self.write_review(self.tid, self.claude["heads"] or self.heads,
                                   self.claude["verdict"], self.claude["impact"],
@@ -395,7 +418,7 @@ class RunTests(Base):
     def test_a_blocked_run_reports_what_claude_wrote(self):
         self.claude.update(write=False)
 
-        def blocked(job, name, ws_path, prompt, cfg, cancel):
+        def blocked(job, name, ws_path, prompt, cfg, cancel, task=None):
             (self.runs / name).mkdir(parents=True)
             (self.runs / name / "BLOCKED.md").write_text("The build tree is\nmissing.")
             return ""
@@ -464,6 +487,165 @@ class RunTests(Base):
             job = self.run_review()
         self.assertEqual((job["status"], self.holders), ("error", {}))
         self.assertIn("not deployed", self.task(self.tid)["auto_review"]["detail"])
+
+
+class CheckTests(RunTests):
+    """The knowledge sources a review must be seen consulting, and what it used."""
+
+    ALL = "consulted KB brief, existing threads, IP skill, Neo, Morpheus, hw-arch, sw-arch"
+
+    def test_a_review_that_consulted_every_source_says_so_and_what_it_used(self):
+        self.used(1_234_000)
+        job = self.run_review()
+        self.assertEqual(job["status"], "done", job["message"])
+        self.assertIn(f"; {self.ALL}; 1.2M tokens (claude-opus-5-5)", job["message"])
+        prompt = self.prompts[0]
+        for text in ("Knowledge sources, all required", "`scripts/kb.py brief`",
+                     "`scripts/review_threads.py <PR URL>`", "**IP skill**",
+                     '`~/bin/neo-ask --chip a1|a2 "..."`',
+                     "`python3 /opt/morpheus/scripts/fw_source.py callers|refs|flow|def|grep ...`",
+                     f"`{self.root}/review_01/src/ip.d2d.sw.fw`", "the `hw-arch` skill",
+                     "the `fw-arch` skill", "`Checked against` line",
+                     "None of them may be left out"):
+            self.assertIn(text, prompt)
+        self.assertNotIn("checks.json", prompt)
+        auto = self.task(self.tid)["auto_review"]
+        self.assertEqual(auto["tokens"], 1_234_000)
+        self.assertEqual([(u["run"], u["total"], u["model"]) for u in auto["usage"]],
+                         [(auto["run"], 1_234_000, "claude-opus-5-5")])
+
+    def test_a_review_that_skipped_a_required_source_fails_and_its_report_is_withdrawn(self):
+        self.settings(auto_post_comments=True, auto_post_max_impact=5)
+        self.consulted("kb", "threads", "ip")
+        self.used(40_000)
+        job = self.run_review()
+        self.assertEqual((job["status"], self.holders), ("error", {}))
+        self.assertIn("the review skipped required checks: its run shows no Neo, Morpheus, "
+                      "hw-arch, sw-arch (Settings › Reviews)", job["message"])
+        self.assertIn(f"its report {self.tid}-pass1.md is kept in the drafts directory, "
+                      "not accepted", job["message"])
+        self.assertIn("consulted KB brief, existing threads, IP skill; 40k tokens", job["message"])
+        self.assertIn("see: ai-run log hsi-review-", job["message"])
+        task = self.task(self.tid)
+        self.assertEqual(task["review_drafts"], [])
+        self.assertTrue((self.drafts / f"{self.tid}-pass1.md").is_file())
+        self.assertEqual((task["auto_review"]["state"], task["auto_review"]["tokens"]),
+                         ("failed", 40_000))
+        self.assertEqual([j["kind"] for j in self.queued], ["auto-review"])   # nothing posted
+        # The next run reviews the same heads again.
+        self.consulted(*portal.review_evidence.SOURCES)
+        job = self.run_review()
+        self.assertEqual(job["status"], "done", job["message"])
+        self.assertIn("Knowledge sources, all required", self.prompts[1])
+        self.assertEqual(len(self.task(self.tid)["review_drafts"]), 1)
+
+    def test_without_a_transcript_the_checks_cannot_be_verified(self):
+        self.consulted(found=False)
+        job = self.run_review()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("the transcript of the Claude run was not found, so its required checks "
+                      "(KB brief, existing threads, IP skill, Neo, Morpheus, hw-arch, sw-arch) "
+                      "could not be verified", job["message"])
+        self.assertEqual(self.task(self.tid)["review_drafts"], [])
+
+    def test_the_required_sources_come_from_settings(self):
+        self.settings(auto_required_checks=["threads", "kb"])
+        self.consulted("kb", "threads")
+        job = self.run_review()
+        self.assertEqual(job["status"], "done", job["message"])
+        self.assertIn("; consulted KB brief, existing threads", job["message"])
+        self.assertIn("**KB brief**", self.prompts[0])
+        for text in ("**Neo**", "**Morpheus**", "left out"):
+            self.assertNotIn(text, self.prompts[0])
+        self.settings(auto_required_checks=[])
+        self.consulted(found=False)
+        self.github[URL] = pr(head=MOVED)
+        self.heads = {URL: MOVED, URL2: HEAD2}
+        job = self.run_review()
+        self.assertEqual(job["status"], "done", job["message"])
+        self.assertNotIn("Knowledge sources", self.prompts[1])
+
+    def test_not_applicable_counts_only_when_settings_allow_it(self):
+        reason = "The PRs change only a devicetree comment, no register is touched."
+        self.claude["not_applicable"] = {"neo": reason, "kb": reason, "hw-arch": "n/a"}
+        self.consulted("kb", "threads", "ip", "morpheus", "hw-arch", "sw-arch")
+        job = self.run_review()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("its run shows no Neo (Settings", job["message"])
+        self.settings(auto_check_waivers=True)
+        job = self.run_review()
+        self.assertEqual(job["status"], "done", job["message"])
+        self.assertIn("consulted KB brief, existing threads, IP skill, Morpheus, hw-arch, sw-arch; "
+                      "not applicable: Neo", job["message"])
+        run = self.task(self.tid)["auto_review"]["run"]
+        self.assertIn(f'write `{self.runs / run}/checks.json` as '
+                      '`{"not_applicable": {"<ip|neo|morpheus|hw-arch|sw-arch>": ', self.prompts[1])
+        notes = self.task(self.tid)["notes"]
+        self.assertTrue(any(f"not applicable according to the run: Neo: {reason}" in note
+                            for note in notes), notes)
+        # The steps of every review and a reason too short to mean anything are never waived.
+        self.github[URL] = pr(head=MOVED)
+        self.heads = {URL: MOVED, URL2: HEAD2}
+        self.consulted("threads", "ip", "morpheus", "sw-arch")
+        job = self.run_review()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("its run shows no KB brief, hw-arch (Settings", job["message"])
+
+    def test_a_pass_over_heads_already_reviewed_repeats_only_the_brief_and_the_threads(self):
+        self.write_review(self.tid, self.heads, name="first")
+        self.consulted("kb", "threads")
+        job = self.run_review()
+        self.assertEqual(job["status"], "done", job["message"])
+        self.assertIn("**Existing threads**", self.prompts[0])
+        self.assertNotIn("**Neo**", self.prompts[0])
+        self.consulted("kb")
+        job = self.run_review()
+        self.assertIn("its run shows no existing threads", job["message"])
+        self.assertEqual(len(self.task(self.tid)["review_drafts"]), 2)
+
+    def test_morpheus_is_not_asked_for_where_its_readers_are_not_installed(self):
+        self.consulted("kb", "threads", "ip", "neo", "hw-arch", "sw-arch")
+        with patch.object(portal, "_morpheus_scripts", lambda: ""):
+            job = self.run_review()
+        self.assertEqual(job["status"], "done", job["message"])
+        self.assertNotIn("Morpheus", self.prompts[0])
+
+    def test_token_use_is_kept_for_runs_that_fail_or_are_cancelled(self):
+        self.used(5_000)
+        self.claude.update(write=False, outcome="cancelled")
+        job = self.run_review()
+        self.assertEqual(job["message"], "cancelled by you; 5k tokens (claude-opus-5-5)")
+        time.sleep(1.1)   # run names are stamped to the second
+        self.used(7_000)
+        self.claude.update(outcome="the Claude run exited with code 1")
+        job = self.run_review()
+        self.assertIn("exited with code 1; 7k tokens (claude-opus-5-5); see: ai-run log",
+                      job["message"])
+        auto = self.task(self.tid)["auto_review"]
+        self.assertEqual((auto["tokens"], len(auto["usage"])), (12_000, 2))
+
+    def test_a_review_over_its_token_budget_is_not_started(self):
+        self.settings(auto_budget_feature_ktok=10)
+        self.spend(self.tid, 9_999)
+        self.assertEqual(self.run_review()["status"], "done")
+        self.spend(self.tid, 1, run="hsi-review-more")
+        with self.assertRaisesRegex(ValueError, r"the token budget of this review is used up "
+                                                r"\(10k of 10k tokens, Settings › Reviews\)"):
+            portal.start_auto_review(self.tid)
+        self.settings(auto_budget_feature_ktok=0)
+        self.assertEqual(self.run_review()["status"], "done")
+
+    def test_the_daily_budget_stops_new_reviews_of_every_feature(self):
+        other = self.add_review(f"https://github.com/{ORG}/ip.d2d.sw.fw/pull/7") \
+            if self.github.setdefault(f"https://github.com/{ORG}/ip.d2d.sw.fw/pull/7",
+                                      pr(f"https://github.com/{ORG}/ip.d2d.sw.fw/pull/7")) else None
+        self.spend(other, 2_500_000)
+        self.settings(auto_budget_day_ktok=2500)
+        with self.assertRaisesRegex(ValueError, r"today's token budget for automatic reviews is "
+                                                r"used up \(2.5M of 2.5M tokens"):
+            portal.start_auto_review(self.tid)
+        self.settings(auto_budget_day_ktok=2501)
+        self.assertEqual(self.run_review()["status"], "done")
 
 
 class AutoPostTests(RunTests):
@@ -614,9 +796,10 @@ class ClaudeRunTests(Base):
         self.binary.write_text("#!/bin/bash\n" + body)
         self.binary.chmod(0o755)
 
-    def review(self, cancel=None):
-        return portal._claude_review({}, "hsi-review-T-1_x", str(self.root), "PROMPT",
-                                     self.cfg, cancel or threading.Event())
+    def review(self, cancel=None, job=None, task=None):
+        return portal._claude_review({} if job is None else job, "hsi-review-T-1_x",
+                                     str(self.root), "PROMPT", self.cfg,
+                                     cancel or threading.Event(), task)
 
     def test_the_run_is_unattended_denied_from_posting_and_waited_for(self):
         self.fake(f'printf "%s\\n" "$@" > {self.args}\n'
@@ -657,6 +840,30 @@ class ClaudeRunTests(Base):
         cancel = threading.Event()
         cancel.set()
         self.assertEqual(self.review(cancel), "cancelled")
+        self.assertEqual(self.args.read_text().split()[-2:], ["start", "stop"])
+
+
+    def test_the_tokens_used_so_far_are_shown_and_stop_the_run_at_the_feature_budget(self):
+        self.fake(f'echo "$1" >> {self.args}\n')
+        patch.object(portal, "AUTO_REVIEW_USAGE_EVERY", 0).start()
+        self.used(6_000)
+
+        def soon():
+            cancel = threading.Event()
+            timer = threading.Timer(0.2, cancel.set)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            return cancel
+
+        job = {}
+        self.assertEqual(self.review(soon(), job), "cancelled")   # no budget: it runs on
+        self.assertEqual(job["current"], "Claude is reviewing (0 min · 6k tokens)")
+        self.cfg["auto_budget_feature_ktok"] = 10
+        self.assertEqual(self.review(soon(), task={"auto_review": {"tokens": 3_999}}), "cancelled")
+        self.assertEqual(
+            self.review(task={"auto_review": {"tokens": 4_000}}),
+            "stopped: the token budget of this review is used up (10k of 10k tokens, "
+            "Settings › Reviews)")
         self.assertEqual(self.args.read_text().split()[-2:], ["start", "stop"])
 
 
@@ -861,6 +1068,26 @@ class ScanTests(Base):
         portal.tm.set_auto_review(other, "done", started=True)
         self.assertEqual(self.rows(self.scan()), [(f"{ORG}/ip.d2d.sw.fw#1", "later")])
 
+    def test_spent_token_budgets_leave_features_alone_without_a_record(self):
+        tid = self.add_review(URL, URL2)
+        self.spend(tid, 3_000_000)
+        self.settings(auto_budget_feature_ktok=3000)
+        for flags in ({"dry_run": True}, {}):
+            job = self.scan(**flags)
+            self.assertEqual(self.rows(job), [(f"{ORG}/ip.d2d.sw.fw#1", "skipped")])
+            self.assertEqual(job["repos"][0]["detail"],
+                             f"{tid}: the token budget of this review is used up (3.0M of 3.0M "
+                             "tokens, Settings › Reviews)")
+        self.settings(auto_budget_feature_ktok=0, auto_budget_day_ktok=3000)
+        job = self.scan()
+        self.assertEqual(self.rows(job), [(f"{ORG}/ip.d2d.sw.fw#1", "later")])
+        self.assertIn("today's token budget for automatic reviews is used up (3.0M of 3.0M",
+                      job["repos"][0]["detail"])
+        self.assertNotIn("state", self.task(tid)["auto_review"])
+        self.assertEqual([j["kind"] for j in self.queued], ["auto-review-scan"] * 3)
+        self.settings(auto_budget_day_ktok=0)
+        self.assertEqual(self.rows(self.scan()), [(f"{ORG}/ip.d2d.sw.fw#1", "queued")])
+
     def test_a_fresh_push_waits_for_the_quiet_period(self):
         from datetime import datetime, timezone
         self.settings(auto_quiet_min=30)
@@ -959,6 +1186,15 @@ class ReconcileTests(Base):
                          ("failed", "interrupted by a portal restart", ""))
         self.assertEqual(self.task(other)["auto_review"]["state"], "queued")
         self.assertEqual(portal.reconcile_auto_reviews(), [])
+
+    def test_the_tokens_of_an_interrupted_run_are_kept(self):
+        tid = self.add_review()
+        portal.tm.set_auto_review(tid, "running", run="hsi-review-x", slot="review_01")
+        self.used(8_000)
+        portal.reconcile_auto_reviews()
+        auto = self.task(tid)["auto_review"]
+        self.assertEqual((auto["state"], auto["tokens"], auto["usage"][0]["run"]),
+                         ("failed", 8_000, "hsi-review-x"))
 
     def test_a_workspace_someone_else_holds_now_is_left_alone(self):
         tid = self.add_review()

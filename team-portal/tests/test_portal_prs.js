@@ -20,6 +20,7 @@ function harness(served = true) {
     esc: value => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
     formatPortalDate: value => value,
+    daysSince: iso => Math.floor((Date.UTC(2026, 11, 20) - Date.parse(iso + "T00:00:00Z")) / 864e5),
     pldmBadge: () => '<span class="pldm">PLDM untested</span>',
     peRun: value => value, pePr: value => value,
     document: {
@@ -256,6 +257,51 @@ test("scan action banner never shows green success for archived Jira failures", 
   assert.match(elements["align-title"].innerHTML, /ab-bad/);
   assert.doesNotMatch(elements["align-title"].innerHTML, /ab-ok|✓/);
   assert.match(elements["align-body"].innerHTML, /1 error; archived retries: TEST-90 &lt;unavailable&gt;/);
+});
+
+test("feature row shows when it was added and when it last changed, sortable by day", () => {
+  const {context} = harness();
+  const f = feature();
+  const cells = html => html.split('<tr class="prf-detail"')[0].match(/<td class="pr-date"[\s\S]*?<\/td>/g);
+  // Nothing newer than the logged day: Changed falls back to it.
+  let [added, changed] = cells(context.prFeatureRow(f));
+  assert.match(added, /data-sort-value="2026-10-28">2026-10-28<\/td>/);
+  assert.match(changed, /data-sort-value="2026-10-28" title="feature logged">2026-10-28<div class="feature">53d ago</);
+  // The newest of the PRs' GitHub updates and the activity notes wins and is named.
+  f.prs[0].updated = "2026-12-17";
+  f.prs.push({...f.prs[0], number: 13, updated: "2026-11-30"});
+  f.notes = [{date: "2026-12-01", label: "rebase", text: "rebased"}];
+  [added, changed] = cells(context.prFeatureRow(f));
+  assert.match(added, /data-sort-value="2026-10-28"/);
+  assert.match(changed, /data-sort-value="2026-12-17" title="example\/repo #12 updated on GitHub">2026-12-17<div class="feature">3d ago</);
+  f.notes.unshift({date: "2026-12-20", label: 'a"<b>', text: "today"});
+  [, changed] = cells(context.prFeatureRow(f));
+  assert.match(changed, /data-sort-value="2026-12-20" title="activity note \(a&quot;&lt;b&gt;\)">2026-12-20<div class="feature">today</);
+  // No usable day at all: a dash that sorts last, and the detail row spans every column.
+  const bare = {...feature([]), logged: null};
+  const html = context.prFeatureRow(bare);
+  assert.deepEqual(cells(html), ['<td class="pr-date" data-sort-value="">—</td>',
+    '<td class="pr-date" data-sort-value="">—</td>']);
+  assert.match(html, /<tr class="prf-detail"[^>]*><td colspan="8">/);
+  assert.equal(html.split('<tr class="prf-detail"')[0].match(/<td[ >]/g).length, 8);
+});
+
+test("PR rows show when the PR was opened and last updated; unscanned days say so", () => {
+  const {context} = harness();
+  const f = feature();
+  let html = context.prFeatureRow(f);
+  assert.match(html, /data-col-key="opened" data-sort-type="date"[^>]*>Opened<\/th>/);
+  assert.match(html, /data-col-key="updated" data-sort-type="date"[^>]*>Updated<\/th>/);
+  assert.equal(html.match(/<table class="pr-tbl"[\s\S]*?<\/thead>/)[0].match(/<th /g).length, 8);
+  assert.equal(context.prRows(f).match(/<td[ >]/g).length, 8);
+  assert.equal(context.prRows(f).match(/<td class="pr-date" data-sort-value="" title="Not known yet[^"]*">—<\/td>/g).length, 2);
+  f.prs[0].created = "2026-11-02";
+  f.prs[0].updated = "2026-12-01T08:00:00Z";
+  assert.match(context.prRows(f),
+    /<td class="pr-date" data-sort-value="2026-11-02">2026-11-02<\/td><td class="pr-date" data-sort-value="2026-12-01">2026-12-01<\/td><\/tr>/);
+  f.prs[0].created = '"><img src=x>';
+  assert.doesNotMatch(context.prRows(f), /<img/);
+  assert.match(context.prFeatureRow(feature([])), /<td colspan="8" class="empty">No PRs tracked yet/);
 });
 
 test("merged and closed PRs cannot rerun CI; completed notice remains in details", () => {
