@@ -33,6 +33,36 @@ def payload(audience="shared", as_of=None):
     return result
 
 
+def one_on_one_context(*, meeting_id=None, member_key=None):
+    """Private text of one member for a 1:1 AI pass: notes, open loops, last recap."""
+    return TeamStore().one_on_one_context(meeting_id=meeting_id, member_key=member_key)
+
+
+def one_on_one_source(member_key):
+    """The member's Confluence prep page URL (may be empty) and saved Jira activity."""
+    store = TeamStore()
+    with store.connect() as conn:
+        row = conn.execute("SELECT confluence_host_url FROM members WHERE member_key=?",
+                           (member_key,)).fetchone()
+    if row is None:
+        raise ValueError("member not found")
+    seen = activity_payload(store, [member_key], limit=300)["members"][member_key]["observations"]
+    return {"url": row[0] or "",
+            "jira": [{"key": o["external_id"], "title": o.get("title") or ""}
+                     for o in seen if o.get("source") == "jira" and o.get("external_id")]}
+
+
+def parse_notes(text):
+    import team_loops
+    return team_loops.parse_notes(text)
+
+
+def check_ai_result(raw, context, candidates):
+    import team_loops
+    return team_loops.check_ai_result(raw, context["notes"], context["open_loops"], candidates,
+                                      context.get("taken") or ())
+
+
 def _flatten_mutation(action: str, data: dict) -> dict:
     if action == "assignment-create":
         nested = data.get("data")

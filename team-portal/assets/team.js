@@ -260,8 +260,29 @@
   }
 
   function memberTabs(m){
-    const tabs = [["tasks",TEAM.items?"Items":"Tasks"],["activity","Activity"],["oneonone","Log"],["reviews","Reviews"]];
+    const tabs = [["tasks",TEAM.items?"Items":"Tasks"],[OO_TAB,"1:1"],["activity","Activity"],["oneonone","Log"],["reviews","Reviews"]];
     return `<div class="tabs">${tabs.map(([id,label])=>`<button class="tab ${view.subtab===id?"on":""}" data-member-tab="${id}">${esc(label)}</button>`).join("")}</div>`;
+  }
+  // Latest dated 1:1 in the loaded payload, so Presentation never points at a private session.
+  function lastOneOnOne(key){
+    const order=mt=>`${mt.meeting_date}|${mt.created_at||""}`;
+    const logged=(TEAM.meetings||[]).filter(mt=>mt.member_key===key && mt.meeting_date &&
+      (mt.session_type||"one_on_one")==="one_on_one");
+    const notepads=ooData(key).meetings.filter(mt=>!mt.legacy && mt.state==="done" && mt.meeting_date)
+      .map(mt=>({...mt, notepad:true}));
+    return [...logged,...notepads].reduce((last,mt)=>!last||order(mt)>order(last)?mt:last,null);
+  }
+  function lastOneOnOneLink(key){
+    const mt=lastOneOnOne(key);
+    if(!mt) return isPrivate()?"none recorded":"none shared";
+    if(mt.notepad) return `<a class="team-oo-link" href="#member/${encodeURIComponent(key)}/1on1/${encodeURIComponent(mt.meeting_id)}" data-oo-link-member="${esc(key)}" data-oo-meeting="${esc(mt.meeting_id)}">${fmtDate(mt.meeting_date)}</a>`;
+    return `<a class="team-log-link" href="#member/${encodeURIComponent(key)}/log/${encodeURIComponent(mt.meeting_id)}" data-log-member="${esc(key)}" data-log-meeting="${esc(mt.meeting_id)}">${fmtDate(mt.meeting_date)}</a>`;
+  }
+  function openLog(memberKey, meetingId){
+    resetSelection();
+    view.tab="members"; view.member=memberKey; view.subtab="oneonone"; view.logTypes=[];
+    Object.assign(filters.log,{query:meetingId,items:[],from:"",to:""});
+    render();
   }
   function memberHeader(m){
     const leave = m.leave || {};
@@ -270,6 +291,7 @@
     return `<div class="tile"><h3>${esc(m.display_name||m.member_key)} ${m.roster_role==="lead"?"<span class='badge'>Lead</span>":""}</h3>
       <p class="cap">IP: ${esc(m.main_ip_ownership||"—")} · Country: ${esc(m.base_country||"—")} · Joined: ${fmtDate(m.onboarding_date)}</p>
       <p class="cap">Leave — current: ${esc(current)} · next: ${esc(next)}</p>
+      <p class="cap team-last-1on1">Last 1:1: ${lastOneOnOneLink(m.member_key)}</p>
       <div class="team-activity"><b>Activity — last 7 days</b> ${activityHtml(m.member_key)}</div>
       <div class="team-focus"><b>Current focus</b><p>${esc(m.focus||"Not recorded")}</p></div>
       ${m.goals?`<p>Goals: ${esc(m.goals)}</p>`:""}
@@ -428,7 +450,7 @@
     tags.forEach(t=>{ if(!itemLabels[t]) itemLabels[t]=itemLabel(t); });
     const meetings=all.filter(mt=>matchesChoices(mt.session_type||"one_on_one",view.logTypes) &&
       (!items.length || (mt.entries||[]).some(e=>items.includes(e.tag))) &&
-      matchesText({title:mt.title,entries:mt.entries,shared_summary:mt.shared_summary,
+      matchesText({meeting_id:mt.meeting_id,title:mt.title,entries:mt.entries,shared_summary:mt.shared_summary,
         private_summary:mt.private_summary,full_markdown:mt.full_markdown},filters.log.query) &&
       matchesDates(mt.meeting_date,filters.log));
     return `<div class="tile"><h3>Member log ${isPrivate()?'<button class="btn primary team-new-meeting" data-member="'+esc(m.member_key)+'">New entry</button>':""}</h3>
@@ -438,6 +460,838 @@
       ${meetings.map(mt=>`<div class="team-meeting team-log-row"><div class="team-select-cell">${rowCheckbox("log",mt)}</div><div><h4><span class="badge">${esc(types[mt.session_type]||"1:1")}</span> ${esc(mt.title||"Session")} · ${fmtDate(mt.meeting_date)}</h4>
       <p class="cap">${esc(mt.shared_summary||mt.private_summary||"")}</p><ul>${meetingEntries(mt)}</ul>${rowEditBtns("meeting",mt.meeting_id,mt.revision||mt.edit_token)}${inlineEditor("log",mt)}</div></div>`).join("")}
     </div>`;
+  }
+  // ---- 1:1 tab: Open Loops per member and one notepad per meeting ----
+  const OO_TAB = "1on1";
+  const OO_STASH = "team-1on1-notes:";
+  const OO_SAVE_MS = 1200, OO_RETRY_MS = 8000, OO_CLOSED_MAX = 60;
+  const OO_POLL_MS = 1500, OO_POLL_MAX = 400;
+  const OO_KINDS = {action:"Action", blocker:"Blocker", decision:"Decision", topic:"Next time"};
+  let oo = ooFresh();
+  function ooFresh(){
+    return {member:null, pane:"prep", live:null, review:null, focus:null, shown:{}, edit:null, adding:false,
+      form:{}, query:"", closedQuery:"", closedOpen:false, message:"", bad:false, prep:null, ai:null};
+  }
+  function ooSetting(key, fallback){
+    const value=Number((((BOOT.settings||{}).settings||{}).one_on_one||{})[key]);
+    return Number.isFinite(value)&&value>0?value:fallback;
+  }
+  function ooData(key){
+    return (TEAM.one_on_one?.members||{})[key] || {loops:[], meetings:[], draft:null, stats:{}};
+  }
+  // Timestamps are stored in UTC; the day is shown in local time, like the clock beside it.
+  function ooDay(value){
+    const text=String(value||""), at=text.length>10?new Date(text):null, two=n=>String(n).padStart(2,"0");
+    if(at&&!Number.isNaN(at.getTime())) return fmtDate(`${at.getFullYear()}-${two(at.getMonth()+1)}-${two(at.getDate())}`);
+    return fmtDate(text.slice(0,10));
+  }
+  function ooToday(){
+    const now=new Date(), two=n=>String(n).padStart(2,"0");
+    return `${now.getFullYear()}-${two(now.getMonth()+1)}-${two(now.getDate())}`;
+  }
+  function ooClock(stamp){
+    const at=stamp?new Date(stamp):new Date();
+    return Number.isNaN(at.getTime())?"":at.toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+  }
+  // Switching member ends the open notepad: pending text is saved and the private state dropped.
+  function ooEnter(key){
+    if(oo.member===key) return;
+    ooLeave();
+    oo=ooFresh(); oo.member=key;
+  }
+  function ooLeave(){
+    const live=oo.live;
+    if(!live) return;
+    if(live.timer){ clearTimeout(live.timer); live.timer=null; }
+    if(live.dirty&&!live.conflict&&isPrivate()) ooSave(false, live).catch(()=>{});
+  }
+  function ooPane(){
+    if(!isPrivate()) return oo.pane==="history"?"history":"prep";
+    if(oo.pane==="review"&&oo.review&&oo.live) return "review";
+    if((oo.pane==="live"||oo.pane==="review")&&oo.live) return "live";
+    return oo.pane==="history"?"history":"prep";
+  }
+  function ooFocused(){ return ["live","review"].includes(ooPane()); }
+  function ooSay(text, bad=false){
+    oo.message=text; oo.bad=bad;
+    const el=root()?.querySelector("[data-oo-msg]");
+    if(el){ el.textContent=text; el.className="oo-msg"+(bad?" bad":""); }
+  }
+  function ooGuard(action){
+    return async(...args)=>{
+      try{ ooSay(""); await action(...args); }
+      catch(err){ ooSay(err.message, true); }
+    };
+  }
+  function ooStashGet(id){
+    try{
+      const value=JSON.parse(localStorage.getItem(OO_STASH+id)||"null");
+      return value&&typeof value.text==="string"?value:null;
+    }catch{ return null; }
+  }
+  function ooStashSet(id, text){ try{ localStorage.setItem(OO_STASH+id, JSON.stringify({text, at:Date.now()})); }catch(_){} }
+  function ooStashDrop(id){ try{ localStorage.removeItem(OO_STASH+id); }catch(_){} }
+  // Prep text and AI passes have their own private route; it never writes loops or notes.
+  async function ooAction(action, data){
+    if(!isPrivate()) throw new Error("Enable private mode for 1:1 prep and AI.");
+    const res=await fetch("/api/team/one-on-one", {method:"POST",
+      headers:{"Content-Type":"application/json", "X-Team-Private":"1"}, body:JSON.stringify({action, data})});
+    const body=await res.json();
+    if(!res.ok) throw new Error(body.error||"1:1 action failed");
+    return body.result||{};
+  }
+  // Watch one AI run until it ends; `alive` says whether anyone still waits for it.
+  function ooPoll(id, alive, done, tries=0){
+    setTimeout(async()=>{
+      if(!alive()) return;
+      let run=null;
+      try{
+        const res=await fetch("/api/ai/run/"+encodeURIComponent(id), {headers:{"X-Team-Private":"1"}});
+        if(res.ok) run=await res.json();
+      }catch(_){}
+      if(!alive()) return;
+      if(run&&["done","error"].includes(run.status)) return done(run);
+      if(tries>=OO_POLL_MAX) return done({status:"error", error:"the AI run did not finish"});
+      ooPoll(id, alive, done, tries+1);
+    }, OO_POLL_MS);
+  }
+  // The stored prep text is read once per member, from the portal's own cache; Confluence is
+  // only read when the lead clicks.
+  function ooPrepLoad(member){
+    if(oo.prep&&oo.prep.member===member) return;
+    const prep=oo.prep={member, loading:true, error:"", data:null, hasPage:false, fetch:false, digest:false,
+      pasting:false, text:"", busy:"", open:false};
+    ooAction("prep-get", {member_key:member}).then(got=>{
+      Object.assign(prep, {data:got.prep||null, hasPage:!!got.has_page, fetch:!!got.fetch, digest:!!got.digest});
+    }).catch(err=>{ prep.error=err.message; }).finally(()=>{
+      prep.loading=false;
+      if(oo.prep===prep&&view.subtab===OO_TAB) render();
+    });
+  }
+  function ooPrepMeta(data){
+    const modes={child:"newest dated child page", section:"newest dated section", page:"whole page"};
+    if(data.source!=="confluence") return `Pasted ${ooDay(data.fetched_at)} ${ooClock(data.fetched_at)}`;
+    return [`<a href="${esc(data.url||"")}" target="_blank" rel="noopener">${esc(data.title||"Prep page")}</a>`,
+      data.version?`version ${esc(data.version)}`:"",
+      `${modes[data.mode]||"page"}${data.section?` \u201c${esc(data.section)}\u201d`:""}`,
+      `read ${ooDay(data.fetched_at)} ${ooClock(data.fetched_at)}`,
+      data.truncated?"cut to the first 12,000 characters":""].filter(Boolean).join(" \u00b7 ");
+  }
+  function ooPrepText(prep){
+    const text=prep&&prep.data&&prep.data.text;
+    return text?`<details class="oo-prep-text" ${prep.open?"open":""}><summary>Prep text (${text.split("\n").length} lines)</summary>
+      <pre class="oo-notes">${esc(text)}</pre></details>`:"";
+  }
+  function ooPrepTile(m){
+    const prep=oo.prep, key=m.member_key;
+    if(!isPrivate()||!prep||prep.member!==key) return "";
+    const data=prep.data, off=prep.busy?"disabled":"";
+    const buttons=prep.loading||prep.error?"":[
+      prep.fetch&&prep.hasPage?`<button class="btn" id="oo-prep-fetch" ${off}>${data&&data.source==="confluence"?"Read again":"Read prep page"}</button>`:"",
+      '<button class="btn" id="oo-prep-paste">Paste text</button>',
+      data?'<button class="btn" id="oo-prep-clear">Clear</button>':"",
+      prep.digest?`<button class="btn" id="oo-prep-digest" ${off} title="AI digest of the open loops, the last recap and the prep text; private">Prep digest</button>`:"",
+    ].join(" ");
+    const hint=prep.fetch&&prep.hasPage?"Read prep page reads this member\u2019s Confluence page (read-only) when you click; nothing is written there."
+      :prep.hasPage?"Reading from Confluence is turned off in Settings; paste the prep text instead."
+      :"No Confluence page is on record for this member; paste the prep text instead.";
+    return `<div class="tile oo-prep-page"><h3>Prep ${buttons} <span class="oo-save" role="status">${esc(prep.busy)}</span></h3>
+      ${prep.loading?'<p class="cap">Loading the stored prep text\u2026</p>':""}
+      ${prep.error?`<p class="empty">Prep is not available: ${esc(prep.error)}</p>`:""}
+      ${prep.pasting?`<div class="oo-paste"><textarea data-oo-paste data-oo-focus="paste" rows="8" aria-label="Prep text" placeholder="Paste the prep text here">\n${esc(prep.text)}</textarea>
+        <span class="oo-live-actions"><button class="btn primary" id="oo-prep-paste-save">Save prep text</button>
+        <button class="btn" id="oo-prep-paste-cancel">Cancel</button></span></div>`:""}
+      ${data&&data.text?`<p class="cap">${ooPrepMeta(data)}</p>${ooPrepText(prep)}`
+        :prep.loading||prep.error?"":`<p class="empty">No prep text stored. ${hint}</p>`}
+      ${data&&data.digest?`<div class="oo-digest"><h4>Prep digest <span class="cap">AI \u00b7 ${ooDay(data.digest.at)} ${ooClock(data.digest.at)}</span></h4>${data.digest.html||""}</div>`:""}
+      ${m.confluence_host_url?`<p class="cap">Prep page: <a href="${esc(m.confluence_host_url)}" target="_blank" rel="noopener">Confluence space of ${esc(m.display_name||key)}</a></p>`:""}
+    </div>`;
+  }
+
+  function ooLoopMeta(l){
+    const stale=ooSetting("stale_carry",3), open=l.status==="open";
+    return [
+      l.jira_key?`<a href="${JIRA_BASE+encodeURIComponent(l.jira_key)}" target="_blank" rel="noopener">${esc(l.jira_key)}</a>`:"",
+      l.due?`<span class="badge ${open&&l.due<ooToday()?"oo-late":""}">due ${fmtDate(l.due)}</span>`:"",
+      l.carried?`<span class="badge ${open&&l.carried>=stale?"oo-stale":""}" title="Still open after ${l.carried} 1:1s">carried ${l.carried}×</span>`:"",
+      l.private?'<span class="badge oo-private">private</span>':"",
+      open?"":`<span class="badge ${l.status==="done"?"oo-ok":""}">${esc(l.status)}</span>`,
+      `<span class="cap">${open?"since":"opened"} ${ooDay(l.opened_at)}${l.closed_at?` · closed ${ooDay(l.closed_at)}`:""}</span>`,
+    ].filter(Boolean).join(" ");
+  }
+  function ooLoopForm(scope, member, l={}){
+    const attr=field=>`data-oo-${scope}="${field}" data-oo-focus="${scope}-${field}"`;
+    const options=(values,labels,current)=>values.map(v=>
+      `<option value="${v}" ${v===current?"selected":""}>${esc(labels[v]||v)}</option>`).join("");
+    const owners={member:partyLabel(member,"member"), me:partyLabel(member,"me")};
+    return `<span class="oo-form">
+      <input type="text" ${attr("text")} value="${esc(l.text||"")}" maxlength="500" placeholder="What is open?" aria-label="Loop text">
+      <select ${attr("kind")} aria-label="Kind">${options(TEAM.one_on_one?.kinds||Object.keys(OO_KINDS), OO_KINDS, l.kind||"action")}</select>
+      <select ${attr("owner")} aria-label="Owner">${options(["member","me"], owners, l.owner||"member")}</select>
+      ${dateInput("", l.due, `${attr("due")} aria-label="Due date"`)}
+      <input type="text" ${attr("jira_key")} value="${esc(l.jira_key||"")}" placeholder="Jira key" size="12" aria-label="Jira key">
+      <label class="oo-check"><input type="checkbox" ${attr("private")} ${l.private?"checked":""}> private</label>
+    </span>`;
+  }
+  function ooFormValues(scope){
+    const out={}, key="oo"+scope[0].toUpperCase()+scope.slice(1);
+    root().querySelectorAll(`[data-oo-${scope}]`).forEach(input=>{
+      const field=input.dataset[key];
+      out[field]=field==="private"?!!input.checked:String(input.value||"").trim();
+    });
+    if(!out.text) throw new Error("Write what is open.");
+    if(out.due){
+      const iso=window.PortalDates.parse(out.due);
+      if(!iso) throw new Error("Enter the due date as dd/mm/yyyy.");
+      out.due=iso;
+    }else out.due=null;
+    out.jira_key=out.jira_key?out.jira_key.toUpperCase():null;
+    return out;
+  }
+  function ooLoopRow(member, l){
+    const id=esc(l.loop_id);
+    if(isPrivate()&&oo.edit===l.loop_id){
+      return `<li class="oo-loop oo-editing">${ooLoopForm("edit", member, {...l, ...oo.form})}
+        <span class="oo-loop-actions"><button class="btn primary oo-edit-save" data-loop="${id}">Save</button>
+        <button class="btn oo-edit-cancel">Cancel</button></span></li>`;
+    }
+    const actions=!isPrivate()?"":l.status==="open"
+      ?`<button class="btn oo-loop-set" data-loop="${id}" data-status="done">Done</button>
+        <button class="btn oo-loop-set" data-loop="${id}" data-status="dropped">Drop</button>
+        <button class="btn oo-loop-edit" data-loop="${id}">Edit</button>`
+      :`<button class="btn oo-loop-set" data-loop="${id}" data-status="open">Reopen</button>`;
+    return `<li class="oo-loop ${esc(l.status)}"><span class="oo-loop-text">${esc(l.text)}</span>
+      <span class="oo-loop-meta">${ooLoopMeta(l)}</span><span class="oo-loop-actions">${actions}</span></li>`;
+  }
+  function ooStats(m, d){
+    const cadence=ooSetting("cadence_days",14), staleAt=ooSetting("stale_carry",3);
+    const last=lastOneOnOne(m.member_key), days=last?ageDays(last.meeting_date):null;
+    const open=d.loops.filter(l=>l.status==="open");
+    const mine=open.filter(l=>l.kind==="action"&&l.owner==="me").length;
+    const theirs=open.filter(l=>l.kind==="action"&&l.owner!=="me").length;
+    const blockers=open.filter(l=>l.kind==="blocker");
+    const oldest=blockers.map(l=>l.opened_at).filter(Boolean).sort()[0];
+    const stale=open.filter(l=>l.carried>=staleAt).length;
+    const due=days===null?"":days>cadence
+      ?`<span class="badge oo-late">${days-cadence} days past the ${cadence}-day target</span>`
+      :`<span class="badge oo-ok">within the ${cadence}-day target</span>`;
+    return `<div class="oo-stats">
+      <span class="oo-stat"><b>${last?fmtDate(last.meeting_date):"—"}</b><span class="cap">last 1:1${days===null?"":` · ${days} days ago`}</span>${due}</span>
+      <span class="oo-stat"><b>${open.length}</b><span class="cap">open loops · ${theirs} theirs · ${mine} mine</span></span>
+      <span class="oo-stat"><b>${blockers.length}</b><span class="cap">open blockers${oldest?` · oldest since ${ooDay(oldest)}`:""}</span></span>
+      <span class="oo-stat"><b>${stale}</b><span class="cap">carried ${staleAt}+ times</span></span>
+    </div>`;
+  }
+  function ooPrep(m, d){
+    const key=m.member_key;
+    const open=d.loops.filter(l=>l.status==="open"), closed=d.loops.filter(l=>l.status!=="open");
+    const groups=[
+      [`Actions: ${partyLabel(key,"member")}`, l=>l.kind==="action"&&l.owner!=="me"],
+      [`Actions: ${partyLabel(key,"me")}`, l=>l.kind==="action"&&l.owner==="me"],
+      ["Blockers", l=>l.kind==="blocker"], ["Raise next time", l=>l.kind==="topic"],
+      ["Decisions", l=>l.kind==="decision"],
+    ];
+    const draft=d.meetings.find(mt=>mt.meeting_id===d.draft);
+    const last=d.meetings.find(mt=>mt.state==="done"&&mt.recap);
+    const shown=closed.filter(l=>matchesText({text:l.text, jira_key:l.jira_key, kind:OO_KINDS[l.kind], status:l.status}, oo.closedQuery));
+    const start=!isPrivate()?"":`<button class="btn primary" id="oo-start" data-oo-member="${esc(key)}">${
+      draft?`Resume 1:1 (draft of ${fmtDate(draft.meeting_date)})`:"Start 1:1"}</button>`;
+    return `<div class="tile oo-prep"><h3>Open loops ${start} ${isPrivate()?'<button class="btn" id="oo-add">Add loop</button>':""}</h3>
+      ${isPrivate()&&oo.adding?`<div class="oo-add">${ooLoopForm("new", key, oo.form)}
+        <button class="btn primary" id="oo-add-save" data-oo-member="${esc(key)}">Add</button>
+        <button class="btn" id="oo-add-cancel">Cancel</button></div>`:""}
+      ${open.length?"":`<p class="empty">No open loops.${isPrivate()?" Marked lines become loops when a 1:1 is finished; Add loop creates one directly.":""}</p>`}
+      ${groups.map(([title,test])=>{
+        const rows=open.filter(test);
+        return rows.length?`<h4>${esc(title)} <span class="cap">${rows.length}</span></h4>
+          <ul class="oo-loops">${rows.map(l=>ooLoopRow(key,l)).join("")}</ul>`:"";
+      }).join("")}
+      ${closed.length?`<details class="oo-closed" ${oo.closedOpen?"open":""}><summary>Closed loops (${closed.length})</summary>
+        <input type="search" data-oo-closed-search data-oo-focus="closed-search" value="${esc(oo.closedQuery)}" placeholder="Filter by text, kind or Jira key" aria-label="Filter closed loops">
+        <ul class="oo-loops">${shown.slice(0,OO_CLOSED_MAX).map(l=>ooLoopRow(key,l)).join("")}</ul>
+        ${shown.length>OO_CLOSED_MAX?`<p class="cap">Showing ${OO_CLOSED_MAX} of ${shown.length}; filter to narrow the list.</p>`:""}
+        ${shown.length?"":'<p class="empty">No closed loop matches.</p>'}</details>`:""}
+    </div>
+    ${ooPrepTile(m)}
+    <div class="tile oo-last"><h3>Last recap ${last?`<span class="cap">${fmtDate(last.meeting_date)}</span>
+      <button class="btn oo-copy" data-meeting="${esc(last.meeting_id)}">Copy recap</button>`:""}</h3>
+      ${last?`<pre class="oo-recap">${esc(last.recap)}</pre>`:'<p class="empty">No recap yet.</p>'}
+    </div>`;
+  }
+  function ooPreviewHtml(live){
+    const marked=(live.parsed||[]).filter(p=>p.kind!=="note");
+    const hidden=(live.parsed||[]).filter(p=>p.private).length;
+    if(!marked.length&&!hidden) return '<span class="cap">No marked lines yet. Plain text is fine; a marker at the start of a line turns it into a loop.</span>';
+    const count=(label,test)=>{ const n=marked.filter(test).length; return n?`<span class="chip oo-chip">${n} ${label}</span>`:""; };
+    return [
+      count("for them", p=>p.kind==="action"&&p.owner!=="me"), count("for me", p=>p.kind==="action"&&p.owner==="me"),
+      count("blockers", p=>p.kind==="blocker"), count("decisions", p=>p.kind==="decision"),
+      count("next time", p=>p.kind==="topic"),
+      hidden?`<span class="chip oo-chip oo-private">${hidden} private</span>`:"",
+    ].join("");
+  }
+  function ooReadBackHtml(live, member){
+    const rows=live.readBack||[];
+    if(!rows.length) return "";
+    const who=p=>p.kind==="action"?partyLabel(member, p.owner||"member"):OO_KINDS[p.kind]||p.kind;
+    return `<b>Read back</b>${rows.map(p=>`<span class="oo-rb"><span class="badge">${esc(who(p))}</span> ${esc(p.text)}</span>`).join("")}`;
+  }
+  function ooPaintParsed(){
+    const live=oo.live, el=root();
+    if(!live||!el) return;
+    const preview=el.querySelector("[data-oo-preview]"), back=el.querySelector("[data-oo-readback]");
+    if(preview) preview.innerHTML=ooPreviewHtml(live);
+    if(back) back.innerHTML=ooReadBackHtml(live, oo.member);
+  }
+  function ooStatus(live, text, cls=""){
+    live.status=text; live.statusClass=cls;
+    if(oo.live!==live) return;
+    const el=root()?.querySelector("[data-oo-status]");
+    if(el){ el.textContent=text; el.className="oo-save "+cls; }
+  }
+  function ooSchedule(delay=OO_SAVE_MS){
+    const live=oo.live;
+    if(!live) return;
+    if(live.timer) clearTimeout(live.timer);
+    live.timer=setTimeout(()=>{ live.timer=null; ooSave(false, live).catch(()=>{}); }, delay);
+  }
+  // Notes are saved against the hash they were loaded with, so a second window cannot be overwritten silently.
+  async function ooSave(force=false, live=oo.live){
+    if(!live) return true;
+    if(live.timer){ clearTimeout(live.timer); live.timer=null; }
+    while(live.saving) await live.saving;
+    if(!live.dirty&&!force) return true;
+    if(live.conflict&&!force) return false;
+    const text=live.text, day=live.date;
+    ooStatus(live, "Saving…");
+    live.saving=(async()=>{
+      try{
+        const data={id:live.id, notes:text, base:live.hash};
+        if(force) data.force=true;
+        if(day&&day!==live.savedDate) data.meeting_date=day;
+        const saved=(await mutate("one-on-one-notes", data)).entity;
+        live.hash=saved.notes_hash; live.savedDate=saved.meeting_date;
+        live.parsed=saved.parsed||[]; live.readBack=saved.read_back||[];
+        live.conflict=false;
+        if(live.text===text&&live.date===day){ live.dirty=false; ooStashDrop(live.id); }
+        ooStatus(live, `Saved ${ooClock(saved.saved_at)}`, "ok");
+        if(oo.live===live) ooPaintParsed();
+        return true;
+      }catch(err){
+        if(/revision/i.test(err.message)){
+          live.conflict=true;
+          ooStatus(live, "Not saved: these notes were changed in another window.", "bad");
+        }else ooStatus(live, `Not saved (${err.message}). The text is kept in this browser.`, "bad");
+        return false;
+      }finally{ live.saving=null; }
+    })();
+    const ok=await live.saving;
+    if(oo.live===live){
+      if(live.conflict) render();
+      else if(live.dirty) ooSchedule(ok?OO_SAVE_MS:OO_RETRY_MS);
+    }
+    return ok;
+  }
+  function ooOpenLive(entity){
+    const text=entity.notes||"";
+    oo.live={id:entity.meeting_id, date:entity.meeting_date, savedDate:entity.meeting_date, text, hash:entity.notes_hash,
+      dirty:false, conflict:false, saving:null, timer:null, parsed:entity.parsed||[], readBack:entity.read_back||[],
+      status:text?"Saved":"Nothing typed yet", statusClass:"", stash:null};
+    const stash=ooStashGet(entity.meeting_id);
+    if(stash&&stash.text!==text) oo.live.stash=stash;
+    oo.review=null; oo.pane="live"; oo.message="";
+  }
+  async function ooStart(member){
+    ooOpenLive((await mutate("one-on-one-start", {member_key:member})).entity);
+    await refresh();
+  }
+  function ooLive(m, d){
+    const live=oo.live, key=m.member_key;
+    const rows=d.loops.filter(l=>l.opened_meeting_id!==live.id&&(l.status==="open"||l.closed_meeting_id===live.id));
+    const state=l=>l.status!=="open"?l.status
+      :(l.events||[]).some(e=>e.meeting_id===live.id&&e.event==="carried")?"open":"";
+    const mark=(l,value,sign,label)=>`<button class="oo-mark ${state(l)===value?"on":""}" data-loop="${esc(l.loop_id)}" data-mark="${value}" title="${label}" aria-label="${label}" aria-pressed="${state(l)===value}">${sign}</button>`;
+    const kind=l=>l.kind==="action"?partyLabel(key, l.owner||"member"):OO_KINDS[l.kind]||l.kind;
+    const keys=(TEAM.one_on_one?.markers||[]).map(k=>`<span class="oo-key"><kbd>${esc(k.marker)}</kbd> ${esc(k.label)}</span>`).join("");
+    return `<div class="oo oo-focus-mode">
+      <div class="oo-live-head"><h3>1:1 with ${esc(m.display_name||key)}</h3>
+        <label class="oo-date">Date ${dateInput("", live.date, 'data-oo-date data-oo-focus="date" aria-label="Meeting date"')}</label>
+        <span class="oo-save ${esc(live.statusClass||"")}" data-oo-status role="status">${esc(live.status||"")}</span>
+        <span class="oo-live-actions"><button class="btn primary" id="oo-finish">Finish…</button>
+        <button class="btn" id="oo-close" title="Save and leave the notepad; the draft stays">Close</button>
+        <button class="btn danger" id="oo-discard">Discard draft</button></span></div>
+      ${live.conflict?`<div class="oo-bar bad">These notes were changed in another window.
+        <button class="btn" id="oo-keep-mine">Keep my text</button><button class="btn" id="oo-load-other">Load the other version</button></div>`:""}
+      ${live.stash?`<div class="oo-bar">This browser holds unsaved text for this 1:1 from ${ooClock(live.stash.at)} that differs from the saved notes.
+        <button class="btn" id="oo-stash-restore">Restore it</button><button class="btn" id="oo-stash-drop">Discard it</button></div>`:""}
+      <div class="oo-live">
+        <div class="tile oo-side"><h4>Open loops <span class="cap">${rows.length}</span></h4>
+          ${rows.length?"":'<p class="empty">Nothing carried into this 1:1.</p>'}
+          <ul class="oo-loops">${rows.map(l=>`<li class="oo-carry ${esc(state(l))}"><span class="oo-marks">${
+            mark(l,"done","✓","Done")}${mark(l,"open","→","Still open")}${mark(l,"dropped","✕","Drop")}</span>
+            <span class="oo-loop-text"><span class="badge">${esc(kind(l))}</span> ${esc(l.text)}</span>
+            <span class="oo-loop-meta">${ooLoopMeta(l)}</span></li>`).join("")}</ul>
+          <p class="cap">Unmarked loops stay open and count as carried when the 1:1 is finished.</p>
+          ${oo.prep&&oo.prep.member===key?ooPrepText(oo.prep):""}</div>
+        <div class="tile oo-main">
+          <span class="oo-keys">${keys}</span>
+          <textarea class="oo-notepad" data-oo-notes="${esc(live.id)}" data-oo-focus="notes" spellcheck="true" aria-label="1:1 notes" placeholder="Type freely. Start a line with a marker to make it a loop.">\n${esc(live.text)}</textarea>
+          <span class="oo-preview" data-oo-preview>${ooPreviewHtml(live)}</span>
+          <span class="oo-readback" data-oo-readback>${ooReadBackHtml(live, key)}</span>
+        </div>
+      </div></div>`;
+  }
+  function ooChosen(review=oo.review){
+    return review.proposals.filter(p=>p.accept).map(p=>{
+      const text=String(p.text||"").trim();
+      if(!text) throw new Error("A selected line has no text.");
+      let due=null;
+      if(p.due){
+        due=/^\d{4}-\d{2}-\d{2}$/.test(p.due)?p.due:window.PortalDates.parse(p.due);
+        if(!due) throw new Error("Enter due dates as dd/mm/yyyy.");
+      }
+      return {text, kind:p.kind, owner:p.owner||"member", due,
+        jira_key:String(p.jira_key||"").trim().toUpperCase()||null, private:!!p.private};
+    });
+  }
+  function ooMarks(review){
+    return review.updates.filter(u=>u.accept).map(u=>{
+      const note=String(u.note||"").trim();
+      return note?{loop_id:u.loop_id, mark:u.mark, note}:{loop_id:u.loop_id, mark:u.mark};
+    });
+  }
+  function ooDiscussed(review){
+    return review.discussed.filter(x=>x.accept).map(x=>String(x.text||"").trim()).filter(Boolean);
+  }
+  async function ooRebuild(review){
+    const data={id:review.id, loops:ooChosen(review)};
+    const discussed=ooDiscussed(review), marks=ooMarks(review);
+    if(discussed.length) data.discussed=discussed;
+    if(marks.length) data.marks=marks;
+    const got=(await mutate("one-on-one-propose", data)).entity;
+    Object.assign(review, {recap:got.recap, edited:false, pending:false, withheld:got.withheld||0});
+  }
+  // The AI's proposals join the marked lines. Nothing is saved until the lead saves the 1:1.
+  async function ooMerge(review){
+    const result=review.ai.result||{}, loops=ooData(oo.member).loops;
+    const name=p=>p.kind+"|"+String(p.text||"").trim().toLowerCase();
+    const have=new Set(review.proposals.map(name));
+    (result.loops||[]).forEach(l=>{
+      if(have.has(name(l))) return;
+      have.add(name(l));
+      review.proposals.push({...l, source:"ai", exists:false, accept:true});
+    });
+    (result.enrich||[]).forEach(e=>{
+      const row=review.proposals.find(p=>p.source!=="ai"&&p.line===e.line);
+      if(!row) return;
+      if(e.due&&!row.due) row.due_suggest=e.due;
+      if(e.jira_suggest&&!row.jira_key) row.jira_suggest=e.jira_suggest;
+    });
+    // A loop the lead already marked in this 1:1 keeps the lead's mark.
+    const marked=l=>l.status!=="open"||(l.events||[]).some(e=>e.meeting_id===review.id&&e.event==="carried");
+    review.updates=(result.updates||[]).filter(u=>{
+      const loop=loops.find(l=>l.loop_id===u.loop_id);
+      return loop&&!marked(loop);
+    }).map(u=>({...u, accept:!u.from_private}));
+    review.discussed=(result.discussed||[]).map(x=>({text:x.text, accept:true}));
+    if(!review.proposals.some(p=>p.source==="ai")&&!review.updates.length&&!review.discussed.length) return;
+    review.pending=true;
+    if(!review.edited) try{ await ooRebuild(review); }catch(_){}
+  }
+  async function ooAiDone(review, run){
+    const ai=review.ai;
+    if(run.status==="done"&&run.result){
+      ai.state="done"; ai.result=run.result;
+      await ooMerge(review);
+    }else Object.assign(ai, {state:"off", failed:true, note:run.error||"no proposals came back"});
+    if(oo.review===review) render();
+  }
+  function ooAiWatch(review){
+    const ai=review.ai;
+    ooPoll(ai.run, ()=>oo.review===review&&ai.state==="running", run=>ooAiDone(review, run));
+  }
+  async function ooPropose(){
+    const live=oo.live;
+    if(!await ooSave(false, live)) throw new Error("Save the notes first: "+live.status);
+    // An AI pass over the same notes is not paid for twice.
+    let ai=oo.ai&&oo.ai.id===live.id&&oo.ai.hash===live.hash&&["running","done"].includes(oo.ai.state)?oo.ai:null;
+    if(!ai){
+      ai={id:live.id, hash:live.hash, state:"off", failed:false, note:"", run:null, result:null};
+      try{
+        const out=await ooAction("consolidate", {meeting_id:live.id});
+        if(out.run_id) Object.assign(ai, {state:"running", run:out.run_id});
+        else ai.note=out.skipped||"";
+      }catch(err){ Object.assign(ai, {failed:true, note:err.message}); }
+    }
+    oo.ai=ai;
+    const proposal=(await mutate("one-on-one-propose", {id:live.id})).entity;
+    const review=oo.review={id:live.id, hash:proposal.notes_hash, recap:proposal.recap, edited:false, pending:false,
+      withheld:0, proposals:proposal.proposals.map(p=>({...p, accept:!p.exists})), updates:[], discussed:[], ai};
+    oo.pane="review";
+    if(ai.state==="done") await ooMerge(review);
+    render();
+    if(ai.state==="running") ooAiWatch(review);
+  }
+  function ooAiBar(review){
+    const ai=review.ai;
+    if(!ai) return "";
+    if(ai.state==="running") return `<div class="oo-bar oo-ai-bar" role="status">The AI is reading the notes for more loops, loop updates and recap lines. The marked lines below are ready now.
+      <button class="btn" id="oo-ai-skip">Skip the AI pass</button></div>`;
+    if(ai.state==="done"){
+      const f=(ai.result||{}).filtered||{}, count=(n,word)=>`${n} ${word}${n===1?"":"s"}`;
+      const found=[count(review.proposals.filter(p=>p.source==="ai").length, "loop"),
+        count(review.updates.length, "loop update"), count(review.discussed.length, "recap line")].join(", ");
+      const notes=[f.private?`${count(f.private, "loop")} kept private for touching a private line`:"",
+        f.withheld?`${count(f.withheld, "recap line")} withheld for repeating a private line`:"",
+        f.invalid?`${f.invalid} dropped as not backed by the notes`:""].filter(Boolean).join("; ");
+      return `<div class="oo-bar oo-ai-bar" role="status">AI pass: ${found} proposed.${notes?` ${notes}.`:""} Nothing is saved until you save the 1:1.</div>`;
+    }
+    return ai.note?`<div class="oo-bar ${ai.failed?"bad":""}" role="status">${ai.failed?"AI pass failed":"No AI pass"}: ${esc(ai.note)}. The marked lines are proposed on their own.</div>`:"";
+  }
+  function ooReview(m, d){
+    const review=oo.review, key=m.member_key, live=oo.live;
+    const options=(values,labels,current)=>values.map(v=>
+      `<option value="${v}" ${v===current?"selected":""}>${esc(labels[v]||v)}</option>`).join("");
+    const owners={member:partyLabel(key,"member"), me:partyLabel(key,"me")};
+    const at=(i,field)=>`data-oo-prop="${i}" data-oo-field="${field}" data-oo-focus="prop-${i}-${field}"`;
+    const upd=(i,field)=>`data-oo-upd="${i}" data-oo-field="${field}" data-oo-focus="upd-${i}-${field}"`;
+    const dis=(i,field)=>`data-oo-dis="${i}" data-oo-field="${field}" data-oo-focus="dis-${i}-${field}"`;
+    const kind=l=>l.kind==="action"?"Action":OO_KINDS[l.kind]||l.kind;
+    const marks={done:"Done", open:"Still open", dropped:"Dropped"};
+    const closed=d.loops.filter(l=>l.closed_meeting_id===review.id&&l.opened_meeting_id!==review.id);
+    const open=d.loops.filter(l=>l.status==="open"&&l.opened_meeting_id!==review.id).length;
+    return `<div class="oo oo-focus-mode"><div class="tile oo-review">
+      <div class="oo-live-head"><h3>Review: 1:1 with ${esc(m.display_name||key)} · ${fmtDate(live.date)}</h3>
+        <span class="oo-live-actions"><button class="btn" id="oo-back">Back to notes</button>
+        <button class="btn primary" id="oo-save-finish">Save 1:1</button></span></div>
+      ${ooAiBar(review)}
+      <p class="cap">Ticked lines become loops; decisions are recorded as closed. ${closed.length} loops closed in this 1:1, ${open} stay open and are carried. Private lines never enter the recap.</p>
+      ${review.proposals.length?`<div class="oo-proposals">${review.proposals.map((p,i)=>`<div class="oo-proposal ${p.exists?"oo-exists":""}">
+        <label class="oo-check"><input type="checkbox" ${at(i,"accept")} ${p.accept?"checked":""} aria-label="Track this line"></label>
+        ${p.source==="ai"?`<span class="badge oo-ai" title="Proposed by the AI from note line ${esc((p.lines||[]).join(", "))}">AI</span>`:""}
+        <select ${at(i,"kind")} aria-label="Kind">${options(TEAM.one_on_one?.kinds||Object.keys(OO_KINDS), OO_KINDS, p.kind)}</select>
+        <select ${at(i,"owner")} aria-label="Owner">${options(["member","me"], owners, p.owner||"member")}</select>
+        <input type="text" class="oo-proposal-text" ${at(i,"text")} value="${esc(p.text)}" maxlength="500" aria-label="Loop text">
+        ${dateInput("", p.due, `${at(i,"due")} aria-label="Due date"`)}
+        <input type="text" ${at(i,"jira_key")} value="${esc(p.jira_key||"")}" placeholder="Jira key" size="12" aria-label="Jira key">
+        <label class="oo-check"><input type="checkbox" ${at(i,"private")} ${p.private?"checked":""}> private</label>
+        ${p.due_suggest&&!p.due?`<button class="chip oo-suggest" data-oo-suggest="${i}" data-field="due" title="The AI read this date in the notes; click to set it">due ${fmtDate(p.due_suggest)}?</button>`:""}
+        ${p.jira_suggest&&!p.jira_key?`<button class="chip oo-suggest" data-oo-suggest="${i}" data-field="jira_key" title="${esc(p.jira_suggest.title||"From this member\u2019s saved Jira activity")}; click to link it">link ${esc(p.jira_suggest.key)}?</button>`:""}
+        ${p.exists?'<span class="cap">already tracked</span>':""}</div>`).join("")}</div>`
+        :'<p class="empty">No marked lines in the notes. The 1:1 can still be saved with a recap.</p>'}
+      ${review.updates.length?`<h4>Updates to open loops <span class="cap">proposed by the AI; ticked ones are applied when the 1:1 is saved</span></h4>
+        <div class="oo-proposals">${review.updates.map((u,i)=>`<div class="oo-proposal">
+        <label class="oo-check"><input type="checkbox" ${upd(i,"accept")} ${u.accept?"checked":""} aria-label="Apply this update"></label>
+        <select ${upd(i,"mark")} aria-label="Update">${options(["done","open","dropped"], marks, u.mark)}</select>
+        <span class="oo-update-loop"><span class="badge">${esc(kind(u))}</span> ${esc(u.text)}</span>
+        <input type="text" class="oo-proposal-text" ${upd(i,"note")} value="${esc(u.note||"")}" maxlength="500" placeholder="Note (private)" aria-label="Update note">
+        ${u.from_private?'<span class="badge oo-private" title="This update comes from a private line; tick it yourself if it should be applied">from a private line</span>':""}</div>`).join("")}</div>`:""}
+      ${review.discussed.length?`<h4>Discussed <span class="cap">recap lines proposed by the AI; ticked ones go into a rebuilt recap</span></h4>
+        <div class="oo-proposals">${review.discussed.map((x,i)=>`<div class="oo-proposal">
+        <label class="oo-check"><input type="checkbox" ${dis(i,"accept")} ${x.accept?"checked":""} aria-label="Include in the recap"></label>
+        <input type="text" class="oo-proposal-text" ${dis(i,"text")} value="${esc(x.text)}" maxlength="240" aria-label="Recap line"></div>`).join("")}</div>`:""}
+      <label class="oo-recap-edit">Recap <span class="cap">copy-ready for Teams; edit freely</span>
+        <textarea data-oo-recap data-oo-focus="recap" rows="12" aria-label="Recap">${esc(review.recap)}</textarea></label>
+      ${review.pending?'<p class="cap oo-pending">The recap does not include the AI\u2019s lines yet; rebuild it to add them.</p>':""}
+      ${review.withheld?`<p class="cap oo-pending">${review.withheld} recap line${review.withheld===1?" was":"s were"} left out for repeating a private line.</p>`:""}
+      <div class="oo-live-actions"><button class="btn" id="oo-rebuild">Rebuild recap from the ticked lines</button></div>
+    </div></div>`;
+  }
+  async function ooFinish(){
+    const review=oo.review;
+    const data={id:review.id, loops:ooChosen(review), recap:review.recap, base:review.hash};
+    const marks=ooMarks(review);
+    if(marks.length) data.marks=marks;
+    await mutate("one-on-one-finish", data);
+    ooStashDrop(review.id);
+    oo.live=null; oo.review=null; oo.ai=null; oo.pane="history"; oo.focus=review.id;
+    await refresh();
+    ooSay("1:1 saved. Copy the recap for Teams when ready.");
+  }
+  function ooHistory(m, d){
+    const key=m.member_key;
+    const around=id=>({opened:d.loops.filter(l=>l.opened_meeting_id===id),
+      closed:d.loops.filter(l=>l.closed_meeting_id===id&&l.opened_meeting_id!==id)});
+    const rows=d.meetings.filter(mt=>{
+      const x=around(mt.meeting_id);
+      return matchesText({date:fmtDate(mt.meeting_date), title:mt.title, recap:mt.recap, summary:mt.private_summary,
+        loops:[...x.opened,...x.closed].map(l=>[l.text,l.jira_key]), notes:oo.shown[mt.meeting_id]}, oo.query);
+    });
+    const line=l=>`<li><span class="badge">${esc(OO_KINDS[l.kind]||l.kind)}</span> ${esc(l.text)} <span class="oo-loop-meta">${ooLoopMeta(l)}</span></li>`;
+    const block=mt=>{
+      const id=esc(mt.meeting_id), x=around(mt.meeting_id), notes=oo.shown[mt.meeting_id];
+      const badges=[mt.state==="draft"?'<span class="badge oo-late">draft</span>':"",
+        mt.legacy?'<span class="badge">old log</span>':"",
+        mt.recap_copied_at?`<span class="badge oo-ok">recap copied ${ooDay(mt.recap_copied_at)}</span>`:""].join(" ");
+      const actions=[
+        mt.recap?`<button class="btn oo-copy" data-meeting="${id}">Copy recap</button>`:"",
+        isPrivate()&&mt.has_notes?`<button class="btn oo-notes-toggle" data-meeting="${id}" aria-expanded="${notes!==undefined}">${notes!==undefined?"Hide notes":"Show notes"}</button>`:"",
+        isPrivate()&&!mt.legacy&&mt.state==="done"?`<button class="btn oo-reopen" data-meeting="${id}">Reopen</button>`:"",
+        isPrivate()&&mt.state==="draft"?`<button class="btn primary oo-resume" data-oo-member="${esc(key)}">Resume</button>`:"",
+        mt.legacy?`<a class="team-log-link" href="#member/${encodeURIComponent(key)}/log/${encodeURIComponent(mt.meeting_id)}" data-log-member="${esc(key)}" data-log-meeting="${id}">Open in Log</a>`:"",
+      ].filter(Boolean).join(" ");
+      return `<div class="oo-meeting ${oo.focus===mt.meeting_id?"oo-focus":""}"><h4>${fmtDate(mt.meeting_date)} ${badges}</h4>
+        ${mt.recap?`<pre class="oo-recap">${esc(mt.recap)}</pre>`
+          :mt.private_summary?`<p class="cap">Private summary</p><pre class="oo-recap">${esc(mt.private_summary)}</pre>`
+          :'<p class="cap">No recap.</p>'}
+        ${x.opened.length||x.closed.length?`<details class="oo-meeting-loops"><summary>${x.opened.length} loops opened · ${x.closed.length} closed</summary>
+          <ul class="oo-loops">${[...x.opened,...x.closed].map(line).join("")}</ul></details>`:""}
+        <div class="oo-meeting-actions">${actions}</div>
+        ${notes!==undefined?`<pre class="oo-notes">${esc(notes)}</pre>`:""}</div>`;
+    };
+    return `<div class="tile oo-history"><h3>1:1 history <span class="cap">${rows.length} of ${d.meetings.length}</span></h3>
+      <input type="search" data-oo-history-search data-oo-focus="history-search" value="${esc(oo.query)}" placeholder="Filter by text or Jira key" aria-label="Filter 1:1 history">
+      ${rows.length?"":`<p class="empty">${d.meetings.length?"No 1:1 matches.":isPrivate()?"No 1:1 recorded yet.":"No shared 1:1 recap yet."}</p>`}
+      ${rows.map(block).join("")}</div>`;
+  }
+  function memberOneOnOneTab(m){
+    const d=ooData(m.member_key), pane=ooPane();
+    if(isPrivate()) ooPrepLoad(m.member_key);
+    else{ oo.prep=null; oo.ai=null; }
+    const message=`<span class="oo-msg${oo.bad?" bad":""}" data-oo-msg role="status">${esc(oo.message)}</span>`;
+    if(pane==="live") return ooLive(m,d)+message;
+    if(pane==="review") return ooReview(m,d)+message;
+    const panes=[["prep","Prep"],...(isPrivate()&&oo.live?[["live","Live notes"]]:[]),["history",`History (${d.meetings.length})`]];
+    return `<div class="oo">${ooStats(m,d)}<div class="tabs oo-panes">${panes.map(([id,label])=>
+      `<button class="tab ${pane===id?"on":""}" data-oo-pane="${id}">${esc(label)}</button>`).join("")}</div>
+      ${message}${pane==="history"?ooHistory(m,d):ooPrep(m,d)}</div>`;
+  }
+  // A render must not take the caret, scroll position or undo history out of the notepad.
+  function ooKeepFocus(el){
+    const active=typeof document!=="undefined"?document.activeElement:null;
+    const area=el.querySelector("[data-oo-notes]");
+    const keep={area, top:area?area.scrollTop:0, focus:null};
+    if(active&&active.dataset&&active.dataset.ooFocus){
+      keep.focus=active.dataset.ooFocus;
+      try{ keep.start=active.selectionStart; keep.end=active.selectionEnd; }catch(_){}
+    }
+    return keep;
+  }
+  // A detached textarea loses its undo history even when the same element is put back, so the
+  // page is rebuilt around the open notepad: it and its ancestors stay in place, the rest is replaced.
+  function ooRenderAround(el, html, keep){
+    const area=keep.area;
+    if(!area||typeof document==="undefined"||typeof document.createElement!=="function"||
+        typeof el.contains!=="function"||!el.contains(area)) return false;
+    const fresh=document.createElement("div");
+    fresh.innerHTML=html;
+    const next=fresh.querySelector("[data-oo-notes]");
+    if(!next||next.dataset.ooNotes!==area.dataset.ooNotes||next.value!==area.value) return false;
+    const path=(top,node)=>{ const out=[]; for(let n=node; n&&n!==top; n=n.parentNode) out.unshift(n); return out; };
+    const old=path(el, area), now=path(fresh, next);
+    if(old.length!==now.length||old.some((n,i)=>n.nodeName!==now[i].nodeName)) return false;
+    let parent=el, source=fresh;
+    old.forEach((mine,i)=>{
+      const theirs=now[i];
+      [...parent.childNodes].forEach(n=>{ if(n!==mine) n.remove(); });
+      let before=true;
+      [...source.childNodes].forEach(n=>{
+        if(n===theirs){ before=false; return; }
+        parent.insertBefore(n, before?mine:null);
+      });
+      if(mine!==area){
+        [...mine.attributes].forEach(a=>{ if(!theirs.hasAttribute(a.name)) mine.removeAttribute(a.name); });
+        [...theirs.attributes].forEach(a=>mine.setAttribute(a.name, a.value));
+      }
+      parent=mine; source=theirs;
+    });
+    return true;
+  }
+  function ooRestoreFocus(el, keep){
+    const area=el.querySelector("[data-oo-notes]");
+    if(area&&keep.top) area.scrollTop=keep.top;
+    if(!keep.focus) return;
+    const target=el.querySelector(`[data-oo-focus="${keep.focus}"]`);
+    if(!target) return;
+    target.focus();
+    try{ if(keep.start!==null&&keep.start!==undefined) target.setSelectionRange(keep.start, keep.end); }catch(_){}
+  }
+  function ooAttach(el){
+    const loopOf=id=>ooData(view.member).loops.find(l=>l.loop_id===id);
+    const meetingOf=id=>ooData(view.member).meetings.find(mt=>mt.meeting_id===id);
+    el.querySelectorAll("[data-oo-pane]").forEach(b=>b.onclick=()=>{ oo.pane=b.dataset.ooPane; oo.message=""; render(); });
+    el.querySelectorAll(".team-oo-link").forEach(a=>a.onclick=()=>openOneOnOne(a.dataset.ooLinkMember, a.dataset.ooMeeting));
+    const start=document.getElementById("oo-start");
+    if(start) start.onclick=ooGuard(()=>ooStart(start.dataset.ooMember));
+    el.querySelectorAll(".oo-resume").forEach(b=>b.onclick=ooGuard(()=>ooStart(b.dataset.ooMember)));
+    const add=document.getElementById("oo-add");
+    if(add) add.onclick=()=>{ oo.adding=true; oo.edit=null; oo.form={}; render(); };
+    const addCancel=document.getElementById("oo-add-cancel");
+    if(addCancel) addCancel.onclick=()=>{ oo.adding=false; oo.form={}; render(); };
+    const addSave=document.getElementById("oo-add-save");
+    if(addSave) addSave.onclick=ooGuard(async()=>{
+      await mutate("loop-add", {member_key:addSave.dataset.ooMember, ...ooFormValues("new")});
+      oo.adding=false; oo.form={};
+      await refresh();
+    });
+    ["new","edit"].forEach(scope=>el.querySelectorAll(`[data-oo-${scope}]`).forEach(input=>{
+      const field=input.dataset[scope==="new"?"ooNew":"ooEdit"];
+      input.oninput=input.onchange=()=>{ oo.form[field]=field==="private"?!!input.checked:input.value; };
+    }));
+    el.querySelectorAll(".oo-loop-edit").forEach(b=>b.onclick=()=>{ oo.edit=b.dataset.loop; oo.adding=false; oo.form={}; render(); });
+    el.querySelectorAll(".oo-edit-cancel").forEach(b=>b.onclick=()=>{ oo.edit=null; oo.form={}; render(); });
+    el.querySelectorAll(".oo-edit-save").forEach(b=>b.onclick=ooGuard(async()=>{
+      const loop=loopOf(b.dataset.loop), values=ooFormValues("edit");
+      const changed=Object.fromEntries(Object.entries(values).filter(([field,value])=>
+        (loop[field]??(field==="private"?false:null))!==value));
+      if(Object.keys(changed).length) await mutate("loop-set", {id:loop.loop_id, revision:loop.revision, ...changed});
+      oo.edit=null; oo.form={};
+      await refresh();
+    }));
+    el.querySelectorAll(".oo-loop-set").forEach(b=>b.onclick=ooGuard(async()=>{
+      const loop=loopOf(b.dataset.loop);
+      await mutate("loop-set", {id:loop.loop_id, revision:loop.revision, status:b.dataset.status});
+      await refresh();
+    }));
+    const closed=el.querySelector(".oo-closed");
+    if(closed) closed.ontoggle=()=>{ oo.closedOpen=!!closed.open; };
+    el.querySelectorAll("[data-oo-closed-search]").forEach(input=>input.oninput=()=>{ oo.closedQuery=input.value; oo.closedOpen=true; render(); });
+    el.querySelectorAll("[data-oo-history-search]").forEach(input=>input.oninput=()=>{ oo.query=input.value; render(); });
+    el.querySelectorAll(".oo-copy").forEach(b=>b.onclick=ooGuard(async()=>{
+      const mt=meetingOf(b.dataset.meeting);
+      if(!mt||!mt.recap) throw new Error("There is no recap to copy.");
+      await navigator.clipboard.writeText(mt.recap);
+      if(isPrivate()&&!mt.legacy&&mt.state==="done"){
+        await mutate("one-on-one-recap-copied", {id:mt.meeting_id});
+        await refresh();
+      }
+      ooSay("Recap copied.");
+    }));
+    el.querySelectorAll(".oo-notes-toggle").forEach(b=>b.onclick=ooGuard(async()=>{
+      const id=b.dataset.meeting;
+      if(oo.shown[id]!==undefined) delete oo.shown[id];
+      else oo.shown[id]=(await mutate("one-on-one-get", {id})).entity.notes||"";
+      render();
+    }));
+    el.querySelectorAll(".oo-reopen").forEach(b=>b.onclick=ooGuard(async()=>{
+      await mutate("one-on-one-reopen", {id:b.dataset.meeting});
+      ooOpenLive((await mutate("one-on-one-get", {id:b.dataset.meeting})).entity);
+      await refresh();
+    }));
+
+    const live=oo.live;
+    const notes=el.querySelector("[data-oo-notes]");
+    if(notes&&live){
+      notes.oninput=()=>{
+        live.text=notes.value; live.dirty=true;
+        ooStashSet(live.id, live.text);
+        if(!live.conflict){ ooStatus(live, "Typing…"); ooSchedule(); }
+      };
+      notes.onblur=()=>{ if(live.dirty) ooSave(false, live).catch(()=>{}); };
+      notes.onkeydown=e=>{
+        if((e.ctrlKey||e.metaKey)&&e.key==="s"){ e.preventDefault(); ooSave(false, live).catch(()=>{}); }
+      };
+    }
+    el.querySelectorAll("[data-oo-date]").forEach(input=>input.onchange=()=>{
+      const iso=window.PortalDates.parse(input.value);
+      if(!iso){ ooStatus(live, "Enter the date as dd/mm/yyyy.", "bad"); return; }
+      live.date=iso; live.dirty=true;
+      ooSave(false, live).then(ok=>{ if(ok) refresh(); }).catch(()=>{});
+    });
+    el.querySelectorAll(".oo-mark").forEach(b=>b.onclick=ooGuard(async()=>{
+      await mutate("one-on-one-mark", {id:live.id, loop_id:b.dataset.loop, mark:b.dataset.mark});
+      await refresh();
+    }));
+    const byId=(id,handler)=>{ const b=document.getElementById(id); if(b) b.onclick=ooGuard(handler); };
+    byId("oo-keep-mine", async()=>{ if(await ooSave(true, live)) render(); });
+    byId("oo-load-other", async()=>{
+      const other=(await mutate("one-on-one-get", {id:live.id})).entity;
+      ooStashDrop(live.id);
+      ooOpenLive(other);
+      render();
+    });
+    byId("oo-stash-restore", async()=>{
+      live.text=live.stash.text; live.stash=null; live.dirty=true;
+      render();
+      await ooSave(false, live);
+    });
+    byId("oo-stash-drop", ()=>{ live.stash=null; if(!live.dirty) ooStashDrop(live.id); render(); });
+    byId("oo-finish", ()=>ooPropose());
+    byId("oo-close", async()=>{
+      if(!await ooSave(false, live)&&live.dirty&&
+        !confirm("The notes are not saved on the server yet; they are kept in this browser. Close anyway?")) return;
+      oo.live=null; oo.review=null; oo.pane="prep";
+      await refresh();
+    });
+    byId("oo-discard", async()=>{
+      if(!confirm("Discard this draft 1:1 and its notes? Loops closed in it are reopened.")) return;
+      if(live.timer){ clearTimeout(live.timer); live.timer=null; }
+      while(live.saving) await live.saving;
+      await mutate("one-on-one-discard", {id:live.id});
+      ooStashDrop(live.id);
+      oo.live=null; oo.review=null; oo.ai=null; oo.pane="prep";
+      await refresh();
+    });
+
+    const review=oo.review;
+    el.querySelectorAll("[data-oo-prop]").forEach(input=>input.oninput=input.onchange=()=>{
+      const row=review.proposals[Number(input.dataset.ooProp)], field=input.dataset.ooField;
+      row[field]=["accept","private"].includes(field)?!!input.checked:input.value;
+    });
+    el.querySelectorAll("[data-oo-recap]").forEach(area=>area.oninput=()=>{ review.recap=area.value; review.edited=true; });
+    byId("oo-back", ()=>{ oo.review=null; oo.pane="live"; render(); });
+    byId("oo-rebuild", async()=>{
+      if(review.edited&&!confirm("Replace the edited recap with a rebuilt one?")) return;
+      await ooRebuild(review);
+      render();
+    });
+    byId("oo-save-finish", ()=>ooFinish());
+    [["ooUpd","updates","[data-oo-upd]"],["ooDis","discussed","[data-oo-dis]"]].forEach(([key,list,selector])=>
+      el.querySelectorAll(selector).forEach(input=>input.oninput=input.onchange=()=>{
+        const row=review[list][Number(input.dataset[key])], field=input.dataset.ooField;
+        row[field]=field==="accept"?!!input.checked:input.value;
+      }));
+    // A suggested due date or Jira link is only taken when the lead clicks it.
+    el.querySelectorAll(".oo-suggest").forEach(b=>b.onclick=()=>{
+      const row=review.proposals[Number(b.dataset.ooSuggest)];
+      if(b.dataset.field==="due") row.due=row.due_suggest;
+      else row.jira_key=row.jira_suggest.key;
+      render();
+    });
+    byId("oo-ai-skip", ()=>{ Object.assign(review.ai, {state:"off", failed:false, note:"skipped"}); render(); });
+
+    const prep=oo.prep;
+    el.querySelectorAll("[data-oo-paste]").forEach(area=>area.oninput=()=>{ prep.text=area.value; });
+    el.querySelectorAll(".oo-prep-text").forEach(box=>box.ontoggle=()=>{ if(prep) prep.open=!!box.open; });
+    byId("oo-prep-fetch", async()=>{
+      prep.busy="Reading the prep page\u2026"; render();
+      try{ prep.data=(await ooAction("prep-fetch", {member_key:prep.member})).prep||null; prep.open=true; }
+      finally{ prep.busy=""; render(); }
+    });
+    byId("oo-prep-paste", ()=>{ prep.pasting=true; render(); });
+    byId("oo-prep-paste-cancel", ()=>{ prep.pasting=false; prep.text=""; render(); });
+    byId("oo-prep-paste-save", async()=>{
+      prep.data=(await ooAction("prep-paste", {member_key:prep.member, text:prep.text})).prep||null;
+      Object.assign(prep, {pasting:false, text:"", open:true});
+      render();
+    });
+    byId("oo-prep-clear", async()=>{
+      if(!confirm("Remove the stored prep text and digest of this member? Confluence is not touched.")) return;
+      await ooAction("prep-clear", {member_key:prep.member});
+      prep.data=null;
+      render();
+    });
+    byId("oo-prep-digest", async()=>{
+      const out=await ooAction("digest", {member_key:prep.member});
+      prep.busy="Writing the prep digest\u2026"; render();
+      ooPoll(out.run_id, ()=>oo.prep===prep, async run=>{
+        prep.busy="";
+        try{
+          if(run.status!=="done") throw new Error("Prep digest failed: "+(run.error||"no answer"));
+          prep.data=(await ooAction("prep-get", {member_key:prep.member})).prep||null;
+          oo.message="";
+        }catch(err){ oo.message=err.message; oo.bad=true; }
+        render();
+      });
+    });
+  }
+  function openOneOnOne(memberKey, meetingId){
+    resetSelection();
+    view.tab="members"; view.member=memberKey; view.subtab=OO_TAB;
+    ooEnter(memberKey);
+    if(meetingId){ oo.pane="history"; oo.focus=meetingId; oo.query=""; }
+    else if(!ooFocused()) oo.pane="prep";
+    saveState(); render();
   }
   function memberReviews(m){
     const reviews = TEAM.evidence?.per_member?.[m.member_key]?.reviews || [];
@@ -452,7 +1306,13 @@
     if(!member) return `<div class="empty">No team members available.</div>`;
     view.member = member.member_key;
     let body = memberItems(member);
-    if(view.subtab==="activity") body = memberActivity(member);
+    if(view.subtab===OO_TAB){
+      ooEnter(member.member_key);
+      body = memberOneOnOneTab(member);
+      // The open notepad takes the whole page: no header, picker or tabs to distract.
+      if(ooFocused()) return body;
+    }
+    else if(view.subtab==="activity") body = memberActivity(member);
     else if(view.subtab==="oneonone") body = memberOneOnOne(member);
     else if(view.subtab==="reviews") body = memberReviews(member);
     const picker = `<div class="team-member-picker">` + members.map(m=>
@@ -1217,6 +2077,7 @@
     if(refreshBtn) refreshBtn.onclick = ()=>refresh();
     const onboardBtn = document.getElementById("team-onboard");
     if(onboardBtn) onboardBtn.onclick = ()=>onboardMember();
+    ooAttach(el);
     const guarded = action => async()=>{ try{ await action(); }catch(err){ alert("Team save failed: "+err.message); } };
     el.querySelectorAll(".team-edit").forEach(b=>b.onclick=guarded(async()=>{
       if(b.dataset.type==="assignment"){
@@ -1244,6 +2105,8 @@
       view.member=b.dataset.member; view.subtab="oneonone"; filters.log.query=b.dataset.meeting;
       saveState(); render();
     });
+    // The href alone does nothing when the hash already names this entry.
+    el.querySelectorAll(".team-log-link").forEach(a=>a.onclick=()=>openLog(a.dataset.logMember,a.dataset.logMeeting));
     el.querySelectorAll(".team-edit-item").forEach(b=>b.onclick=guarded(()=>editItem(b.dataset.id)));
     el.querySelectorAll(".team-item-note").forEach(b=>b.onclick=()=>{
       const item=(TEAM.items||[]).find(i=>i.item_id===b.dataset.id);
@@ -1283,9 +2146,12 @@
     const content = view.tab==="overview" ? renderOverview()
       : view.tab==="plan" ? renderPlan()
       : renderMembers();
-    el.innerHTML = modeBar()+buildTopTabs()+content;
+    const keep = ooKeepFocus(el);
+    const html = modeBar()+buildTopTabs()+content;
+    if(!ooRenderAround(el, html, keep)) el.innerHTML = html;
     attach();
     applyTableStandards();
+    ooRestoreFocus(el, keep);
   }
   async function refresh(){
     try{
@@ -1302,6 +2168,8 @@
     document.querySelectorAll(".team-dialog-overlay").forEach(el=>el.remove());
     Object.values(filters).forEach(filter=>Object.keys(filter).forEach(key=>{filter[key]=Array.isArray(filter[key])?[]:"";}));
     resetSelection();
+    ooLeave();
+    oo=ooFresh();
     mode="presentation";
     TEAM=sharedTeam;
     saveState();
@@ -1316,6 +2184,10 @@
   }
   function navigate(hashLike){
     const h = String(hashLike||"");
+    const log = /^member\/([^/]+)\/log\/(.+)$/.exec(h);
+    if(log){ openLog(decodeURIComponent(log[1]), decodeURIComponent(log[2])); return; }
+    const oneOnOne = /^member\/([^/]+)\/1on1(?:\/(.+))?$/.exec(h);
+    if(oneOnOne){ openOneOnOne(decodeURIComponent(oneOnOne[1]), oneOnOne[2]?decodeURIComponent(oneOnOne[2]):null); return; }
     if(h.startsWith("member/")){ resetSelection(); view.tab="members"; view.member=decodeURIComponent(h.slice(7)); render(); return; }
     if(h.startsWith("team/")){ view.tab = h.slice(5) || "overview"; render(); return; }
   }

@@ -14,6 +14,8 @@ credential of its own:
   when the setting says so, and every known write tool is denied by name.
   Profiles are data: widening one later is an edit to ``PROFILES``. Feature
   reviews do not run here: the portal starts them on Claude through ai-run.
+  ``one-on-one`` (1:1 consolidate / prep digest) has no tools at all and runs
+  in a throw-away CLI home, so the notes stay out of the CLI's session index.
 * **Budget**: a per-day run cap (Settings > AI) is reserved *before* a run
   starts, and the premium-request usage reported by the CLI is recorded.
 * **History**: each run is a JSON record under the private state directory
@@ -21,12 +23,14 @@ credential of its own:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -34,7 +38,9 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-KINDS = ("explain", "ask", "brief", "ci-triage")
+# Runs over one member's 1:1 text: no tools, private, in a throw-away CLI home.
+ONE_ON_ONE_KINDS = ("one-on-one", "one-on-one-digest")
+KINDS = ("explain", "ask", "brief", "ci-triage") + ONE_ON_ONE_KINDS
 CONTEXT_BUDGET = 30_000
 KEEP_RUNS = 300
 RUN_ID_RE = re.compile(r"^ai-[0-9a-f]{32}$")
@@ -182,6 +188,22 @@ class Store:
                 break
         return out
 
+    def drop_field(self, field: str, **match) -> int:
+        """Remove ``field`` from every run whose fields equal ``match``; returns how many."""
+        if not self.runs.is_dir() or any(value is None for value in match.values()):
+            return 0
+        changed = 0
+        for path in self.runs.glob("ai-*.json"):
+            try:
+                run = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if field in run and all(run.get(k) == v for k, v in match.items()):
+                del run[field]
+                self.save(run)
+                changed += 1
+        return changed
+
     def _prune(self) -> None:
         files = sorted(self.runs.glob("ai-*.json"), key=lambda p: p.stat().st_mtime)
         for path in files[:-KEEP_RUNS]:
@@ -300,6 +322,17 @@ def copilot_bin() -> str:
     raise AIError("copilot CLI not found on PATH")
 
 
+# 1:1 notes are sensitive: the model answers from the supplied text only and
+# gets no tool at all, so a run cannot wander into other sources.
+PROFILES["one-on-one"] = {
+    "deny": ["shell", "write"],
+    "allow": [],
+    "reads": [],
+    "custom_instructions": False,
+    "no_tools": True,
+}
+
+
 def build_argv(prompt: str, *, model: str, profile: str, allow_reads: bool,
                resume: str | None = None, binary: str | None = None,
                read_dirs: tuple = ()) -> list[str]:
@@ -322,6 +355,9 @@ def build_argv(prompt: str, *, model: str, profile: str, allow_reads: bool,
     # --add-dir grants reads only; writes still need an allow rule.
     for path in read_dirs:
         argv += ["--add-dir", path]
+    if spec.get("no_tools"):
+        allow_reads = False
+        argv.append("--available-tools=")
     if allow_reads:
         allow += spec["reads"]
         # -p mode loads only a small GitHub MCP subset (no PR/actions tools).
@@ -376,6 +412,45 @@ def parse_events(lines) -> dict:
 
 
 CANCELLED_ERROR = "cancelled by user"
+HOME_MAX_AGE_S = 3600
+
+
+def cli_env(argv: list[str]) -> dict:
+    # The CLI is a node script; systemd's PATH has no nvm, so put the
+    # binary's own directory (where its node lives) first.
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([str(Path(argv[0]).parent), env.get("PATH", "")])
+    return env
+
+
+@contextlib.contextmanager
+def isolated_home(root: Path, source: Path | None = None):
+    """A throw-away CLI home (``COPILOT_HOME``) holding only the sign-in state.
+
+    The CLI keeps every prompt in ``session-state/`` and indexes it in a
+    searchable ``session-store.db``. A run in this home leaves nothing behind:
+    the whole directory is removed afterwards, also after a failure. Yields
+    ``(home, cwd)``; ``cwd`` is an empty directory inside it.
+    """
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    for old in root.glob("home-*"):                 # left by a killed portal
+        try:
+            if time.time() - old.stat().st_mtime > HOME_MAX_AGE_S:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+    home = Path(tempfile.mkdtemp(prefix="home-", dir=root))
+    try:
+        (home / "cwd").mkdir()
+        source = source or Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+        if (source / "config.json").is_file():
+            shutil.copyfile(source / "config.json", home / "config.json")
+            os.chmod(home / "config.json", 0o600)
+        yield home, home / "cwd"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def run_copilot(argv: list[str], *, cwd: str | None, timeout: int,
@@ -386,10 +461,7 @@ def run_copilot(argv: list[str], *, cwd: str | None, timeout: int,
     if cancel is not None and cancel.is_set():
         return dict(parse_events([]), error=CANCELLED_ERROR, rc=None)
     if env is None:
-        # The CLI is a node script; systemd's PATH has no nvm, so put the
-        # binary's own directory (where its node lives) first.
-        env = dict(os.environ)
-        env["PATH"] = os.pathsep.join([str(Path(argv[0]).parent), env.get("PATH", "")])
+        env = cli_env(argv)
     proc = subprocess.Popen(argv, cwd=cwd or str(Path.home()), stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                             text=True, encoding="utf-8", errors="replace",

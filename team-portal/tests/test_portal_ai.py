@@ -177,8 +177,8 @@ class RouteTests(Base):
         # Online review and the interactive review chat are gone with their routes.
         for path in ("/api/ai/review-chats", "/api/ai/review-chat/rc-" + "0" * 32):
             self.assertEqual(self.get(path)["status"], 404, path)
-        self.assertEqual(ai.KINDS, ("explain", "ask", "brief", "ci-triage"))
-        self.assertEqual(sorted(ai.PROFILES), ["ci-triage", "read"])
+        self.assertEqual(ai.KINDS, ("explain", "ask", "brief", "ci-triage") + ai.ONE_ON_ONE_KINDS)
+        self.assertEqual(sorted(ai.PROFILES), ["ci-triage", "one-on-one", "read"])
         self.assertNotIn("interactive_cap", portal.ai_usage_payload())
 
 

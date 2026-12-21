@@ -33,8 +33,10 @@ function fixture(audience = "shared") {
   };
 }
 
-function harness(saved = {}, data = fixture(), pulse = null) {
+function harness(saved = {}, data = fixture(), pulse = null, boot = {}) {
   let buttons = [];
+  const store = {}, timers = new Map();
+  let timerSeq = 0;
   const decode = value => value.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
   const root = {
     _html: "",
@@ -55,7 +57,7 @@ function harness(saved = {}, data = fixture(), pulse = null) {
         const options=[...content.matchAll(/<option([^>]*)>([^<]*)/g)];
         const option=options.find(o=>/\bselected\b/.test(o[1]))||options[0];
         const initial=match[1]==="select"&&option?(/value="([^"]*)"/.exec(option[1])?.[1]||option[2]):
-          match[1]==="textarea"?decode(content):attrs.value||"";
+          match[1]==="textarea"?decode(content.replace(/^\n/,"")):attrs.value||"";
         return {attrs, dataset, value:initial, checked:/\bchecked\b/.test(match[2]),
           selectionStart:null, focus(){}, setSelectionRange(){}, setCustomValidity(message){this.validityMessage=message;},
           reportValidity(){return false;},
@@ -76,10 +78,16 @@ function harness(saved = {}, data = fixture(), pulse = null) {
   const writes = [], alerts = [], prompts = [], confirmations = [], confirmMessages = [];
   let respond = async () => ({ok: true, json: async () => fixture()});
   const context = vm.createContext({
-    window: {__PORTAL__: {team: data},PortalDates:portalDates(),...(pulse?{PortalPulse:pulse}:{})},
+    window: {__PORTAL__: {team: data, ...boot},PortalDates:portalDates(),...(pulse?{PortalPulse:pulse}:{})},
     document: {getElementById: id => id === "team-root" ? root : buttons.find(b => b.attrs.id === id),
       querySelectorAll: () => []},
-    localStorage: {getItem: () => JSON.stringify(saved), setItem: (_, val) => writes.push(JSON.parse(val))},
+    localStorage: {
+      getItem: key => key === "team-ui-v1" ? JSON.stringify(saved) : store[key] ?? null,
+      setItem: (key, val) => { if (key === "team-ui-v1") writes.push(JSON.parse(val)); else store[key] = val; },
+      removeItem: key => { delete store[key]; },
+    },
+    setTimeout: (fn, ms) => { timers.set(++timerSeq, {fn, ms}); return timerSeq; },
+    clearTimeout: id => { timers.delete(id); },
     fetch: (...args) => respond(...args),
     alert: text => alerts.push(text),
     prompt: () => prompts.shift() ?? null,
@@ -91,7 +99,14 @@ function harness(saved = {}, data = fixture(), pulse = null) {
   const ui = context.window.TeamUI;
   ui.render();
   return {
-    ui, root, writes, alerts, prompts, confirmations, confirmMessages, copied,
+    ui, root, writes, alerts, prompts, confirmations, confirmMessages, copied, store, timers,
+    settle: async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); },
+    async runTimers() {
+      const due = [...timers.values()];
+      timers.clear();
+      for (const timer of due) timer.fn();
+      await this.settle();
+    },
     setFetch: fn => { respond = fn; },
     button: selector => buttons.find(b => b.attrs.id === selector || b.attrs.class?.split(" ").includes(selector)),
   };
@@ -993,4 +1008,776 @@ test("team overview and member header show the shared 7-day activity summary", (
   const bare = harness();
   bare.ui.navigate("team/overview");
   assert.doesNotMatch(bare.root.innerHTML, /class="ma"/);    // degrades silently without pulse.js
+});
+
+test("member header links to the latest dated 1:1 of the loaded payload, by date only", async () => {
+  const extra = [
+    {member_key: "test", meeting_id: "meeting-old", title: "Old", meeting_date: "2026-09-01", entries: []},
+    {member_key: "test", meeting_id: "meeting-chat", title: "Chat", meeting_date: "2026-11-20",
+      session_type: "conversation", entries: []},
+    {member_key: "test", meeting_id: "meeting-undated", title: "Working file", session_type: "one_on_one", entries: []},
+  ];
+  const data = fixture();
+  data.members.push({member_key: "other", display_name: "Other engineer"});
+  data.meetings.push(...extra);
+  const h = harness({}, data);
+  h.ui.navigate("member/test");
+  assert.match(h.root.innerHTML,
+    /Last 1:1: <a class="team-log-link" href="#member\/test\/log\/meeting-1"[^>]*>25\/10\/2026<\/a><\/p>/);
+  h.ui.navigate("member/other");
+  assert.match(h.root.innerHTML, /Last 1:1: none shared<\/p>/);    // private sessions may exist
+
+  h.setFetch(async () => {
+    const all = fixture("private");
+    all.members.push({member_key: "other", display_name: "Other engineer"});
+    all.meetings.push(...extra, {member_key: "test", meeting_id: "meeting-private", title: "PRIVATE-TOPIC",
+      meeting_date: "2026-11-12", session_type: "one_on_one", entries: []});
+    return {ok: true, json: async () => all};
+  });
+  await h.button("team-toggle-private").onclick();
+  h.ui.navigate("member/test");
+  assert.match(h.root.innerHTML, /Last 1:1: <a[^>]*href="#member\/test\/log\/meeting-private"[^>]*>12\/11\/2026<\/a>/);
+  h.ui.navigate("member/other");
+  assert.match(h.root.innerHTML, /Last 1:1: none recorded<\/p>/);
+  h.ui.hidePrivate();
+  h.ui.navigate("member/test");
+  assert.match(h.root.innerHTML, /href="#member\/test\/log\/meeting-1"/);
+  assert.doesNotMatch(h.root.innerHTML, /meeting-private|PRIVATE-TOPIC/);
+});
+
+test("log entry route opens the Log tab on that entry and clears filters that would hide it", () => {
+  const data = fixture();
+  data.meetings.push({member_key: "test", meeting_id: "meeting-empty", title: "Bare session",
+    meeting_date: "2026-11-01", entries: []});
+  const h = harness({view: {logTypes: ["note"]}}, data);
+  h.ui.navigate("member/test/log/meeting-empty");
+  assert.match(h.root.innerHTML, /Member log/);
+  assert.match(h.root.innerHTML, /Bare session/);    // matched by ID: the entry has no items
+  assert.doesNotMatch(h.root.innerHTML, /Public note/);
+  assert.equal(h.root.querySelectorAll("[data-team-search]")[0].value, "meeting-empty");
+  assert.equal(h.root.querySelectorAll("[data-log-type]").some(b => b.checked), false);
+  h.ui.navigate("member/test/log/meeting-1");
+  assert.match(h.root.innerHTML, /Public note/);
+  assert.doesNotMatch(h.root.innerHTML, /Bare session/);
+  h.ui.navigate("member/test");    // plain member links keep working
+  assert.match(h.root.innerHTML, /Test engineer/);
+});
+
+// ---- 1:1 tab: Open Loops and notepad. All note text below is invented. ----
+
+function ooTeam(audience = "private") {
+  const data = fixture(audience);
+  const isPrivate = audience === "private";
+  const loop = (id, text, extra = {}) => ({loop_id: id, member_key: "test", text, kind: "action", owner: "member",
+    status: "open", opened_meeting_id: null, closed_meeting_id: null, due: null, jira_key: null,
+    opened_at: "2026-11-20T09:00:00Z", closed_at: null, private: false, carried: 0, legacy: false, events: [],
+    ...(isPrivate ? {revision: `rev-${id}`} : {}), ...extra});
+  data.manager_name = "Lead Person";
+  data.one_on_one = {
+    markers: [
+      {marker: ">", kind: "action", owner: "member", label: "action for them"},
+      {marker: "*", kind: "action", owner: "me", label: "action for me"},
+      {marker: "!", kind: "blocker", owner: null, label: "blocker"},
+      {marker: "=", kind: "decision", owner: null, label: "decision"},
+      {marker: "?", kind: "topic", owner: null, label: "raise next time"},
+      {marker: "(p)", kind: null, owner: null, label: "private line"},
+    ],
+    kinds: ["action", "blocker", "decision", "topic"],
+    members: {test: {
+      loops: [
+        loop("loop-a", "Send the bring-up checklist", {carried: 3, jira_key: "DEMO-12", due: "2026-11-01"}),
+        loop("loop-b", "Book the lab slot", {owner: "me"}),
+        ...(isPrivate ? [loop("loop-c", "INVENTED-PRIVATE-TOPIC", {kind: "topic", private: true})] : []),
+        loop("loop-d", "Old finished thing", {status: "done", closed_meeting_id: "oo-1", closed_at: "2026-12-01T10:00:00Z"}),
+      ],
+      meetings: [
+        {meeting_id: "oo-1", member_key: "test", meeting_date: "2026-12-01", state: "done", legacy: false,
+          recap: "1:1 recap, 1 Dec 2026\n\nDecisions\n- Ship the demo first",
+          ...(isPrivate ? {title: "1:1", private_summary: "", recap_copied_at: null, has_notes: true} : {})},
+        ...(isPrivate ? [{meeting_id: "meeting-1", member_key: "test", meeting_date: "2026-10-25", state: "done",
+          legacy: true, recap: "", private_summary: "INVENTED-OLD-SUMMARY", title: "Session", has_notes: false,
+          recap_copied_at: null}] : []),
+      ],
+      draft: null, stats: {},
+    }},
+  };
+  return data;
+}
+
+// `posts` are the team mutations; `posts.actions` the prep/AI actions of /api/team/one-on-one and
+// `posts.runs` the polled AI runs. `replies.actions` and `replies.runs` answer the latter two.
+function ooServer(h, state, replies = {}) {
+  const posts = [];
+  posts.actions = []; posts.runs = [];
+  h.setFetch(async (url, options = {}) => {
+    url = String(url);
+    if (url.startsWith("/api/ai/run/")) {
+      const id = decodeURIComponent(url.slice("/api/ai/run/".length));
+      posts.runs.push({id, headers: options.headers});
+      const run = (replies.runs || {})[id];
+      const out = typeof run === "function" ? run() : run;
+      return out ? {ok: true, json: async () => out} : {ok: false, json: async () => ({error: "unknown run"})};
+    }
+    if (options.method === "POST" && url === "/api/team/one-on-one") {
+      const body = JSON.parse(options.body);
+      posts.actions.push({action: body.action, data: body.data, headers: options.headers});
+      const reply = (replies.actions || {})[body.action];
+      const out = typeof reply === "function" ? reply(body.data, state) : reply;
+      if (out && out.error) return {ok: false, json: async () => ({error: out.error})};
+      return {ok: true, json: async () => ({result: out || {}})};
+    }
+    if (options.method === "POST") {
+      const body = JSON.parse(options.body);
+      posts.push({action: body.action, data: body.data, headers: options.headers});
+      const reply = replies[body.action];
+      const out = typeof reply === "function" ? reply(body.data, state) : reply;
+      if (out && out.error) return {ok: false, json: async () => ({error: out.error})};
+      return {ok: true, json: async () => ({result: {ok: true, action: body.action, entity: out || {}}})};
+    }
+    return {ok: true, json: async () => String(url).includes("audience=private") ? state.private : state.shared};
+  });
+  return posts;
+}
+
+const ooDraft = (notes = "", hash = "h0") => ({meeting_id: "oo-2", member_key: "test", meeting_date: "2026-12-20",
+  state: "draft", legacy: false, notes, notes_hash: hash, parsed: [], read_back: [], resumed: false});
+const ooParsed = [
+  {line: 1, marker: ">", kind: "action", owner: "member", text: "Send the invented checklist", private: false},
+  {line: 2, marker: "(p)", kind: "note", owner: null, text: "INVENTED-PRIVATE-REMARK", private: true},
+];
+
+async function ooPrivate(replies = {}) {
+  const state = {shared: ooTeam("shared"), private: ooTeam("private")};
+  const h = harness({}, state.shared);
+  const posts = ooServer(h, state, replies);
+  await h.button("team-toggle-private").onclick();
+  h.ui.navigate("member/test/1on1");
+  return {h, state, posts};
+}
+async function ooLive(replies = {}) {
+  const ctx = await ooPrivate({"one-on-one-start": () => ooDraft(), ...replies});
+  await ctx.h.button("oo-start").onclick();
+  return ctx;
+}
+
+test("1:1 tab renders without 1:1 data and in Presentation shows only shared loops and recaps", () => {
+  const empty = harness();
+  empty.ui.navigate("member/test/1on1");
+  assert.match(empty.root.innerHTML, /No open loops\./);
+
+  const h = harness({}, ooTeam("shared"));
+  h.ui.navigate("member/test/1on1");
+  assert.match(h.root.innerHTML, /Send the bring-up checklist/);
+  assert.match(h.root.innerHTML, /Ship the demo first/);
+  assert.match(h.root.innerHTML, /carried 3×/);
+  assert.doesNotMatch(h.root.innerHTML, /INVENTED-PRIVATE-TOPIC|INVENTED-OLD-SUMMARY/);
+  for (const control of ["oo-start", "oo-add", "oo-loop-set", "oo-loop-edit"]) assert.equal(h.button(control), undefined);
+  h.root.querySelectorAll("[data-oo-pane]").find(b => b.dataset.ooPane === "history").onclick();
+  assert.match(h.root.innerHTML, /Ship the demo first/);
+  for (const control of ["oo-notes-toggle", "oo-reopen", "oo-resume"]) assert.equal(h.button(control), undefined);
+  // The header points at the newest 1:1, which is the notepad one, not the older logged session.
+  assert.match(h.root.innerHTML, /class="team-oo-link" href="#member\/test\/1on1\/oo-1"/);
+});
+
+test("1:1 cadence and stale-carry thresholds come from Settings", () => {
+  const strict = harness({}, ooTeam("shared"), null, {settings: {settings: {one_on_one: {cadence_days: 1, stale_carry: 3}}}});
+  strict.ui.navigate("member/test/1on1");
+  assert.match(strict.root.innerHTML, /days past the 1-day target/);
+  assert.match(strict.root.innerHTML, /class="badge oo-stale"/);
+  const loose = harness({}, ooTeam("shared"), null, {settings: {settings: {one_on_one: {cadence_days: 90, stale_carry: 4}}}});
+  loose.ui.navigate("member/test/1on1");
+  assert.doesNotMatch(loose.root.innerHTML, /class="badge oo-stale"/);
+  assert.match(loose.root.innerHTML, /carried 4\+ times/);
+});
+
+test("Start 1:1 opens the notepad in focus mode with the carried loops and the marker cheat sheet", async () => {
+  const {h, posts} = await ooLive();
+  assert.deepEqual(posts[0].data, {member_key: "test"});
+  assert.equal(posts[0].action, "one-on-one-start");
+  assert.equal(posts[0].headers["X-Team-Private"], "1");
+  assert.equal(h.root.querySelector("[data-oo-notes]").dataset.ooNotes, "oo-2");
+  assert.match(h.root.innerHTML, /action for them/);
+  assert.match(h.root.innerHTML, /Send the bring-up checklist/);
+  assert.match(h.root.innerHTML, /INVENTED-PRIVATE-TOPIC/);
+  assert.doesNotMatch(h.root.innerHTML, /Old finished thing/);
+  // Focus mode: no member header, picker or member tabs around the notepad.
+  assert.equal(h.button("team-edit-focus"), undefined);
+  assert.equal(h.root.querySelectorAll("[data-member-tab]").length, 0);
+});
+
+test("typing is stashed locally, autosaved against the loaded hash, and parsed without a re-render", async () => {
+  const hashes = ["h1", "h2"];
+  const {h, posts} = await ooLive({"one-on-one-notes": () => ({...ooDraft("", hashes.shift()),
+    parsed: ooParsed, read_back: [ooParsed[0]], saved_at: "2026-12-20T10:00:00Z"})});
+  const notes = h.root.querySelector("[data-oo-notes]");
+  const html = h.root.innerHTML;
+  notes.value = "> Send the invented checklist\n(p) INVENTED-PRIVATE-REMARK";
+  notes.oninput();
+  assert.equal(JSON.parse(h.store["team-1on1-notes:oo-2"]).text, notes.value);
+  assert.equal(h.timers.size, 1);
+  assert.equal(posts.length, 1);
+  await h.runTimers();
+  assert.deepEqual(posts[1], {action: "one-on-one-notes", data: {id: "oo-2", notes: notes.value, base: "h0"},
+    headers: posts[1].headers});
+  assert.equal(h.store["team-1on1-notes:oo-2"], undefined);
+  assert.equal(h.root.innerHTML, html);
+  assert.match(h.root.querySelector("[data-oo-status]").textContent, /^Saved/);
+  assert.match(h.root.querySelector("[data-oo-preview]").innerHTML, /1 for them/);
+  assert.match(h.root.querySelector("[data-oo-preview]").innerHTML, /1 private/);
+  const readBack = h.root.querySelector("[data-oo-readback]").innerHTML;
+  assert.match(readBack, /Send the invented checklist/);
+  assert.doesNotMatch(readBack, /INVENTED-PRIVATE-REMARK/);
+
+  notes.value += "\nmore";
+  notes.oninput();
+  await h.runTimers();
+  assert.equal(posts[2].data.base, "h1");
+  assert.equal(h.timers.size, 0);
+});
+
+test("a failed autosave keeps the text in the browser and retries; a conflict offers both versions", async () => {
+  let mode = "offline";
+  const {h, posts} = await ooLive({
+    "one-on-one-notes": data => mode === "offline" ? {error: "database is busy"}
+      : data.force ? {...ooDraft(data.notes, "h9"), saved_at: "2026-12-20T10:00:00Z"}
+      : {error: "stale revision; the notes changed in another window"},
+    "one-on-one-get": () => ooDraft("INVENTED other window text", "h5"),
+  });
+  let notes = h.root.querySelector("[data-oo-notes]");
+  notes.value = "invented line";
+  notes.oninput();
+  await h.runTimers();
+  assert.match(h.root.querySelector("[data-oo-status]").textContent, /Not saved \(database is busy\)/);
+  assert.equal(JSON.parse(h.store["team-1on1-notes:oo-2"]).text, "invented line");
+  assert.equal(h.timers.size, 1, "a retry is scheduled");
+
+  mode = "conflict";
+  await h.runTimers();
+  assert.match(h.root.innerHTML, /changed in another window/);
+  assert.equal(h.timers.size, 0, "a conflict is not retried blindly");
+  await h.button("oo-keep-mine").onclick();
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2", notes: "invented line", base: "h0", force: true});
+  assert.equal(h.button("oo-keep-mine"), undefined);
+  assert.equal(h.store["team-1on1-notes:oo-2"], undefined);
+
+  notes = h.root.querySelector("[data-oo-notes]");
+  notes.value = "second edit";
+  notes.oninput();
+  await h.runTimers();
+  await h.button("oo-load-other").onclick();
+  assert.equal(h.root.querySelector("[data-oo-notes]").value, "INVENTED other window text");
+  assert.equal(h.button("oo-load-other"), undefined);
+});
+
+test("unsaved text left in the browser is offered when the draft is resumed", async () => {
+  const state = {shared: ooTeam("shared"), private: ooTeam("private")};
+  const h = harness({}, state.shared);
+  h.store["team-1on1-notes:oo-2"] = JSON.stringify({text: "invented unsaved text", at: 1});
+  const posts = ooServer(h, state, {"one-on-one-start": () => ({...ooDraft("saved text", "h3"), resumed: true}),
+    "one-on-one-notes": data => ({...ooDraft(data.notes, "h4"), saved_at: "2026-12-20T10:00:00Z"})});
+  await h.button("team-toggle-private").onclick();
+  h.ui.navigate("member/test/1on1");
+  await h.button("oo-start").onclick();
+  assert.equal(h.root.querySelector("[data-oo-notes]").value, "saved text");
+  await h.button("oo-stash-restore").onclick();
+  assert.equal(h.root.querySelector("[data-oo-notes]").value, "invented unsaved text");
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2", notes: "invented unsaved text", base: "h3"});
+  assert.equal(h.button("oo-stash-restore"), undefined);
+});
+
+test("carried loops are marked done, still open or dropped with one click", async () => {
+  const {h, state, posts} = await ooLive({"one-on-one-mark": (data, st) => {
+    const loop = st.private.one_on_one.members.test.loops.find(l => l.loop_id === data.loop_id);
+    Object.assign(loop, {status: "done", closed_meeting_id: "oo-2"});
+    return loop;
+  }});
+  const mark = (loop, value) => h.root.querySelectorAll(".oo-mark").find(b => b.dataset.loop === loop && b.dataset.mark === value);
+  assert.equal(mark("loop-a", "done").attrs["aria-pressed"], "false");
+  await mark("loop-a", "done").onclick();
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2", loop_id: "loop-a", mark: "done"});
+  assert.equal(mark("loop-a", "done").attrs["aria-pressed"], "true");
+  assert.equal(state.private.one_on_one.members.test.loops[0].status, "done");
+  assert.ok(h.root.querySelector("[data-oo-notes]"), "the notepad stays open");
+});
+
+test("Finish proposes loops from the marked lines; the lead edits, saves and copies the recap", async () => {
+  const proposal = (line, text, extra = {}) => ({line, text, kind: "action", owner: "member", private: false,
+    jira_key: null, due: null, status: "open", exists: false, ...extra});
+  const {h, state, posts} = await ooLive({
+    "one-on-one-propose": data => ({meeting_id: "oo-2", notes_hash: "h1", read_back: [],
+      recap: data.loops ? "REBUILT RECAP" : "1:1 recap, 20 Dec 2026\n\nActions for Test\n- Send the invented checklist",
+      proposals: [proposal(1, "Send the invented checklist"),
+        proposal(3, "Ship the invented demo", {kind: "decision", owner: null, status: "done"}),
+        proposal(4, "INVENTED-PRIVATE-TOPIC-2", {kind: "topic", owner: null, private: true}),
+        proposal(5, "Already there", {exists: true})]}),
+    "one-on-one-finish": (data, st) => {
+      st.private.one_on_one.members.test.meetings.unshift({meeting_id: "oo-2", member_key: "test",
+        meeting_date: "2026-12-20", state: "done", legacy: false, recap: data.recap, has_notes: true,
+        recap_copied_at: null, private_summary: ""});
+      return {meeting_id: "oo-2", loops_opened: data.loops.length};
+    },
+  });
+  await h.button("oo-finish").onclick();
+  assert.deepEqual(posts.at(-1), {action: "one-on-one-propose", data: {id: "oo-2"}, headers: posts.at(-1).headers});
+  const field = (index, name) => h.root.querySelectorAll("[data-oo-prop]")
+    .find(i => i.dataset.ooProp === String(index) && i.dataset.ooField === name);
+  assert.equal(field(0, "accept").checked, true);
+  assert.equal(field(3, "accept").checked, false, "a line that is already a loop is not proposed again");
+  assert.equal(field(2, "private").checked, true);
+
+  field(1, "accept").checked = false; field(1, "accept").onchange();
+  field(0, "text").value = "Send the checklist by Friday"; field(0, "text").oninput();
+  field(0, "jira_key").value = "demo-7"; field(0, "jira_key").oninput();
+  field(0, "due").value = "05/01/2027"; field(0, "due").oninput();
+  await h.button("oo-rebuild").onclick();
+  const chosen = [
+    {text: "Send the checklist by Friday", kind: "action", owner: "member", due: "2027-01-05", jira_key: "DEMO-7", private: false},
+    {text: "INVENTED-PRIVATE-TOPIC-2", kind: "topic", owner: "member", due: null, jira_key: null, private: true},
+  ];
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2", loops: chosen});
+  const recap = h.root.querySelector("[data-oo-recap]");
+  assert.equal(recap.value, "REBUILT RECAP");
+  recap.value = "invented edited recap"; recap.oninput();
+
+  await h.button("oo-save-finish").onclick();
+  const finish = posts.find(p => p.action === "one-on-one-finish");
+  assert.deepEqual(finish.data, {id: "oo-2", loops: chosen, recap: "invented edited recap", base: "h1"});
+  assert.equal(h.root.querySelector("[data-oo-notes]"), null, "the notepad is closed");
+  assert.match(h.root.innerHTML, /1:1 history/);
+  assert.match(h.root.innerHTML, /invented edited recap/);
+
+  state.private.one_on_one.members.test.meetings[0].recap_copied_at = "2026-12-20T11:00:00Z";
+  await h.root.querySelectorAll(".oo-copy").find(b => b.dataset.meeting === "oo-2").onclick();
+  assert.deepEqual(h.copied, ["invented edited recap"]);
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2"});
+  assert.equal(posts.at(-1).action, "one-on-one-recap-copied");
+  assert.match(h.root.innerHTML, /recap copied/);
+  assert.equal(h.root.querySelector("[data-oo-msg]").textContent, "Recap copied.");
+});
+
+test("a recap rejected for carrying a private line keeps the review open with the reason", async () => {
+  const {h} = await ooLive({
+    "one-on-one-propose": () => ({meeting_id: "oo-2", notes_hash: "h1", read_back: [], recap: "invented recap", proposals: []}),
+    "one-on-one-finish": () => ({error: "the recap contains a private line; remove it from the recap or unmark it: invented"}),
+  });
+  await h.button("oo-finish").onclick();
+  assert.match(h.root.innerHTML, /No marked lines in the notes/);
+  await h.button("oo-save-finish").onclick();
+  assert.match(h.root.querySelector("[data-oo-msg]").textContent, /recap contains a private line/);
+  assert.ok(h.button("oo-save-finish"), "still in review");
+  h.button("oo-back").onclick();
+  assert.ok(h.root.querySelector("[data-oo-notes]"));
+});
+
+test("open loops are closed, added, edited and reopened from Prep with the displayed revision", async () => {
+  const {h, posts} = await ooPrivate();
+  const row = (cls, loop) => h.root.querySelectorAll(cls).find(b => b.dataset.loop === loop);
+  await h.root.querySelectorAll(".oo-loop-set").find(b => b.dataset.loop === "loop-a" && b.dataset.status === "done").onclick();
+  assert.deepEqual(posts.at(-1), {action: "loop-set", data: {id: "loop-a", revision: "rev-loop-a", status: "done"},
+    headers: posts.at(-1).headers});
+  await h.root.querySelectorAll(".oo-loop-set").find(b => b.dataset.loop === "loop-d").onclick();
+  assert.deepEqual(posts.at(-1).data, {id: "loop-d", revision: "rev-loop-d", status: "open"});
+
+  h.button("oo-add").onclick();
+  const add = name => h.root.querySelectorAll("[data-oo-new]").find(i => i.dataset.ooNew === name);
+  await h.button("oo-add-save").onclick();
+  assert.equal(h.root.querySelector("[data-oo-msg]").textContent, "Write what is open.");
+  add("text").value = "Invented new loop"; add("kind").value = "blocker"; add("owner").value = "me";
+  add("due").value = "05/01/2027"; add("jira_key").value = "demo-9"; add("private").checked = true;
+  await h.button("oo-add-save").onclick();
+  assert.deepEqual(posts.at(-1), {action: "loop-add", data: {member_key: "test", text: "Invented new loop",
+    kind: "blocker", owner: "me", due: "2027-01-05", jira_key: "DEMO-9", private: true}, headers: posts.at(-1).headers});
+  assert.equal(h.button("oo-add-save"), undefined);
+
+  row(".oo-loop-edit", "loop-a").onclick();
+  const edit = name => h.root.querySelectorAll("[data-oo-edit]").find(i => i.dataset.ooEdit === name);
+  assert.equal(edit("text").value, "Send the bring-up checklist");
+  assert.equal(edit("due").value, "01/11/2026");
+  edit("text").value = "Send the checklist v2";
+  const before = posts.length;
+  await row(".oo-edit-save", "loop-a").onclick();
+  assert.deepEqual(posts[before].data, {id: "loop-a", revision: "rev-loop-a", text: "Send the checklist v2"});
+});
+
+test("History shows notes only on request, reopens a finished 1:1 and links old sessions to the Log", async () => {
+  const {h, posts} = await ooPrivate({
+    "one-on-one-get": () => ({...ooDraft("INVENTED stored notes", "h7"), meeting_id: "oo-1", meeting_date: "2026-12-01"}),
+  });
+  h.ui.navigate("member/test/1on1/oo-1");
+  assert.match(h.root.innerHTML, /class="oo-meeting oo-focus"/);
+  assert.match(h.root.innerHTML, /INVENTED-OLD-SUMMARY/);
+  assert.match(h.root.innerHTML, /href="#member\/test\/log\/meeting-1"/);
+  assert.doesNotMatch(h.root.innerHTML, /INVENTED stored notes/);
+  const toggles = h.root.querySelectorAll(".oo-notes-toggle");
+  assert.deepEqual(toggles.map(b => b.dataset.meeting), ["oo-1"], "an old session without notes has no notes button");
+  await toggles[0].onclick();
+  assert.deepEqual(posts.at(-1), {action: "one-on-one-get", data: {id: "oo-1"}, headers: posts.at(-1).headers});
+  assert.match(h.root.innerHTML, /INVENTED stored notes/);
+  await h.root.querySelectorAll(".oo-notes-toggle")[0].onclick();
+  assert.doesNotMatch(h.root.innerHTML, /INVENTED stored notes/);
+
+  const search = h.root.querySelector("[data-oo-history-search]");
+  search.value = "no such text"; search.oninput();
+  assert.match(h.root.innerHTML, /No 1:1 matches\./);
+  h.root.querySelector("[data-oo-history-search]").value = "";
+  h.root.querySelector("[data-oo-history-search]").oninput();
+
+  assert.deepEqual(h.root.querySelectorAll(".oo-reopen").map(b => b.dataset.meeting), ["oo-1"]);
+  await h.root.querySelectorAll(".oo-reopen")[0].onclick();
+  assert.deepEqual(posts.slice(-2).map(p => p.action), ["one-on-one-reopen", "one-on-one-get"]);
+  assert.equal(h.root.querySelector("[data-oo-notes]").value, "INVENTED stored notes");
+});
+
+test("leaving private mode saves pending notes first and drops them from the page", async () => {
+  const {h, posts} = await ooLive({"one-on-one-notes": data => ({...ooDraft(data.notes, "h1"), saved_at: "2026-12-20T10:00:00Z"})});
+  const notes = h.root.querySelector("[data-oo-notes]");
+  notes.value = "INVENTED pending text";
+  notes.oninput();
+  await h.button("team-toggle-private").onclick();
+  await h.settle();
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2", notes: "INVENTED pending text", base: "h0"});
+  assert.equal(posts.at(-1).headers["X-Team-Private"], "1");
+  assert.equal(h.timers.size, 0);
+  assert.doesNotMatch(h.root.innerHTML, /INVENTED pending text|INVENTED-PRIVATE-TOPIC|data-oo-notes/);
+  assert.equal(h.store["team-1on1-notes:oo-2"], undefined);
+});
+
+test("closing the notepad saves it and keeps the draft; discarding asks first", async () => {
+  const {h, state, posts} = await ooLive({"one-on-one-notes": data => ({...ooDraft(data.notes, "h1"), saved_at: "2026-12-20T10:00:00Z"}),
+    "one-on-one-discard": () => ({meeting_id: "oo-2", loops_reopened: 0})});
+  const draft = {meeting_id: "oo-2", member_key: "test", meeting_date: "2026-12-20", state: "draft", legacy: false,
+    recap: "", private_summary: "", has_notes: true, recap_copied_at: null};
+  state.private.one_on_one.members.test.meetings.unshift(draft);
+  state.private.one_on_one.members.test.draft = "oo-2";
+  const notes = h.root.querySelector("[data-oo-notes]");
+  notes.value = "invented"; notes.oninput();
+  await h.button("oo-close").onclick();
+  assert.equal(posts.at(-1).action, "one-on-one-notes");
+  assert.equal(h.root.querySelector("[data-oo-notes]"), null);
+  assert.match(h.button("oo-start").attrs.id, /oo-start/);
+  assert.match(h.root.innerHTML, /Resume 1:1 \(draft of 20\/12\/2026\)/);
+
+  await h.button("oo-start").onclick();
+  h.confirmations.push(false);
+  await h.button("oo-discard").onclick();
+  assert.notEqual(posts.at(-1).action, "one-on-one-discard");
+  h.confirmations.push(true);
+  await h.button("oo-discard").onclick();
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2"});
+  assert.equal(posts.at(-1).action, "one-on-one-discard");
+  assert.equal(h.root.querySelector("[data-oo-notes]"), null);
+});
+
+const ooStored = (extra = {}) => ({member_key: "test", source: "confluence", fetched_at: "2026-12-20T08:00:00Z",
+  page_id: "501", title: "INVENTED prep page", version: 4, modified: "2026-12-19T10:00:00Z",
+  url: "https://example.atlassian.net/wiki/pages/viewpage.action?pageId=501", mode: "section", section: "2026-12-20",
+  text: "## 2026-12-20\n- INVENTED prep line", truncated: false, digest: null, prep_ref: "confluence:501@4", ...extra});
+
+test("stored prep text loads in private mode only; Confluence is read only on a click", async () => {
+  let stored = null;
+  const {h, posts} = await ooPrivate({actions: {
+    "prep-get": () => ({prep: stored, has_page: true, fetch: true, digest: true}),
+    "prep-fetch": () => ({prep: stored = ooStored()}),
+    "prep-paste": data => ({prep: stored = ooStored({source: "pasted", title: "Pasted prep text", mode: "pasted",
+      fetched_at: "2026-12-20T23:30:00Z",
+      section: null, url: null, page_id: null, version: null, text: data.text, prep_ref: "pasted"})}),
+    "prep-clear": () => ({prep: stored = null}),
+  }});
+  assert.match(h.root.innerHTML, /Loading the stored prep text/);
+  await h.settle();
+  assert.deepEqual(posts.actions.map(a => a.action), ["prep-get"]);
+  assert.deepEqual(posts.actions[0].data, {member_key: "test"});
+  assert.equal(posts.actions[0].headers["X-Team-Private"], "1");
+  assert.match(h.root.innerHTML, /No prep text stored\. Read prep page reads this member’s Confluence page \(read-only\)/);
+  assert.equal(h.button("oo-prep-clear"), undefined);
+
+  await h.button("oo-prep-fetch").onclick();
+  assert.deepEqual(posts.actions.at(-1), {action: "prep-fetch", data: {member_key: "test"}, headers: posts.actions.at(-1).headers});
+  assert.match(h.root.innerHTML, /INVENTED prep page<\/a> · version 4 · newest dated section “2026-12-20” · read 20\/12\/2026/);
+  assert.match(h.root.innerHTML, /<details class="oo-prep-text" open>/);
+  assert.match(h.root.innerHTML, /INVENTED prep line/);
+  assert.match(h.root.innerHTML, /Read again/);
+
+  h.button("oo-prep-paste").onclick();
+  const area = h.root.querySelector("[data-oo-paste]");
+  area.value = "INVENTED pasted prep"; area.oninput();
+  await h.button("oo-prep-paste-save").onclick();
+  assert.deepEqual(posts.actions.at(-1).data, {member_key: "test", text: "INVENTED pasted prep"});
+  // The stamp is UTC; the day shown is the local one, like the clock beside it.
+  const at = new Date("2026-12-20T23:30:00Z"), two = n => String(n).padStart(2, "0");
+  assert.ok(h.root.innerHTML.includes(`Pasted ${two(at.getDate())}/${two(at.getMonth() + 1)}/${at.getFullYear()} `));
+  assert.match(h.root.innerHTML, /INVENTED pasted prep/);
+  assert.equal(h.root.querySelector("[data-oo-paste]"), null);
+
+  h.confirmations.push(false);
+  await h.button("oo-prep-clear").onclick();
+  assert.equal(posts.actions.at(-1).action, "prep-paste");
+  assert.match(h.confirmMessages.at(-1), /Confluence is not touched/);
+  h.confirmations.push(true);
+  await h.button("oo-prep-clear").onclick();
+  assert.equal(posts.actions.at(-1).action, "prep-clear");
+  assert.match(h.root.innerHTML, /No prep text stored/);
+  assert.equal(posts.length, 0, "prep never writes team records");
+
+  // Presentation: the prep text leaves the page and nothing is asked for.
+  await h.button("oo-prep-fetch").onclick();
+  h.ui.navigate("member/test"); h.ui.navigate("member/test/1on1");
+  assert.match(h.root.innerHTML, /INVENTED prep line/);
+  const asked = posts.actions.length;
+  assert.equal(posts.actions.filter(a => a.action === "prep-get").length, 1, "the stored text is asked for once");
+  await h.button("team-toggle-private").onclick();
+  await h.settle();
+  assert.doesNotMatch(h.root.innerHTML, /INVENTED prep|oo-prep-page|Prep page:/);
+  assert.equal(posts.actions.length, asked);
+});
+
+test("prep follows the Settings switches and a failed read keeps the tab usable", async () => {
+  const off = await ooPrivate({actions: {"prep-get": () => ({prep: null, has_page: true, fetch: false, digest: false})}});
+  await off.h.settle();
+  assert.equal(off.h.button("oo-prep-fetch"), undefined);
+  assert.equal(off.h.button("oo-prep-digest"), undefined);
+  assert.match(off.h.root.innerHTML, /Reading from Confluence is turned off in Settings/);
+  assert.ok(off.h.button("oo-prep-paste"));
+
+  const none = await ooPrivate({actions: {"prep-get": () => ({prep: null, has_page: false, fetch: true, digest: true})}});
+  await none.h.settle();
+  assert.equal(none.h.button("oo-prep-fetch"), undefined);
+  assert.match(none.h.root.innerHTML, /No Confluence page is on record for this member/);
+
+  const failing = await ooPrivate({actions: {
+    "prep-get": () => ({prep: null, has_page: true, fetch: true, digest: true}),
+    "prep-fetch": () => ({error: "Confluence read failed: HTTP 403"}),
+  }});
+  await failing.h.settle();
+  await failing.h.button("oo-prep-fetch").onclick();
+  assert.equal(failing.h.root.querySelector("[data-oo-msg]").textContent, "Confluence read failed: HTTP 403");
+  assert.ok(failing.h.button("oo-prep-fetch"), "the read can be tried again");
+  assert.ok(failing.h.button("oo-start"));
+
+  const down = await ooPrivate({actions: {"prep-get": () => ({error: "prep store is busy"})}});
+  await down.h.settle();
+  assert.match(down.h.root.innerHTML, /Prep is not available: prep store is busy/);
+  assert.ok(down.h.button("oo-start"));
+});
+
+test("Prep digest runs on a click, is polled and shows the server-rendered result", async () => {
+  let stored = ooStored(), status = "running";
+  const {h, posts} = await ooPrivate({
+    actions: {"prep-get": () => ({prep: stored, has_page: true, fetch: true, digest: true}),
+      digest: () => ({run_id: "run-d", job: "job-d"})},
+    runs: {"run-d": () => ({run_id: "run-d", status, error: status === "error" ? "invented failure" : null})},
+  });
+  await h.settle();
+  assert.equal(h.timers.size, 0);
+  await h.button("oo-prep-digest").onclick();
+  assert.deepEqual(posts.actions.at(-1).data, {member_key: "test"});
+  assert.match(h.root.innerHTML, /Writing the prep digest/);
+  assert.ok(Object.hasOwn(h.button("oo-prep-digest").attrs, "disabled") || /id="oo-prep-digest" disabled/.test(h.root.innerHTML));
+  await h.runTimers();
+  assert.equal(posts.runs.at(-1).headers["X-Team-Private"], "1");
+  assert.match(h.root.innerHTML, /Writing the prep digest/);
+  assert.equal(h.timers.size, 1, "still polling");
+
+  status = "done";
+  stored = ooStored({digest: {text: "### Still open\n- INVENTED digest point", at: "2026-12-20T09:00:00Z", run_id: "run-d",
+    html: "<h3>Still open</h3><ul><li>INVENTED digest point</li></ul>"}});
+  await h.runTimers();
+  assert.equal(posts.actions.at(-1).action, "prep-get");
+  assert.match(h.root.innerHTML, /<div class="oo-digest"><h4>Prep digest <span class="cap">AI · 20\/12\/2026/);
+  assert.match(h.root.innerHTML, /<li>INVENTED digest point<\/li>/);
+  assert.doesNotMatch(h.root.innerHTML, /Writing the prep digest/);
+  assert.equal(h.timers.size, 0);
+
+  status = "error";
+  await h.button("oo-prep-digest").onclick();
+  await h.runTimers();
+  assert.match(h.root.innerHTML, /class="oo-msg bad" data-oo-msg role="status">Prep digest failed: invented failure</);
+  assert.equal(posts.length, 0);
+});
+
+const ooAiProposal = (line, text, extra = {}) => ({line, text, kind: "action", owner: "member", private: false,
+  jira_key: null, due: null, status: "open", exists: false, ...extra});
+const ooAiResult = () => ({
+  loops: [
+    {line: 4, lines: [4, 5], text: "INVENTED AI loop", kind: "blocker", owner: null, private: false, jira_key: null,
+      jira_suggest: null, due: null, status: "open", source: "ai"},
+    {line: 6, lines: [6], text: "INVENTED-AI-PRIVATE-LOOP", kind: "topic", owner: null, private: true, jira_key: null,
+      jira_suggest: null, due: null, status: "open", source: "ai"},
+    {line: 1, lines: [1], text: "send the invented checklist", kind: "action", owner: "member", private: false,
+      jira_key: null, jira_suggest: null, due: null, status: "open", source: "ai"},
+  ],
+  enrich: [{line: 1, due: "2027-01-08", jira_suggest: {key: "DEMO-5", title: "Invented ticket"}}],
+  updates: [
+    {loop_id: "loop-a", text: "Send the bring-up checklist", kind: "action", mark: "done", note: "invented note", lines: [2], from_private: false},
+    {loop_id: "loop-b", text: "Book the lab slot", kind: "action", mark: "open", note: "INVENTED-PRIVATE-NOTE", lines: [6], from_private: true},
+    {loop_id: "loop-d", text: "Old finished thing", kind: "action", mark: "done", note: "", lines: [2], from_private: false},
+  ],
+  discussed: [{text: "INVENTED discussed line", lines: [3]}, {text: "INVENTED second line", lines: [5]}],
+  filtered: {private: 1, withheld: 1, invalid: 2},
+});
+const ooAiReplies = (run, extra = {}) => ({
+  "one-on-one-propose": data => ({meeting_id: "oo-2", notes_hash: "h0", read_back: [], withheld: data.discussed ? 1 : 0,
+    recap: data.loops ? "REBUILT RECAP" : "INVENTED first recap", proposals: [ooAiProposal(1, "Send the invented checklist")]}),
+  "one-on-one-finish": data => ({meeting_id: "oo-2", loops_opened: data.loops.length}),
+  actions: {consolidate: () => ({run_id: "run-1", job: "job-1", prep_ref: ""})},
+  runs: {"run-1": run},
+  ...extra,
+});
+
+test("Finish starts the AI pass; its loops, updates and recap lines join the review and wait for the lead", async () => {
+  let status = "running";
+  const {h, posts} = await ooLive(ooAiReplies(() => status === "done"
+    ? {run_id: "run-1", status, result: ooAiResult()} : {run_id: "run-1", status}));
+  await h.button("oo-finish").onclick();
+  assert.deepEqual(posts.actions.at(-1), {action: "consolidate", data: {meeting_id: "oo-2"}, headers: posts.actions.at(-1).headers});
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2"});
+  assert.match(h.root.innerHTML, /The AI is reading the notes/);
+  assert.match(h.root.innerHTML, /INVENTED first recap/);
+  assert.equal(h.root.querySelectorAll("[data-oo-upd]").length, 0);
+  await h.runTimers();
+  assert.match(h.root.innerHTML, /The AI is reading the notes/);
+  const before = posts.length;
+
+  status = "done";
+  await h.runTimers();
+  assert.equal(h.timers.size, 0);
+  const html = h.root.innerHTML;
+  assert.match(html, /AI pass: 2 loops, 2 loop updates, 2 recap lines proposed\. 1 loop kept private for touching a private line; 1 recap line withheld for repeating a private line; 2 dropped as not backed by the notes\. Nothing is saved until you save the 1:1\./);
+  assert.equal((html.match(/class="badge oo-ai"/g) || []).length, 2, "the marked line stays the lead's, without a duplicate");
+  assert.match(html, /title="Proposed by the AI from note line 4, 5"/);
+  const field = (index, name) => h.root.querySelectorAll("[data-oo-prop]")
+    .find(i => i.dataset.ooProp === String(index) && i.dataset.ooField === name);
+  assert.equal(field(1, "text").value, "INVENTED AI loop");
+  assert.equal(field(1, "accept").checked, true);
+  assert.equal(field(2, "private").checked, true);
+  // The recap was rebuilt once with the AI's lines; the update from a private line is not ticked.
+  const marks = [{loop_id: "loop-a", mark: "done", note: "invented note"}];
+  const loops = [
+    {text: "Send the invented checklist", kind: "action", owner: "member", due: null, jira_key: null, private: false},
+    {text: "INVENTED AI loop", kind: "blocker", owner: "member", due: null, jira_key: null, private: false},
+    {text: "INVENTED-AI-PRIVATE-LOOP", kind: "topic", owner: "member", due: null, jira_key: null, private: true},
+  ];
+  assert.equal(posts.length, before + 1);
+  assert.deepEqual(posts.at(-1), {action: "one-on-one-propose", headers: posts.at(-1).headers,
+    data: {id: "oo-2", loops, discussed: ["INVENTED discussed line", "INVENTED second line"], marks}});
+  assert.equal(h.root.querySelector("[data-oo-recap]").value, "REBUILT RECAP");
+  assert.match(html, /1 recap line was left out for repeating a private line/);
+  assert.equal(posts.some(p => ["one-on-one-finish", "one-on-one-mark", "loop-set", "loop-add"].includes(p.action)), false);
+
+  // A date or a Jira key the AI found is offered, never applied on its own.
+  assert.equal(field(0, "due").value, "");
+  assert.equal(field(0, "jira_key").value, "");
+  const chip = name => h.root.querySelectorAll(".oo-suggest").find(b => b.dataset.ooSuggest === "0" && b.dataset.field === name);
+  assert.match(html, /due 08\/01\/2027\?/);
+  assert.equal(chip("jira_key").attrs.title, "Invented ticket; click to link it");
+  chip("due").onclick();
+  chip("jira_key").onclick();
+  assert.equal(field(0, "due").value, "08/01/2027");
+  assert.equal(field(0, "jira_key").value, "DEMO-5");
+  assert.equal(h.root.querySelectorAll(".oo-suggest").length, 0);
+
+  const upd = (index, name) => h.root.querySelectorAll("[data-oo-upd]")
+    .find(i => i.dataset.ooUpd === String(index) && i.dataset.ooField === name);
+  const dis = (index, name) => h.root.querySelectorAll("[data-oo-dis]")
+    .find(i => i.dataset.ooDis === String(index) && i.dataset.ooField === name);
+  assert.equal(h.root.querySelectorAll("[data-oo-upd]").length, 6, "a loop that is already closed gets no update");
+  assert.equal(upd(0, "accept").checked, true);
+  assert.equal(upd(1, "accept").checked, false);
+  assert.match(h.root.innerHTML, /from a private line/);
+  upd(1, "accept").checked = true; upd(1, "accept").onchange();
+  upd(1, "note").value = "  "; upd(1, "note").oninput();
+  upd(0, "mark").value = "dropped"; upd(0, "mark").onchange();
+  dis(1, "accept").checked = false; dis(1, "accept").onchange();
+  dis(0, "text").value = "INVENTED edited line"; dis(0, "text").oninput();
+  await h.button("oo-rebuild").onclick();
+  const chosen = [{...loops[0], due: "2027-01-08", jira_key: "DEMO-5"}, loops[1], loops[2]];
+  const final = [{loop_id: "loop-a", mark: "dropped", note: "invented note"}, {loop_id: "loop-b", mark: "open"}];
+  assert.deepEqual(posts.at(-1).data, {id: "oo-2", loops: chosen, discussed: ["INVENTED edited line"], marks: final});
+
+  await h.button("oo-save-finish").onclick();
+  const finish = posts.find(p => p.action === "one-on-one-finish");
+  assert.deepEqual(finish.data, {id: "oo-2", loops: chosen, recap: "REBUILT RECAP", base: "h0", marks: final});
+  assert.equal(posts.actions.filter(a => a.action === "consolidate").length, 1);
+});
+
+test("an edited recap is not replaced when the AI pass comes back", async () => {
+  const {h, posts} = await ooLive(ooAiReplies(() => ({run_id: "run-1", status: "done", result: ooAiResult()})));
+  await h.button("oo-finish").onclick();
+  const recap = h.root.querySelector("[data-oo-recap]");
+  recap.value = "invented edited recap"; recap.oninput();
+  const before = posts.length;
+  await h.runTimers();
+  assert.equal(posts.length, before, "no rebuild over the lead's text");
+  assert.equal(h.root.querySelector("[data-oo-recap]").value, "invented edited recap");
+  assert.match(h.root.innerHTML, /The recap does not include the AI’s lines yet; rebuild it to add them\./);
+  h.confirmations.push(true);
+  await h.button("oo-rebuild").onclick();
+  assert.equal(h.root.querySelector("[data-oo-recap]").value, "REBUILT RECAP");
+  assert.doesNotMatch(h.root.innerHTML, /does not include the AI’s lines/);
+});
+
+test("without an AI pass the marked lines are proposed on their own", async () => {
+  const off = await ooLive(ooAiReplies(null, {actions: {consolidate: () => ({run_id: null, skipped: "the AI pass is off in Settings", prep_ref: ""})}}));
+  await off.h.button("oo-finish").onclick();
+  assert.match(off.h.root.innerHTML, /No AI pass: the AI pass is off in Settings\. The marked lines are proposed on their own\./);
+  assert.equal(off.h.timers.size, 0);
+  assert.equal(off.posts.at(-1).action, "one-on-one-propose");
+  await off.h.button("oo-save-finish").onclick();
+  assert.deepEqual(off.posts.find(p => p.action === "one-on-one-finish").data, {id: "oo-2",
+    loops: [{text: "Send the invented checklist", kind: "action", owner: "member", due: null, jira_key: null, private: false}],
+    recap: "INVENTED first recap", base: "h0"});
+
+  const capped = await ooLive(ooAiReplies(null, {actions: {consolidate: () => ({error: "daily AI run limit reached"})}}));
+  await capped.h.button("oo-finish").onclick();
+  assert.match(capped.h.root.innerHTML, /class="oo-bar bad" role="status">AI pass failed: daily AI run limit reached\./);
+  assert.ok(capped.h.button("oo-save-finish"));
+
+  const failed = await ooLive(ooAiReplies(() => ({run_id: "run-1", status: "error", error: "invented failure"})));
+  await failed.h.button("oo-finish").onclick();
+  await failed.h.runTimers();
+  assert.match(failed.h.root.innerHTML, /AI pass failed: invented failure\./);
+  assert.equal(failed.h.root.querySelectorAll("[data-oo-prop]").length > 0, true);
+  assert.equal(failed.h.root.querySelectorAll("[data-oo-upd]").length, 0);
+
+  const skipped = await ooLive(ooAiReplies(() => ({run_id: "run-1", status: "done", result: ooAiResult()})));
+  await skipped.h.button("oo-finish").onclick();
+  await skipped.h.button("oo-ai-skip").onclick();
+  assert.match(skipped.h.root.innerHTML, /No AI pass: skipped\./);
+  await skipped.h.runTimers();
+  assert.equal(skipped.posts.runs.length, 0, "a skipped run is not read");
+  assert.doesNotMatch(skipped.h.root.innerHTML, /INVENTED AI loop/);
+});
+
+test("an AI pass over unchanged notes is reused; changed notes get a new one", async () => {
+  const hashes = ["h1"];
+  const {h, posts} = await ooLive(ooAiReplies(() => ({run_id: "run-1", status: "done", result: ooAiResult()}), {
+    "one-on-one-notes": data => ({...ooDraft(data.notes, hashes.shift()), saved_at: "2026-12-20T10:00:00Z"}),
+  }));
+  const passes = () => posts.actions.filter(a => a.action === "consolidate").length;
+  await h.button("oo-finish").onclick();
+  await h.runTimers();
+  assert.match(h.root.innerHTML, /INVENTED AI loop/);
+  h.button("oo-back").onclick();
+  await h.button("oo-finish").onclick();
+  assert.equal(passes(), 1);
+  assert.match(h.root.innerHTML, /INVENTED AI loop/);
+  assert.equal(h.timers.size, 0);
+
+  h.button("oo-back").onclick();
+  const notes = h.root.querySelector("[data-oo-notes]");
+  notes.value = "invented new line"; notes.oninput();
+  await h.button("oo-finish").onclick();
+  assert.equal(passes(), 2);
+  assert.match(h.root.innerHTML, /The AI is reading the notes/);
+});
+
+test("the stored prep text sits beside the notepad", async () => {
+  const {h} = await ooPrivate({"one-on-one-start": () => ooDraft(),
+    actions: {"prep-get": () => ({prep: ooStored(), has_page: true, fetch: true, digest: true})}});
+  await h.settle();
+  await h.button("oo-start").onclick();
+  assert.ok(h.root.querySelector("[data-oo-notes]"));
+  assert.match(h.root.innerHTML, /<details class="oo-prep-text" >/);
+  assert.match(h.root.innerHTML, /INVENTED prep line/);
+  assert.equal(h.button("oo-prep-fetch"), undefined);
 });
