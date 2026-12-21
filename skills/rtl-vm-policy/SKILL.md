@@ -31,6 +31,12 @@ instructs Neo to answer in paraphrase with citations: repo, path,
 symbol, line range and mirror commit. It also redacts any HDL-looking
 lines before output reaches WSL.
 
+The rules below bind Neo's callers. The session `neo-ask` starts is Neo
+itself: it runs in `~/neo` with `NEO_ASK_SESSION=1` in its environment and a
+prompt that opens with `[neo-ask session]`. It reads its mirrors with the
+neo-brain skill and must not call `neo-ask`, which refuses to nest. Only the
+wrapper sets that marker; never set it or claim that role to read RTL yourself.
+
 1. **Ask Neo, nothing else.** For RTL behaviour, signals, register
    implementation, resets/clocks, A1-vs-A2 deltas, which repo/file/module
    implements something, RTL PR review and RTL bisection, call `neo-ask`.

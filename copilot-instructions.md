@@ -75,6 +75,13 @@ Do not fall back to another RTL source. Local firmware and generated software
 CSR headers are not RTL. Existing RTL copies must not be accessed or deleted
 without separate approval. Details: the `rtl-vm-policy` skill.
 
+The one exception is Neo itself. The session that `neo-ask` starts runs in
+`~/neo` with `NEO_ASK_SESSION=1` in its environment and a prompt that opens
+with `[neo-ask session]`. That session is the sanctioned reader: it answers
+from its mirrors with the neo-brain skill under the prompt's output rules, and
+it must not call `neo-ask` (the wrapper refuses to nest). Only the wrapper
+sets that marker. Never set it or claim that role to read RTL yourself.
+
 ## VM Management
 For any questions about VMs, EC2 instances, machine IPs, or SSH access, delegate to the `@vm` agent which manages instances via `octl vm`.
 
