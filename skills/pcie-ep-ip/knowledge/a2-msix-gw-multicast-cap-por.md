@@ -42,6 +42,18 @@
 - **Coalescing:** there is one coalescing timer for the whole GW.
 - **No GW interrupt cause:** errors are not reported through any cause register.
 
+## MSI-X table size re-check (Neo, 2026-12-21; eip@68d432e7, ip.pcie.rtl@1949b248)
+- **Advertised size:** the Table Size field resets to `0x0FF` (N−1 encoded) for PF0, and the VF read path uses the same reset value, so PF0 and each VF advertise **256 vectors** (`cdm_cfg_reg.sv`, `rdata_msix_table_size` / `cfg_msix_table_size2`; `DWC_pcie_ctl_cc_constants.svh`, `SNPS_MSIX_TABLE_SIZE_0`).
+- **DWC range:** the parameter allows up to `0x7FF` (2048 vectors); A2 configures 256, i.e. a 4 KiB table.
+- **GW capacity:** PIW sets 256 vectors for PF0 and 256 per VF and sizes the PF/VF coalescers from them (`piw_pkg.v`, `N_MSIX_PF0_INTR` / `N_MSIX_PF0_VF_INTR` / `N_PF_INTR_VEC` / `N_VF_INTR_VEC`; `msix_gw_handler.v`, `msix_index_tnx_ok`). The "2048" above is only the 11-bit index range; the configured capacity is 256, and `VECTOR_MASK` (reset 0x700) can restrict it further.
+- **Location:** table and PBA are both in BAR4 for PF0 and VF. Table offset 0; the PBA offset *field* is `0x200`, which is byte offset `0x1000` (directly after the 4 KiB table). The "PBA offset 512" below is that field value, not bytes.
+- **Caveat:** these are reset values. The size fields are DBI-writable, so RTL alone does not show whether FW reprograms them.
+
+## A1 comparison (Neo, 2026-12-21; ip.pcie.rtl@bd21ceea, ip.pcie.csr@d4a0746d, A1 mirror 2026-12-16)
+- **Same as A2, with weaker evidence on the controller side.** The CSR RAL models reset the Table Size field to `0x0FF` (256 entries) for PF0 and the VF, with table in BAR4 offset 0 and PBA in BAR4 offset field `0x200` (`ral_block_PF0_MSIX_CAP.sv` / `ral_block_VF1_PF0_MSIX_CAP.sv`, `PCI_MSIX_TABLE_SIZE`, `PCI_MSIX_BIR`, `PCI_MSIX_PBA_OFFSET`).
+- **Not verified in A1 RTL:** the A1 mirror does not expose the DWC configuration constant that sets the size, so the capability values rest on the RAL models only.
+- **GW is RTL-verified:** PIW is configured for 256 vectors for PF0 and 256 per VF, and `VECTOR_MASK` resets to 0x700 (`piw_pkg.v`, `N_MSIX_PF0_INTR` / `N_MSIX_PF0_VF_INTR`; `csr_piw_mng_cfg_fields.v`, `msix_gw_vector_mask_val`).
+
 ## Sources
 - Doc: MSI-X gateway uarch, Atlantic2 Arch v1.3, A2 overview, PCIe EP Spec Rev 2.0.0.
 - RTL via Neo (PF/VF, eFuse, ISO).
