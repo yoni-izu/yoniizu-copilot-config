@@ -26,6 +26,8 @@ fast and does not require re-reading the (very large) source documents.
 
 <!-- Newest at top. Keep Tags lowercase and comma-separated for easy text search. -->
 
+**Current A1/A2 PCIe telemetry assessment (2026-12-22):** A1 SU status is present but binary; width is not a separate middleware attribute; standard counters are selected per-link/per-port and not per-lane. Selected lower-level per-lane diagnostic counters exist, and A2 has raw eFEC lane counters and PHY CSRs, but these are not supported PLDM reporting. See the [full assessment](pcie-pldm-telemetry-gaps-current-main.md).
+
 Release 0.5.231 diagnostic caveats (2026-11-04): the
 [LinkStatus implementation entry](su-pcie-linkstatus-attribute-impl.md) also covers
 the OEM EP unsupported stub, raw PLDM booleans, the EP1 successful-zero fallback,
@@ -44,6 +46,7 @@ pinned external 0.5.17 artifact.
 
 | Topic | File | Tags | Status | Recorded |
 |-------|------|------|--------|----------|
+| Current A1/A2 PCIe PLDM exposure: SU status exists in A1 but SU width is not separate; standard counters are per-link/per-port; selected raw per-lane diagnostics and A2 eFEC/PHY CSRs exist without a supported PLDM mapping; A1 EQ command has no backend | [pcie-pldm-telemetry-gaps-current-main.md](pcie-pldm-telemetry-gaps-current-main.md) | pcie, scale-up, pldm, telemetry, link width, ltssm, per-lane counters, equalization, ctle, ffe, a1, a2 | A1 FW/Neo and A2 spec/config/Neo verified; deployed images not verified | 2026-12-22 |
 | AER correctable/non-fatal/fatal counters: required by Chip Mgmt §16.10/16.11. A1 EP has no message-independent severity indication and FW can't clear host-owned AER, so the requirement can't be met. SE: FW owns AER (can clear) and has RADM_*_ERR / CFG_AER_RC_ERR_INT, but only best-effort (lossy) counting is shown; exact counting not established. Corrects pcie-aer-fw-counters. | [aer-severity-counters-hw-gap.md](aer-severity-counters-hw-gap.md) | aer, error counters, sei cause, ras des, sticky, host ownership, pcie ep, scale-up, a1, hw gap | Verified (wrapper); controller pulse/level unverified | 2026-11-22 |
 | A1 PCIe ECC: checked mng board configurations do not wire PCIe ECC producers into the shared SRAM-ECC handler; source coverage and multi-error capture caveats | [PCIe ECC integration](../../pcie-ep-ip/knowledge/a1-ecc-routing-and-fw-integration.md) | a1, pcie, ecc, serr, derr, error handler, ras | Neo and workspace source; deployed image unverified | 2026-11-15 |
 | A2 SE idle-status and early-reset-notify signals do not prove transaction/response drain; reset owners need a cross-IP quiesce/isolation contract | [a2-se-reset-quiescence.md](a2-se-reset-quiescence.md) | a2, scale-up, c2c, reset, quiescence, isolation, c2c_idle_status, early reset notify | Partial — Neo A2 RTL trace; full integration/reset-owner contract unverified | 2026-11-13 |
