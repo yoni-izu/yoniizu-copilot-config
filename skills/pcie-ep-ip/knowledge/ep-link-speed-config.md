@@ -81,6 +81,23 @@ link-speed = "gen5";
 Both EP instances must be set — `ep_ctl0` (D0) and `ep_ctl1` (D1). A2 untouched
 (A2 targets Gen7). **Revert to Gen6 once a PHY FW drop stabilizes Gen6.**
 
+### Re-check 2026-12-22: the cap is still in place, and it now covers Max Link Speed
+
+- A1 `ep_ctl0` and `ep_ctl1` carry `link-speed = "gen5";` **and**
+  `max-link-speed = "gen5";` on `main` (`aeb90a3315`), `a1_power_on_branch` and
+  `0.9.2_FW_freeze`. So the A1 EP currently advertises and trains to at most
+  Gen5 (32 GT/s); the hardware capability stays Gen6 (64 GT/s).
+- `max-link-speed` is a second binding property (IPPCIESW-695, main commit
+  `812049da19`, 2026-10-19): it lowers `LINK_CAPABILITIES.MAX_LINK_SPEED`
+  through `DBI_RO_WR_EN`, default `hw-default`. The DTS comment gives the
+  reason: on an EP the target speed alone does not limit the link (see
+  [link-cap-vs-target-speed-width.md](link-cap-vs-target-speed-width.md)).
+- Both enums in the binding (`ip.pcie.sw.fw.ep` main, last change `53d331c7ab`)
+  still end at `gen6`. The A2 `snps,ep-ctl` nodes in `a2_hsi.dtsi` set neither
+  property, so A2 FW does not express a Gen7 target yet.
+- `A1_production_release_1.0.2` has no `link-speed` line in the EP nodes
+  (older tree, not checked further).
+
 ### How to verify a `link-speed` change without silicon
 
 Build any app that instantiates the node and grep the generated devicetree —

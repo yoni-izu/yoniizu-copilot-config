@@ -299,3 +299,16 @@ de-asserted.
   all-NULL `iip_core_spi_bindings`), `ip/pcie/ep/include/el_piw_spi_bits.h` L116-123,
   `proj_infra/soc/dts/a1/a1_hsi.dtsi` L876/L1196-1226/L1277,
   `proj_infra/soc/dts/a1/a1_piw_irq_trees_enable_all.dtsi` (included by 10 board overlays).
+
+## Correction 2026-12-22 (FW main)
+
+The FW statements above are stale on current main:
+
+- FW now writes `LINK_DN_CTRL` at link-up (`dwc_ep_ctl_linkup_impl`, `dwc_ep_ctl.c` l.1994-2012).
+  It clears both delay bits and sets them only from DT props (l.3200-3201). No DTS sets the
+  props, so both delay bits are 0 after link-up and the LTSSM enable is not cleared on a hot
+  reset or link-down.
+- `CONFIG_EL_IRQ_MON` is set only on `el_host_*` boards, and no DTS names `intr_pcie_spi`. On ARM
+  A1 ASIC mng nothing delivers `dwc_ep_ctl_handle_spi_intr`. The IPPCIESW-678 race is moot there,
+  also because a hot reset reboots the PSoC and FLA.RT restarts the EP.
+- Full picture: `a1-reset-handling-mng-and-boot-stages.md`.

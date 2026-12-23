@@ -46,3 +46,11 @@ after a timeout, so it doesn't fault on the reset-held PIW.
   jtag `read_fla_rt_progress_bits.cmm` (proj_infra).
 - Reset-domain rule this depends on: PIW is in the POR|WARM reset domain (held in
   reset while PERSTn asserted); HOT reset leaves PHY/PIW resident (no restage).
+
+## Update 2026-12-22
+
+- The PIW staging SRAM survives a warm reset. The re-stage FLA.RT does on WARM is unnecessary;
+  FW has an action item to optimize it (owner statement).
+- "PIW held in reset while PERSTn asserted" is the FW comment's claim. RTL (via Neo) shows this
+  depends on reset-manager programming, not on the pad level alone.
+- Full reset picture: `a1-reset-handling-mng-and-boot-stages.md`.
