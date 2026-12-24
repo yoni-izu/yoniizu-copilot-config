@@ -91,3 +91,9 @@ worker/expert dataflow, INC collective acceleration, and dynamic multicast.
   routing model, address space, HW assumptions).
 - Cross-ref: a2-noc.md (INC/GPU address spaces), a2-scaleup-c2c.md (dual-mode PCIe controller),
   a2-architect-initiatives.md (SE/C2C initiatives).
+
+### External port topology revalidation (2026-12-23)
+
+- The Git-maintained A2 write-up `writeups/a2-scale-up-domain-enhancements/a2-scale-up-domain-enhancements.md` at `project.atlantic2.hwarch.specs` commit `2711de94c74c84ebe13d7c52e2ff8257463b2a97`, §§4.1–4.3, confirms four independent same-die-index full meshes within each sled, plus one dedicated inter-sled switch port per die and platform-defined rails. In the example, each rail joins matching chip/die coordinates across sleds.
+- It specifies TP16 intra-sled as 15 x2 links per die and inter-sled as x2; TP8 inter-sled as "2x2". TP8 intra-sled wording conflicts: overview/mesh summary says "2x2" while the port-utilization bullet says seven x4 links per die. Exact port numbering and resolution of that discrepancy are not provided.
+- Cross-check: `specs/pcie-c2c-Rev2.2.0/pcie-c2c.md` at the same commit says inter-sled supports only PCIe-Compliant mode and intra-sled can use Optimized P2P or Compliant switched mode (§§6, 7.2.2). The directory says Rev2.2.0 but the document cover says Revision 2.1.1; this mismatch is unresolved.
