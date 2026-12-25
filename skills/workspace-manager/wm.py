@@ -63,7 +63,19 @@ PURPOSE_USES = {
     "read-only": set(),
 }
 
-TODAY = date.today().isoformat()
+
+def today_iso() -> str:
+    """Today's date, read at call time: the portal keeps this module loaded for days."""
+    return date.today().isoformat()
+
+
+def __getattr__(name: str) -> str:
+    """Keep ``module.TODAY`` for importers, always current."""
+    live = {"TODAY": today_iso}.get(name)
+    if live is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return live()
+
 _STORE_LOCK = threading.RLock()
 _LOCK_STATE = threading.local()
 
@@ -927,7 +939,7 @@ def occupy_task(slot: str, task_id: str, detail: str | None = None,
         "type": "task",
         "task_id": task_id,
         "detail": normalize_or_keep(detail, root),
-        "since": since or prev_since or TODAY,
+        "since": since or prev_since or today_iso(),
         "notes": [],
     }
     _set_holder(own, root, holder)
@@ -964,7 +976,7 @@ def occupy_adhoc(slot: str, label: str, tag: str = "other",
         "type": "adhoc",
         "label": label.strip(),
         "tag": tag,
-        "since": since or TODAY,
+        "since": since or today_iso(),
         "notes": [],
     }
     _set_holder(own, root, holder)

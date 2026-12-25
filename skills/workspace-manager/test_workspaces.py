@@ -1227,14 +1227,60 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(self.execute("mirror", mirror=None)["ok"])
         self.assertEqual(self.execute("status")["status"]["mirror"]["source_id"], source_id)
 
-    def test_missing_or_extra_repositories_prevent_partial_sync(self):
+    def extra_repo(self):
         extra = self.root / "extra"
         extra.mkdir()
         self.init_repo(extra, self.home / "extra-origin.git")
+        return extra
+
+    def test_clean_pushed_leftover_repository_does_not_block_sync(self):
+        extra = self.extra_repo()
         result = self.execute("sync")
-        self.assertFalse(result["ok"])
-        self.assertIn("not declared", result["error"])
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["status"]["clean"])
+        self.assertEqual(result["status"]["leftovers"], [str(extra.resolve())])
+        self.assertTrue(any("no longer in the manifest" in w for w in result["status"]["warnings"]))
+        self.assertTrue((extra / "file").exists())
+
+    def test_undeclared_repository_with_local_work_prevents_sync(self):
+        extra = self.extra_repo()
+        def dirty(): (extra / "new").write_text("x")
+        def stash():
+            self.git(extra, "stash", "push", "--include-untracked")
+        def commit():
+            self.git(extra, "stash", "pop")
+            self.git(extra, "add", ".")
+            self.git(extra, "commit", "-m", "local")
+        def other_branch():
+            self.git(extra, "branch", "keep")
+            self.git(extra, "reset", "--hard", "origin/main")
+        for change, why in ((dirty, "untracked"), (stash, "stashed"), (commit, "local-only"),
+                            (other_branch, "local-only")):
+            change()
+            result = self.execute("sync")
+            self.assertFalse(result["ok"], why)
+            self.assertIn("not declared", result["error"])
+            self.assertIn(why, result["error"])
         self.assertFalse((self.home / "octl-calls").exists())
+
+    def test_sync_follows_a_manifest_that_drops_a_repository(self):
+        self.extra_repo()
+        manifest = self.manifests / "test.xml"
+        dropped = manifest.read_text()
+        manifest.write_text(dropped.replace("</manifest>", '<project name="extra" path="extra"/>\n</manifest>'))
+        self.git(self.manifests, "commit", "-am", "declare extra")
+        self.git(self.manifests, "push", "origin", "main")
+        clone = self.home / "clone"
+        self.git(self.home, "clone", "-q", "-b", "main", str(self.home / "manifest-origin.git"), str(clone))
+        self.git(clone, "config", "user.email", "tests@example.invalid")
+        self.git(clone, "config", "user.name", "Workspace tests")
+        (clone / "test.xml").write_text(dropped)
+        self.git(clone, "commit", "-am", "drop extra")
+        self.git(clone, "push", "origin", "HEAD:main")
+        (self.bin / "octl").write_text("#!/bin/sh\ngit -C .repo/manifests pull -q --ff-only\n")
+        result = self.execute("sync", disposable=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([Path(p).name for p in result["status"]["leftovers"]], ["extra"])
 
     def test_missing_manifest_repo_prevents_partial_sync(self):
         manifest = self.manifests / "test.xml"

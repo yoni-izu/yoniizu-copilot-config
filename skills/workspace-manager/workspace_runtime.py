@@ -472,8 +472,37 @@ def repo_single(path, spec, action="status"):
     return json.loads(lines[0][len("WS_RESULT:"):])
 
 
+def leftover_risk(repo):
+    """Why an undeclared checkout may hold local work; '' when it is a disposable leftover.
+
+    A manifest that drops a repository leaves its checkout behind (octl does not
+    remove it). Such a leftover is harmless when every commit is on its remote
+    and nothing is modified, untracked or stashed.
+    """
+    def git(*args):
+        result = subprocess.run(["git", "-C", str(repo), *args], text=True,
+                                capture_output=True, timeout=60)
+        if result.returncode:
+            raise RuntimeError((result.stderr or result.stdout).strip() or "git failed")
+        return result.stdout.strip()
+    try:
+        if git("status", "--porcelain", "--untracked-files=all"):
+            return "uncommitted or untracked changes"
+        if git("stash", "list"):
+            return "stashed changes"
+        if len([line for line in git("worktree", "list", "--porcelain").splitlines()
+                if line.startswith("worktree ")]) != 1:
+            return "linked worktrees"
+        if git("rev-list", "--max-count=1", "HEAD", "--branches", "--not", "--remotes"):
+            return "local-only commits"
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return f"cannot be verified: {exc}"
+    return ""
+
+
 def inspect(path, revision, step=None, label=None):
     rows = []
+    leftovers = []
     for root in roots(path):
         repos = manifest_repos(root, revision)
         ignored = {".repo", ".west", ".cache", ".venv", "node_modules", "build", "build_artifacts"}
@@ -487,14 +516,18 @@ def inspect(path, revision, step=None, label=None):
             if ".git" in dirs or ".git" in files:
                 found = str(Path(directory).resolve())
                 if found not in repos:
-                    raise ValueError(f"repository is not declared in the selected manifest: {found}")
+                    risk = leftover_risk(found)
+                    if risk:
+                        raise ValueError("repository is not declared in the selected manifest: "
+                                         f"{found} ({risk})")
+                    leftovers.append(found)
                 dirs[:] = []
         rows.extend(repo_batch(root, repos, "status", step, label))
         manifests = root / ".repo/manifests"
         if str(manifests.resolve()) not in repos:
             rows.append(repo_single(manifests, {"revision": "main"}))
     return {"exists": True, "checked": now(), "repos": rows,
-            "deployed_manifest": deployed_manifest(path),
+            "deployed_manifest": deployed_manifest(path), "leftovers": leftovers,
             "clean": all(r["clean"] for r in rows),
             "safe": all(r["safe"] for r in rows),
             "reasons": [f"{r['path']}: {why}" for r in rows for why in r["reasons"]]}
@@ -778,6 +811,13 @@ def execute(request):
                                     raise ValueError("deployed project or manifest revision changed during sync")
                                 if reference and manifest_repos(root, revision) != repos:
                                     raise ValueError("manifest changed during sync; review the workspace before retrying")
+                                if not forced and not reference:
+                                    # The sync may bring a manifest that adds or drops repositories.
+                                    synced = manifest_repos(root, revision)
+                                    for repo, spec in synced.items():
+                                        if "target" in repos.get(repo, {}):
+                                            spec["target"] = repos[repo]["target"]
+                                    repos = synced
                             after_rows = repo_batch(root, repos, "update", "update",
                                                     "Checking out target branches" + where)
                             failures = [f"{r['path']}: {r['error']}" for r in after_rows if r.get("error")]
@@ -800,6 +840,9 @@ def execute(request):
                             atomic(marker, state)
             if stashes:
                 result["stashes"] = stashes
+            if result.get("leftovers"):
+                warnings.append("Left in place, no longer in the manifest (clean, fully pushed): "
+                                + ", ".join(result["leftovers"]))
             if warnings:
                 result["warnings"] = warnings
             result.update(id=wid, path=str(path), mirror=state.get("mirror"))

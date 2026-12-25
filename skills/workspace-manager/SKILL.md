@@ -62,6 +62,10 @@ to the same physical checkout on several hosts.
   revisions and scan failures fail closed. Per-project pinned revisions count;
   the manifests checkout is checked separately. The configured roster revision
   must agree with the selected manifest's default revision.
+  A repository folder the manifest no longer declares (left behind when a
+  repository is removed from it) does not block when it is clean and all its
+  commits are on a remote: it is listed in `leftovers` with a warning and never
+  deleted. One with changes, stashes or unpushed commits still fails closed.
 - **Occupy** requires a fresh clean check and no mirror relationship. An
   existing holder cannot be displaced with `--force`; free first. A task cannot
   move to another slot until its previous slot has been freed successfully.
