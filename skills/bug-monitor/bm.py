@@ -103,8 +103,24 @@ def _ping_author(config: dict) -> str:
     return str(config.get("ping_author") or "configured author")
 
 
-TODAY = date.today().isoformat()
-NOW = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+def today_iso() -> str:
+    """Today's date, read at call time: the portal keeps this module loaded for days."""
+    return date.today().isoformat()
+
+
+def now_stamp() -> str:
+    """Date and time prefix of notes (``YYYY-MM-DD HH:MM``), read at call time."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def __getattr__(name: str) -> str:
+    """Keep ``module.TODAY``/``NOW`` for importers, always current."""
+    live = {"TODAY": today_iso, "NOW": now_stamp}.get(name)
+    if live is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return live()
+
 
 
 # ----------------------------------------------------------------------------
@@ -165,7 +181,7 @@ def find_family(d: dict, ident: str) -> dict | None:
 
 
 def append_note(obj: dict, msg: str) -> None:
-    obj.setdefault("notes", []).append(f"{NOW}: {msg}")
+    obj.setdefault("notes", []).append(f"{now_stamp()}: {msg}")
 
 
 # ----------------------------------------------------------------------------
@@ -324,7 +340,7 @@ def _apply_activity(b: dict, act: dict) -> None:
         # Pre-auto counts were hand-tallied proxies for these same comments.
         # Leave an audit line so the number is never silently rewritten.
         b.setdefault("changes", []).append({
-            "at": TODAY,
+            "at": today_iso(),
             "diff": [f"oded_pings {legacy} -> {jira_pings} (auto-derived from Jira)"],
         })
     b["jira_pings"] = jira_pings
@@ -460,7 +476,7 @@ def _new_bug_record(flat: dict, bootstrap: bool = False) -> dict:
     # would flag every historical bug as new. Use the Jira creation date instead.
     return {
         **flat,
-        "first_seen": (flat.get("created") or TODAY) if bootstrap else TODAY,
+        "first_seen": (flat.get("created") or today_iso()) if bootstrap else today_iso(),
         "watch": "active",
         # How many times the configured ping author chased this bug, derived
         # from Jira comments on every scan.
@@ -512,7 +528,7 @@ def do_scan(d: dict, activity: str = "auto", extra_jql: str | None = None,
         was_open = cur.get("status_category") != "done"
         cur.update(flat)
         if diffs:
-            cur["changes"].append({"at": TODAY, "diff": diffs})
+            cur["changes"].append({"at": today_iso(), "diff": diffs})
             cur["changes"] = cur["changes"][-40:]
             report["changed"].append({"key": flat["key"], "diff": diffs})
         if was_open and flat["status_category"] == "done":
@@ -545,7 +561,7 @@ def do_scan(d: dict, activity: str = "auto", extra_jql: str | None = None,
                     _apply_activity(find_bug(d, key), act)
                     report["activity_fetched"] += 1
 
-    d["last_scan"] = NOW
+    d["last_scan"] = now_stamp()
     return report
 
 
@@ -779,7 +795,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         return 0
 
     print(f"[bm] scanned {rep['fetched']} bugs "
-          f"({rep['activity_fetched']} activity fetches) at {NOW}")
+          f"({rep['activity_fetched']} activity fetches) at {now_stamp()}")
     if rep.get("bootstrap"):
         print(f"[bm] bootstrap: seeded {len(rep['new'])} bugs, first_seen backfilled "
               f"from Jira creation dates. Subsequent scans report real deltas.")
@@ -965,7 +981,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
         tri["state"] = "triaged"
         changed.append("state=triaged")
     if tri.get("state") in ("triaged", "deferred"):
-        tri["triaged_on"] = TODAY
+        tri["triaged_on"] = today_iso()
     if args.note:
         append_note(b, args.note)
     if changed:
@@ -1011,14 +1027,14 @@ def cmd_ping(args: argparse.Namespace) -> int:
     if args.set is not None:
         b["manual_pings"] = 0
         b["oded_pings"] = max(0, args.set)
-        b["last_ping"] = args.on or (TODAY if args.set else None)
+        b["last_ping"] = args.on or (today_iso() if args.set else None)
         msg = f"author pings set to {b['oded_pings']} (until next scan)"
     else:
         # Scans recompute oded_pings from Jira, so an out-of-band chase has to
         # live in manual_pings or it would vanish on the next refresh.
         b["manual_pings"] = (b.get("manual_pings") or 0) + args.n
         b["oded_pings"] = (b.get("oded_pings") or 0) + args.n
-        b["manual_last_ping"] = args.on or TODAY
+        b["manual_last_ping"] = args.on or today_iso()
         b["last_ping"] = b["manual_last_ping"]
         msg = f"pinged by {author}" + (f" x{args.n}" if args.n > 1 else "")
         msg += f" (total {b['oded_pings']})"
@@ -1052,7 +1068,7 @@ def cmd_family(args: argparse.Namespace) -> int:
         d['next_family_id'] += 1
         fam = {"id": fid, "title": " ".join(args.title), "status": "open",
                "primary": args.primary, "members": list(args.members or []),
-               "root_cause": args.root_cause, "created": TODAY, "notes": []}
+               "root_cause": args.root_cause, "created": today_iso(), "notes": []}
         if args.primary and args.primary not in fam["members"]:
             fam["members"].insert(0, args.primary)
         d["families"].append(fam)
@@ -1094,7 +1110,7 @@ def cmd_family(args: argparse.Namespace) -> int:
             fam["title"] = " ".join(args.title)
     elif act == "close":
         fam["status"] = "closed"
-        fam.setdefault("notes", []).append(f"{NOW}: closed" +
+        fam.setdefault("notes", []).append(f"{now_stamp()}: closed" +
                                            (f" — {args.reason}" if args.reason else ""))
     elif act == "show":
         print(f"{fam['id']} · {fam['title']}  [{fam.get('status')}]")
@@ -1237,7 +1253,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     closed_recent = [b for b in rows if not b["open"]
                      and (_days_since(b.get("resolved")) or 999) <= args.window]
 
-    out = [f"## HSI Bug Status — {TODAY}", "",
+    out = [f"## HSI Bug Status — {today_iso()}", "",
            f"- **Open:** {len(openb)}  ·  **New (≤{cfg['new_days']}d):** {len(new)}"
            f"  ·  **Untriaged:** {len(untri)}  ·  **Stalled/dormant:** {len(stuck)}"
            f"  ·  **Closed (≤{args.window}d):** {len(closed_recent)}", ""]
@@ -1367,18 +1383,17 @@ def _apply_bug_edit(key: str, payload: dict) -> tuple[bool, str]:
             return False, "invalid triage state"
         tri["state"] = payload["triage_state"]
         if tri["state"] in ("triaged", "deferred"):
-            tri["triaged_on"] = TODAY
+            tri["triaged_on"] = today_iso()
         changed.append(f"state={tri['state']}")
-    if "verdict" in payload and payload["verdict"] != "":
-        if payload["verdict"] not in TRIAGE_VERDICTS:
-            return False, "invalid verdict"
-        tri["verdict"] = payload["verdict"]
-        changed.append(f"verdict={tri['verdict']}")
-    if "severity" in payload and payload["severity"] != "":
-        if payload["severity"] not in SEVERITIES:
-            return False, "invalid severity"
-        tri["severity_call"] = payload["severity"]
-        changed.append(f"severity={tri['severity_call']}")
+    # Blank clears a call that was made before; it is no change where there was none.
+    for fld, stored, allowed in (("verdict", "verdict", TRIAGE_VERDICTS),
+                                 ("severity", "severity_call", SEVERITIES)):
+        if fld not in payload or (payload[fld] or None) == (tri.get(stored) or None):
+            continue
+        if payload[fld] and payload[fld] not in allowed:
+            return False, f"invalid {fld}"
+        tri[stored] = payload[fld] or None
+        changed.append(f"{fld}={tri[stored] or '—'}")
     if "family" in payload:
         fid = payload["family"] or None
         if fid and not any(f["id"] == fid for f in d["families"]):
@@ -1420,18 +1435,19 @@ def _apply_bug_edit(key: str, payload: dict) -> tuple[bool, str]:
     if payload.get("ping"):
         b["manual_pings"] = (b.get("manual_pings") or 0) + 1
         b["oded_pings"] = (b.get("oded_pings") or 0) + 1
-        b["manual_last_ping"] = TODAY
-        b["last_ping"] = TODAY
+        b["manual_last_ping"] = today_iso()
+        b["last_ping"] = today_iso()
         changed.append(f"pinged by {_ping_author(d.get('config', {}))} (total {b['oded_pings']})")
     elif "oded_pings" in payload and payload["oded_pings"] != "":
         try:
             n = max(0, int(payload["oded_pings"]))
         except (TypeError, ValueError):
             return False, "invalid ping count"
-        b["manual_pings"] = 0
-        b["oded_pings"] = n
-        b["last_ping"] = TODAY if n else None
-        changed.append(f"oded_pings={n} (until next scan)")
+        if n != (b.get("oded_pings") or 0):      # an unchanged count is not an override
+            b["manual_pings"] = 0
+            b["oded_pings"] = n
+            b["last_ping"] = today_iso() if n else None
+            changed.append(f"oded_pings={n} (until next scan)")
     if payload.get("note"):
         append_note(b, payload["note"].strip())
         changed.append("note")
