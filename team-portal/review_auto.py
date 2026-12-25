@@ -316,6 +316,62 @@ def ignored(feature: dict, cfg: dict, now: float | None = None) -> tuple[str, st
     return "", ""
 
 
+def order(features: list[dict], tasks: dict[str, dict | None]) -> list[dict]:
+    """The features in the order a scan should offer them its few review slots.
+
+    Reviews with waiting feedback come first, then features never reviewed, then
+    re-reviews. Within each group the repos take turns, the one whose automatic
+    review started longest ago first, so no repo can use up every run.
+    ``tasks`` maps a feature key to the review tracking it (or None).
+    """
+    last: dict[str, str] = {}
+    for feature in features:
+        repo, task = feature["prs"][0]["repo"], tasks.get(feature["key"]) or {}
+        log = (task.get("auto_review") or {}).get("log") or [""]
+        last[repo] = max(last.get(repo, ""), str(log[-1]))
+
+    def group(feature: dict) -> int:
+        task = tasks.get(feature["key"]) or {}
+        if task.get("review_drafts"):
+            return 0 if any(item.get("state") == "pending"
+                            for item in task.get("review_feedback") or []) else 2
+        return 1
+
+    turn: dict[tuple[int, str], int] = {}
+    ranked = []
+    for index, feature in enumerate(features):
+        repo, rank = feature["prs"][0]["repo"], group(feature)
+        nth = turn[rank, repo] = turn.get((rank, repo), -1) + 1
+        ranked.append((rank, nth, last[repo], index, feature))
+    return [row[-1] for row in sorted(ranked, key=lambda row: row[:-1])]
+
+
+OUTAGE_AFTER = 2
+
+
+def outage(tasks: list[dict]) -> dict | None:
+    """Automatic reviews that keep failing before they start, or None.
+
+    Counts the failures to prepare a workspace since the last review that ran:
+    ``{"failures", "since", "cause"}`` from OUTAGE_AFTER in a row.
+    """
+    ran, failed = "", []
+    for task in tasks:
+        auto = task.get("auto_review") or {}
+        if auto.get("environment"):
+            if task.get("status") not in ("done", "cancelled"):
+                failed.append(auto)
+        elif auto.get("state") in ("done", "failed"):
+            ran = max(ran, str(auto.get("at") or ""))
+    failed = sorted((a for a in failed if str(a.get("at") or "") > ran),
+                    key=lambda a: str(a.get("at") or ""))
+    count = sum(int(a["environment"]) for a in failed)
+    if count < OUTAGE_AFTER:
+        return None
+    return {"failures": count, "since": failed[0].get("at") or "",
+            "cause": failed[-1].get("detail") or ""}
+
+
 REREVIEW_SETTINGS = {"others": ("auto_rereview_others", "reviews or comments by others"),
                      "author": ("auto_rereview_author", "author comments")}
 

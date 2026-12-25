@@ -220,6 +220,13 @@ class StartTests(Base):
         self.holders.clear()
         with self.assertRaises(portal.WorkspaceBusy):
             portal.start_auto_review(tid, exclude={"review_01", "review_02"})
+        queued = {f"T-90{n}": {"ws_slot": f"review_0{n}"} for n in (1, 2)}
+        need = {"project": "iridium", "revision": "main"}
+        with patch.object(portal, "_live_auto_reviews", return_value=queued):
+            with self.assertRaises(portal.WorkspaceBusy):          # a scan waits for them
+                portal.pick_review_workspace(tid, need, set())
+            queued["T-903"] = {"ws_slot": "review_01"}             # by hand: the shorter queue
+            self.assertEqual(portal.pick_review_workspace(tid, need)[0]["slot"], "review_02")
         self.manifest["review_01"] = {"project": "atlantic", "revision": "main", "roots": []}
         self.manifest["review_02"] = {"project": "iridium", "revision": "release", "roots": []}
         other = self.add_review(URL2)
@@ -327,6 +334,20 @@ class RunTests(Base):
 
     def steps(self):
         return [call[0] for call in self.ws_calls]
+
+    def test_a_failed_sync_uses_no_attempt_and_two_in_a_row_alert_once(self):
+        self.ws_fail["sync"] = {"status": "error", "message": "not declared in the manifest"}
+        with patch.object(portal.EVENTS, "publish") as publish:
+            for count in (1, 2, 3):
+                self.run_review()
+                auto = self.task(self.tid)["auto_review"]
+                self.assertEqual((auto["state"], auto["attempts"], auto["environment"], auto["log"]),
+                                 ("failed", 0, count, []))
+        titles = [call.args[1] for call in publish.call_args_list]
+        self.assertEqual(titles.count("Automatic reviews are down"), 1)
+        self.ws_fail.clear()
+        self.run_review()
+        self.assertNotIn("environment", self.task(self.tid)["auto_review"])
 
     def test_the_workspace_is_synced_occupied_pinned_reviewed_and_freed(self):
         job = self.run_review()
@@ -1055,6 +1076,39 @@ class ScanTests(Base):
         self.assertEqual([action for _, action in self.rows(job)], ["queued", "later"])
         self.assertIn("already in flight", job["repos"][-1]["detail"])
         self.assertEqual(len([j for j in self.queued if j["kind"] == "auto-review"]), 2)
+
+    def test_repos_take_turns_and_never_reviewed_features_go_first(self):
+        d3, d4 = (f"https://github.com/{ORG}/ip.d2d.sw.fw/pull/{n}" for n in (3, 4))
+        se = f"https://github.com/{ORG}/ip.se.sw.fw/pull/8"
+        for url in (d3, d4, se):
+            self.github.setdefault(url, pr(url))
+        reviewed = self.add_review(d3)
+        self.write_review(reviewed, {d3: MOVED})
+        self.features = [self.feature(u) for u in (d3, d4, se)]
+        self.settings(auto_max_per_run=2)
+        job = self.scan()
+        self.assertEqual(self.rows(job), [(f"{ORG}/ip.d2d.sw.fw#4", "queued"),
+                                          (f"{ORG}/ip.se.sw.fw#8", "queued"),
+                                          (f"{ORG}/ip.d2d.sw.fw#3", "later")])
+
+    def test_an_outage_is_reported_and_probed_with_one_review(self):
+        tid = self.add_review(URL, URL2)
+        for _ in range(2):
+            portal.tm.set_auto_review(tid, "running", heads={URL: HEAD, URL2: HEAD2}, started=True)
+            portal.tm.set_auto_review(tid, "failed", "sync of review_01 failed: boom",
+                                      refund="environment")
+        self.assertEqual(self.task(tid)["auto_review"]["attempts"], 0)
+        third = f"https://github.com/{ORG}/ip.d2d.sw.fw/pull/3"
+        self.github.setdefault(third, pr(third))
+        self.features = [self.feature(URL), self.feature(third)]
+        self.settings(auto_max_per_run=2)
+        job = self.scan()
+        self.assertEqual([action for _, action in self.rows(job)], ["queued", "later"])
+        self.assertEqual(job["status"], "error")
+        self.assertIn("Automatic reviews are down: 2 automatic review(s) in a row", job["message"])
+        self.assertIn("boom", job["message"])
+        portal.tm.set_auto_review(tid, "done", "reviewed")
+        self.assertIsNone(portal.review_auto.outage(portal.tm.load()["tasks"]))
 
     def test_the_daily_limit_counts_started_runs_and_zero_disables(self):
         self.settings(auto_max_per_day=0)

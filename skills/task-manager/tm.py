@@ -60,11 +60,27 @@ REVIEW_STATUSES = {
     "approved",
     "merged",
 }
-TODAY = date.today().isoformat()
+
+def today_iso() -> str:
+    """Today's date, read at call time: the portal keeps this module loaded for days."""
+    return date.today().isoformat()
+
+
+def now_stamp() -> str:
+    """Date and time prefix of notes (``YYYY-MM-DD HH:MM``), read at call time."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def __getattr__(name: str) -> str:
+    """Keep ``module.TODAY``/``NOW`` for importers, always current."""
+    live = {"TODAY": today_iso, "NOW": now_stamp}.get(name)
+    if live is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return live()
+
 # Timestamp for note prefixes: date + time (notes are stored as
 # ``YYYY-MM-DD HH:MM: msg``). Date-only fields (created/updated/completed)
 # keep using TODAY.
-NOW = datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
 def load() -> dict:
@@ -203,7 +219,7 @@ def attach_review_draft(ident: str, filename: str, heads, kind: str = "report") 
             draft["findings"] = findings
         else:
             draft.pop("findings", None)
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         result = dict(draft, task_id=task["id"])
     return result
 
@@ -259,7 +275,7 @@ def record_review_post(ident: str, draft_id: str, posts: list[dict]) -> dict:
                      "comments": int(post.get("comments") or 0)}
             draft.setdefault("posts", []).append(entry)
             review["my_review"] = {key: entry[key] for key in ("event", "at", "review_url", "head_sha")}
-            review["submitted_at"] = TODAY
+            review["submitted_at"] = today_iso()
             keep = event == "COMMENT" and review.get("review_status") in (
                 "changes-requested", "approved")
             if not (keep or review.get("review_status") == "merged" or review.get("merged")):
@@ -267,7 +283,7 @@ def record_review_post(ident: str, draft_id: str, posts: list[dict]) -> dict:
             recorded.append(f"{event.lower().replace('_', '-')} on "
                             f"{review.get('repo', '')}#{review.get('pr_number')}")
         consolidated = settle_review_task(task)
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         append_note(task, "review posted: " + ", ".join(recorded) + f" (overall: {consolidated})")
         result = {"task_id": task["id"], "status": task["status"], "overall": consolidated,
                   "posts": draft["posts"]}
@@ -479,7 +495,7 @@ def release_task_slot(t: dict) -> str | None:
 
 
 def append_note(t: dict, msg: str) -> None:
-    t.setdefault("notes", []).append(f"{NOW}: {msg}")
+    t.setdefault("notes", []).append(f"{now_stamp()}: {msg}")
 
 
 def pr_entries(t: dict) -> list[dict]:
@@ -518,7 +534,7 @@ def cancel_if_all_prs_closed(t: dict, source: str) -> bool:
     if pr_entries(t):
         return False
     t["status"] = "cancelled"
-    t["updated"] = TODAY
+    t["updated"] = today_iso()
     release_task_slot(t)
     append_note(t, f"{source}: all PRs closed without merge — cancelled")
     return True
@@ -592,7 +608,7 @@ def settle_review_task(t: dict) -> str:
     consolidated = consolidate_review_status(pr_entries(t))
     t["status"] = REVIEW_CONSOLIDATED_TO_TASK[consolidated]
     if t["status"] == "done":
-        t["completed"] = TODAY
+        t["completed"] = today_iso()
     if t["status"] in ("done", "blocked", "todo"):
         release_task_slot(t)
     return consolidated
@@ -718,7 +734,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     # Workspace auto-assignment (delegated to workspace-manager)
     ws_name = args.workspace or (None if args.no_workspace else detect_workspace(args.cwd))
     status = "todo"
-    notes = [f"{NOW}: initial submission"]
+    notes = [f"{now_stamp()}: initial submission"]
     assigned_ws = None
     skip_reason = None
 
@@ -753,8 +769,8 @@ def cmd_add(args: argparse.Namespace) -> int:
             "cost_hours": cost,
             "context": args.context or "",
             "jira": args.jira,
-            "created": TODAY,
-            "updated": TODAY,
+            "created": today_iso(),
+            "updated": today_iso(),
             "completed": None,
             "notes": notes,
         }
@@ -794,7 +810,7 @@ def cmd_add_review(args: argparse.Namespace) -> int:
     if not args.urls:
         print("[tm] add-review needs at least one PR URL", file=sys.stderr)
         return 2
-    today = TODAY
+    today = today_iso()
 
     reviews = []
     titles = []
@@ -879,7 +895,7 @@ def cmd_add_review(args: argparse.Namespace) -> int:
             "created": today,
             "updated": today,
             "completed": None,
-            "notes": [f"{NOW}: initial submission" +
+            "notes": [f"{now_stamp()}: initial submission" +
                       (f" ({len(reviews)} PRs)" if len(reviews) > 1 else "")],
             "reviews": reviews,
         }
@@ -944,7 +960,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             t["status"][:11],
             (t.get("complexity") or "")[:6],
             f"{t.get('cost_hours', 0)}h",
-            f"{days_since(t.get('created', TODAY))}d",
+            f"{days_since(t.get('created', today_iso()))}d",
             last_worked_label(t),
             tid_slot.get(t["id"], "—"),
         ))
@@ -987,7 +1003,7 @@ def cmd_list_reviews(args: argparse.Namespace) -> int:
         pr_nums = ",".join(f"#{p['pr_number']}" for p in prs)
         rows.append((
             t["id"], pr_nums, repos, authors, consolidate_review_status(prs),
-            str(files), f"+{add}/-{dele}", f"{days_since(t.get('created', TODAY))}d",
+            str(files), f"+{add}/-{dele}", f"{days_since(t.get('created', today_iso()))}d",
             last_worked_label(t),
             feature_blurb(t),
         ))
@@ -1050,11 +1066,11 @@ def _set_status(d: dict, ident: str, new_status: str, note: str | None) -> int:
             for p in prs:
                 if p.get("review_status") != "merged":
                     p["review_status"] = "approved"
-                    p["submitted_at"] = TODAY
+                    p["submitted_at"] = today_iso()
             consolidated = consolidate_review_status(prs)
             derived = REVIEW_CONSOLIDATED_TO_TASK[consolidated]
             t["status"] = derived
-            t["updated"] = TODAY
+            t["updated"] = today_iso()
             if derived in ("blocked", "todo"):
                 release_task_slot(t)
             append_note(t, note or f"review approved; awaiting merge (overall: {consolidated})")
@@ -1062,9 +1078,9 @@ def _set_status(d: dict, ident: str, new_status: str, note: str | None) -> int:
             print(f"{t['id']} {old} → {derived} (review approved; not merged yet)")
             return 0
     t["status"] = new_status
-    t["updated"] = TODAY
+    t["updated"] = today_iso()
     if new_status == "done":
-        t["completed"] = TODAY
+        t["completed"] = today_iso()
         release_task_slot(t)
     elif new_status == "cancelled":
         release_task_slot(t)
@@ -1121,7 +1137,7 @@ def cmd_assign(args: argparse.Namespace) -> int:
         print(f"[tm] displaced {wm.holder_summary(displaced)}")
     if t["status"] == "todo":
         t["status"] = "in-progress"
-    t["updated"] = TODAY
+    t["updated"] = today_iso()
     append_note(t, f"assigned to workspace {root}")
     save(d)
     print(f"{t['id']} → workspace {root} ({t['status']})")
@@ -1147,7 +1163,7 @@ def cmd_release(args: argparse.Namespace) -> int:
     if not prev:
         print(f"{t['id']} holds no workspace")
         return 0
-    t["updated"] = TODAY
+    t["updated"] = today_iso()
     append_note(t, args.note or f"released workspace {prev}")
     save(d)
     print(f"{t['id']} released workspace {prev} ({t['status']})")
@@ -1216,7 +1232,7 @@ def edit_task_fields(d: dict, ident: str, *, title: str | None = None,
         changes.append("description")
     if not changes:
         return False, "no changes"
-    t["updated"] = TODAY
+    t["updated"] = today_iso()
     append_note(t, "edit: " + ", ".join(changes))
     return True, f"{t['id']} updated: " + ", ".join(changes)
 
@@ -1287,7 +1303,7 @@ def cmd_review_update(args: argparse.Namespace) -> int:
                 if args.status == "merged":
                     p["merged"] = True
             if args.status in ("commented", "changes-requested", "approved"):
-                p["submitted_at"] = TODAY
+                p["submitted_at"] = today_iso()
     else:
         # Apply to all entries
         for p in prs:
@@ -1295,11 +1311,11 @@ def cmd_review_update(args: argparse.Namespace) -> int:
             if args.status == "merged":
                 p["merged"] = True
             if args.status in ("commented", "changes-requested", "approved"):
-                p["submitted_at"] = TODAY
+                p["submitted_at"] = today_iso()
 
     # Derive task status from the consolidated review status of ALL PRs
     consolidated = settle_review_task(t)
-    t["updated"] = TODAY
+    t["updated"] = today_iso()
     append_note(t, f"review-update: {args.status}" + (f" on #{args.pr}" if args.pr else " on all PRs")
                 + f" (overall: {consolidated})")
 
@@ -1358,7 +1374,7 @@ def cmd_review_check(args: argparse.Namespace) -> int:
         for p in closed_prs:
             remove_pr_entry(t, p)
         if changed:
-            t["updated"] = TODAY
+            t["updated"] = today_iso()
             # Every PR was closed and removed — nothing left to review.
             if cancel_if_all_prs_closed(t, "review-check"):
                 updates.append(f"{t['id']}: all PRs closed → cancelled")
@@ -1371,7 +1387,7 @@ def cmd_review_check(args: argparse.Namespace) -> int:
             new_status = REVIEW_CONSOLIDATED_TO_TASK[consolidated]
             t["status"] = new_status
             if new_status == "done":
-                t["completed"] = TODAY
+                t["completed"] = today_iso()
                 release_task_slot(t)
                 completed.append(t["id"])
             elif new_status in ("blocked", "todo"):
@@ -1717,7 +1733,7 @@ def portal_review_scan(progress=None, task_ids=None) -> dict:
     for t in d["tasks"]:
         if t["id"] not in touched:
             continue
-        t["updated"] = TODAY
+        t["updated"] = today_iso()
         # Every PR was closed and removed — nothing left to review, so the task
         # is cancelled rather than reset to an empty "todo".
         if cancel_if_all_prs_closed(t, "review-scan"):
@@ -1730,7 +1746,7 @@ def portal_review_scan(progress=None, task_ids=None) -> dict:
         new_status = REVIEW_CONSOLIDATED_TO_TASK[consolidated]
         t["status"] = new_status
         if new_status == "done":
-            t["completed"] = TODAY
+            t["completed"] = today_iso()
             release_task_slot(t)
             completed.append(t["id"])
         elif new_status in ("blocked", "todo"):
@@ -1843,8 +1859,8 @@ def apply_task_edits(edits: list[dict]) -> tuple[bool, str]:
                     if task.get(key) != value:
                         task[key] = value
                 if normalized.get("status") == "done":
-                    task["completed"] = TODAY
-                task["updated"] = TODAY
+                    task["completed"] = today_iso()
+                task["updated"] = today_iso()
                 append_note(task, "dashboard bulk edit: " + "; ".join(changes))
     except ValueError as exc:
         return False, str(exc)
@@ -1991,8 +2007,8 @@ def ensure_feature_review(prs: list[dict], title: str | None = None, jira: str |
                     "cost_hours": cost,
                     "context": entries[0]["pr_url"] if len(entries) == 1 else "multi-PR review",
                     "jira": jira or next(filter(None, map(jira_key_from_title, titles)), None),
-                    "created": TODAY, "updated": TODAY, "completed": None,
-                    "notes": [f"{NOW}: tracked by the automatic HSI review ({len(entries)} PR(s))"],
+                    "created": today_iso(), "updated": today_iso(), "completed": None,
+                    "notes": [f"{now_stamp()}: tracked by the automatic HSI review ({len(entries)} PR(s))"],
                     "reviews": [], "source": source}
             d["tasks"].append(task)
             d["next_id"] += 1
@@ -2013,7 +2029,7 @@ def ensure_feature_review(prs: list[dict], title: str | None = None, jira: str |
                 {k: r.get(k) for k in ("pr_url", "repo", "pr_number", "title", "author", "kind",
                                        "reason")} for r in related]
         if added or related is not None:
-            task["updated"] = TODAY
+            task["updated"] = today_iso()
         tracked = {p.get("pr_url") for p in pr_entries(task)}
         return {"task_id": task["id"], "created": created, "added": added, "closed": False,
                 "prs": [e["pr_url"] for e in entries if e["pr_url"] in tracked]}
@@ -2021,20 +2037,27 @@ def ensure_feature_review(prs: list[dict], title: str | None = None, jira: str |
 
 def set_auto_review(ident: str, state: str, detail: str = "", heads: dict | None = None,
                     run: str | None = None, slot: str | None = None,
-                    started: bool = False) -> dict:
+                    started: bool = False, refund: str = "") -> dict:
     """Record where the automatic review of a review task stands.
 
     ``heads`` (PR URL -> head SHA the pass covers) restarts the attempt count
     when it differs from the recorded one; ``started`` counts an attempt and
-    logs its time (the portal's per-day limit reads the log).
+    logs its time (the portal's per-day limit reads the log). ``refund`` takes
+    that attempt back when the review itself never ran: "busy" (its workspace
+    was taken) or "environment" (the workspace could not be prepared), which
+    also counts in ``environment``, the failures in a row that say so.
     """
     if state not in AUTO_REVIEW_STATES:
         raise ValueError(f"auto-review state must be one of {', '.join(AUTO_REVIEW_STATES)}")
+    if refund not in ("", "busy", "environment"):
+        raise ValueError("refund must be busy or environment")
     with task_store.transaction() as d:
         task = find_task(d, ident)
         if task is None or task.get("category") != "code-review":
             raise LookupError(f"{ident} is not a review task")
         auto = dict(task.get("auto_review") or {})
+        if state == "queued" and auto.get("state") == "done":
+            auto["attempts"] = 0          # the limit is about attempts since the last success
         if heads is not None:
             if heads != auto.get("heads"):
                 auto["attempts"] = 0
@@ -2042,13 +2065,20 @@ def set_auto_review(ident: str, state: str, detail: str = "", heads: dict | None
         if started:
             auto["attempts"] = int(auto.get("attempts") or 0) + 1
             auto["log"] = ((auto.get("log") or []) + [_stamp()])[-AUTO_REVIEW_LOG:]
+        if refund:
+            auto["attempts"] = max(0, int(auto.get("attempts") or 0) - 1)
+            auto["log"] = (auto.get("log") or [])[:-1]
+        if refund == "environment":
+            auto["environment"] = int(auto.get("environment") or 0) + 1
+        elif state == "done" or (state == "failed" and not refund):
+            auto.pop("environment", None)
         if run is not None:
             auto["run"] = run
         if slot is not None:
             auto["slot"] = slot
         auto.update(state=state, detail=(detail or "")[:600], at=_stamp())
         task["auto_review"] = auto
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         return dict(auto)
 
 
@@ -2095,7 +2125,7 @@ def add_auto_review_usage(ident: str, run: str, tokens: dict, model: str = "") -
                              - int((earlier or {}).get("total") or 0)) + entry["total"]
         auto["usage"] = (usage + [entry])[-AUTO_REVIEW_LOG:]
         task["auto_review"] = auto
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         return dict(auto)
 
 
@@ -2128,7 +2158,7 @@ def withdraw_review_draft(ident: str, draft_id: str) -> dict:
                for item in task.get("review_feedback") or []):
             raise ValueError("a report with feedback on it cannot be withdrawn")
         drafts.remove(draft)
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         return dict(draft, task_id=task["id"])
 
 
@@ -2171,7 +2201,7 @@ def add_review_feedback(ident: str, text: str, draft_id: str = "") -> dict:
         extra = len(items) - REVIEW_FEEDBACK_KEEP
         for old in [i for i in items if i.get("state") != "pending"][:max(extra, 0)]:
             items.remove(old)
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         return dict(item)
 
 
@@ -2188,7 +2218,7 @@ def drop_review_feedback(ident: str, feedback_id: str) -> dict:
         if item.get("state") != "pending":
             raise ValueError("this feedback was already applied")
         items.remove(item)
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         return dict(item)
 
 
@@ -2212,7 +2242,7 @@ def settle_review_feedback(ident: str, feedback_ids: list[str], draft_id: str,
             append_note(task, f"review feedback applied ({len(settled)}): revised report registered"
                         + ("; taught the reviewer: " + "; ".join(taught) if taught
                            else "; no reusable lesson recorded"))
-            task["updated"] = TODAY
+            task["updated"] = today_iso()
         return [dict(item) for item in settled]
 
 
@@ -2251,7 +2281,7 @@ def set_review_instructions(ident: str, text: str) -> str:
             task["review_instructions"] = {"text": text, "at": _stamp()}
         else:
             task.pop("review_instructions", None)
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         return text
 
 
@@ -2275,7 +2305,7 @@ def settle_review_instructions(ident: str, draft_id: str, text: str) -> dict:
                 task.pop("review_instructions", None)
             append_note(task, "review pass followed your instructions: "
                         + " ".join(text.split())[:200])
-            task["updated"] = TODAY
+            task["updated"] = today_iso()
         return dict(draft)
 
 
@@ -2391,7 +2421,7 @@ def set_review_handled(ident: str, handled: bool) -> dict:
         else:
             task["handled_mark"] = {"state": "open", "at": now}
             append_note(task, "review brought back: it needs my attention")
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         return review_handled(task)
 
 
@@ -2688,7 +2718,7 @@ def cmd_blocked_scan(args: argparse.Namespace) -> int:
         entry = {
             "id": t["id"],
             "title": t.get("title", ""),
-            "blocked_days": days_since(t.get("updated") or t.get("created") or TODAY),
+            "blocked_days": days_since(t.get("updated") or t.get("created") or today_iso()),
             "prs": [],
         }
         for p in pr_entries(t):
@@ -2736,15 +2766,15 @@ def cmd_blocked_scan(args: argparse.Namespace) -> int:
                 target = REVIEW_CONSOLIDATED_TO_TASK[consolidated]
                 if target != "blocked":
                     t["status"] = target
-                    t["updated"] = TODAY
+                    t["updated"] = today_iso()
                     append_note(t, f"blocked-scan: bounced back → {consolidated}")
                     if target == "done":
-                        t["completed"] = TODAY
+                        t["completed"] = today_iso()
                         release_task_slot(t)
         save(d)
 
     if args.json:
-        print(json.dumps({"generated_at": NOW, "me": me, "tasks": report}, indent=2))
+        print(json.dumps({"generated_at": now_stamp(), "me": me, "tasks": report}, indent=2))
         return 0
 
     # Markdown (compact)
@@ -2754,7 +2784,7 @@ def cmd_blocked_scan(args: argparse.Namespace) -> int:
         for pr_sum in entry["prs"]:
             buckets.setdefault(pr_sum["classification"], []).append((entry, pr_sum))
 
-    print(f"# blocked-scan — {TODAY} ({len(report)} blocked task(s), "
+    print(f"# blocked-scan — {today_iso()} ({len(report)} blocked task(s), "
           f"{sum(len(e['prs']) for e in report)} PR(s))")
 
     def _emit(header: str, items: list[tuple[dict, dict]], icon: str,
@@ -2928,7 +2958,7 @@ def cmd_re_review(args: argparse.Namespace) -> int:
             p["review_status"] = "waiting-for-re-review"
         task["status"] = "todo"
         release_task_slot(task)
-        task["updated"] = TODAY
+        task["updated"] = today_iso()
         append_note(task, "re-review: waiting-for-re-review on all PRs")
         print(f"{tid} status=todo review_status=waiting-for-re-review "
               f"({len(pr_entries(task))} PR(s))")
@@ -2966,7 +2996,7 @@ def apply_task_edit(ident: str, payload: dict) -> tuple[bool, str]:
             old = t["status"]
             t["status"] = new
             if new == "done":
-                t["completed"] = TODAY
+                t["completed"] = today_iso()
                 release_task_slot(t)
             elif new == "cancelled":
                 release_task_slot(t)
@@ -3041,7 +3071,7 @@ def apply_task_edit(ident: str, payload: dict) -> tuple[bool, str]:
             if new == "merged":
                 p["merged"] = True
             if new in ("commented", "changes-requested", "approved"):
-                p["submitted_at"] = TODAY
+                p["submitted_at"] = today_iso()
         # Derive the task status from the consolidated review status of all PRs.
         old_task_status = t.get("status")
         consolidated = settle_review_task(t)
@@ -3056,7 +3086,7 @@ def apply_task_edit(ident: str, payload: dict) -> tuple[bool, str]:
     if not changes and not note:
         return False, "no changes"
 
-    t["updated"] = TODAY
+    t["updated"] = today_iso()
     if changes:
         append_note(t, "dashboard: " + "; ".join(changes))
     save(d)
