@@ -164,6 +164,23 @@ class JobsTest(unittest.TestCase):
             os.utime(f, (old, old))
         self.assertEqual(jobs.clean(30, base=self.root), ["mctl-b"])    # finished copy pruned
 
+    def test_a_finished_record_is_reopened_only_after_a_change(self):
+        from unittest.mock import patch
+        jobs.create("pilot-a", runner="pilot", kind="job", cmd="x", base=self.root)
+        d = self.root / "pilot-a"
+        (d / "rc").write_text("0\n")
+        first = jobs.list_jobs(base=self.root)
+        first[0]["meta"]["edited"] = True               # a caller's edit stays its own
+        with patch.object(jobs, "read", side_effect=AssertionError("reopened")):
+            again = jobs.list_jobs(base=self.root)
+        self.assertEqual((again[0]["status"], again[0]["meta"]), ("passed", {}))
+        (d / "log").write_text("late line\n")
+        self.assertEqual(jobs.list_jobs(base=self.root)[0]["last_line"], "late line")
+        (d / "rc").write_text("12\n")
+        self.assertEqual(jobs.list_jobs(base=self.root)[0]["status"], "failed")
+        (d / "rc").unlink()                             # unfinished again: always read
+        self.assertNotIn(jobs.list_jobs(base=self.root)[0]["status"], ("passed", "failed"))
+
     def test_rejects_unsafe_ids(self):
         self.assertNotEqual(self.sh("run", "-t", "../x", "true", check=False).returncode, 0)
         with self.assertRaises(ValueError):

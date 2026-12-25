@@ -12,6 +12,7 @@ is never judged with ``kill -0`` here: its status is ``remote``.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -436,6 +437,35 @@ def get(job_id: str, base: Path | None = None, **kw) -> dict | None:
         return None
 
 
+# Finished records already read, by directory: {dir: (signature, record)}. A finished
+# job changes only when one of its files does, so a poller need not reopen them all.
+_FINISHED: dict[str, tuple[tuple, dict]] = {}
+
+
+def _signature(d: Path) -> tuple | None:
+    try:
+        with os.scandir(d) as entries:
+            return (d.stat().st_mtime_ns,) + tuple(sorted(
+                (e.name, s.st_mtime_ns, s.st_size, s.st_ino)
+                for e in entries for s in (e.stat(follow_symlinks=False),)))
+    except OSError:
+        return None
+
+
+def read_cached(d: Path) -> dict | None:
+    """``read``, reopening a finished record only after one of its files changed."""
+    key, signature = str(d), _signature(d)
+    held = _FINISHED.get(key)
+    if signature and held and held[0] == signature:
+        return copy.deepcopy(held[1])
+    rec = read(d)
+    if signature and rec and rec["status"] in TERMINAL:
+        _FINISHED[key] = (signature, copy.deepcopy(rec))
+    else:
+        _FINISHED.pop(key, None)
+    return rec
+
+
 def list_jobs(*, days: float | None = None, runner: str | set | None = None,
               host: str | None = None, base: Path | None = None, now: float | None = None,
               errors: bool = False) -> list[dict]:
@@ -452,7 +482,7 @@ def list_jobs(*, days: float | None = None, runner: str | set | None = None,
     for d in entries:
         if not d.is_dir() or d.name.startswith("."):
             continue
-        rec = read(d, errors=errors)
+        rec = read(d, errors=True) if errors else read_cached(d)
         if not rec:
             continue
         if runners and rec["runner"] not in runners:
@@ -462,6 +492,9 @@ def list_jobs(*, days: float | None = None, runner: str | set | None = None,
         if horizon and rec["status"] != "running" and max(rec["mtime"], rec["started_ts"]) < horizon:
             continue
         out.append(rec)
+    present = {str(d) for d in entries}
+    for key in [k for k in list(_FINISHED) if k not in present and Path(k).parent == base]:
+        _FINISHED.pop(key, None)
     out.sort(key=lambda r: r["started_ts"], reverse=True)
     return out
 
