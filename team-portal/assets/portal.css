@@ -1120,6 +1120,11 @@
   .rv-verdict-comment { background:var(--info-soft); color:var(--info); }
   .rv-verdict-request-changes { background:var(--danger-soft); color:var(--danger); }
   .rv-posted { color:var(--ok); }
+  .rv-verdicts { list-style:none; margin:0; padding:0; }
+  .rv-verdicts li { white-space:nowrap; line-height:1.5; }
+  .rv-pr-no { display:inline-block; min-width:3.6em; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .rv-pr-verdict { white-space:nowrap; margin-right:6px; }
+  .rv-unreviewed { color:var(--warn); font-size:11px; }
   .rv-posted-old { color:var(--warn); }
   .rv-report { white-space:nowrap; }
   .rv-pass, .rv-kind { background:var(--bg); color:var(--muted); }
@@ -1383,6 +1388,12 @@
   .ab-queue-item span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .ab-queue-item b { flex-shrink:0; font-size:11px; }
   .ab-queue-item.selected { border-color:var(--accent); }
+  .set-advanced { margin-top:8px; }
+  .set-advanced > summary { cursor:pointer; color:var(--muted); font-size:12px; padding:4px 0; }
+  .ab-group-items { padding-left:14px; }
+  .rv-outage { margin:8px 0; padding:8px 12px; border:1px solid var(--danger); border-radius:var(--r-sm);
+               color:var(--text); font-size:13px; overflow-wrap:anywhere; }
+  .rv-pick { vertical-align:middle; margin:0 4px 0 0; }
   .ab-spin { width:14px; height:14px; flex:0 0 auto; display:inline-block;
              border:2px solid var(--border); border-top-color:var(--accent);
              border-radius:50%; animation:align-spin .8s linear infinite; }

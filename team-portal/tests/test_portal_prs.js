@@ -146,6 +146,7 @@ function coverageHarness(served = true) {
   context.prNote = text => { h.note = text; };
   context.renderPrs = () => { h.renders = (h.renders || 0) + 1; };
   context.buildSections = () => {};
+  context.settleDraft = () => {};
   context.fetch = async (url, options) => {
     h.request = {url, body: JSON.parse(options.body)};
     return {ok: true, json: async () => ({message: "saved", prs: {features: []}})};

@@ -5,7 +5,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "assets", "portal.js"), "utf8");
-const template = fs.readFileSync(path.join(__dirname, "..", "portal.py"), "utf8");
+const template = ["portal.py", "page_template.py"].map(name =>
+  fs.readFileSync(path.join(__dirname, "..", name), "utf8")).join("\n");
 const dateHelpersStart = source.indexOf("function validPortalDate");
 const dateHelpersEnd = source.indexOf("let TASKS", dateHelpersStart);
 assert.notEqual(dateHelpersStart, -1);
@@ -16,6 +17,8 @@ function installDateHelpers(context){
   vm.runInContext(pulseSource,context);
   vm.runInContext(source.slice(dateHelpersStart,dateHelpersEnd),context);
 }
+const sharedHelpers = () => block("function dialogShell(", "\nconst ACTION_UI=");
+const plain = value => JSON.parse(JSON.stringify(value));
 function block(start, end) {
   const offset = source.indexOf(start);
   assert.notEqual(offset, -1);
@@ -1198,6 +1201,7 @@ function reviewHarness(served=true) {
     document: {getElementById: id => elements[id]},
   });
   installDateHelpers(context);
+  vm.runInContext(sharedHelpers(), context);
   vm.runInContext(
     block("function daysSince(", "// ---- workspace alignment") +
     block("function reviewDraftList(", "function detailRow(") +
@@ -1647,7 +1651,7 @@ test("marking a review handled posts to the task owner's route and re-reads the 
   };
   Object.assign(context, {buildFilters: () => drawn.push("filters"), render: () => drawn.push("render"),
     buildSections: () => drawn.push("sections")});
-  vm.runInContext(block("async function reviewPostCall(", "// Post comments / Post verdict"), context);
+  vm.runInContext(sharedHelpers()+block("async function reviewPostCall(", "// Post comments / Post verdict"), context);
   await context.reviewAct("T-008", {dataset: {act: "handled"}});
   await context.reviewAct("T-900", {dataset: {act: "unhandled"}});
   assert.deepEqual(calls, [["/api/reviews/handled", {task_id: "T-008", handled: true}], ["/api/tasks", null],
@@ -1700,6 +1704,32 @@ test("a review row shows what was found, with the verdict and what was posted in
   approve.review_drafts[0].findings.verdicts[RV_URL] = "approve";
   assert.match(context.reviewRowHtml(approve), /<td data-sort-value="1"><b class="rv-verdict rv-verdict-approve">approve</);
   assert.match(reviewHarness(false).context.reviewRowHtml(postableReview()), /2 blocker/);
+});
+
+test("a review of several PRs shows each PR's own verdict, never one for all", () => {
+  const {context} = reviewHarness();
+  const url = n => `https://github.com/example/r${n}/pull/${n}`;
+  const review = {...postableReview(), reviews: [1, 2, 3, 4, 5].map(n => ({repo: `r${n}`, pr_number: n, pr_url: url(n), merged: n === 5}))};
+  const newest = review.review_drafts[0];
+  newest.heads = [1, 2].map(n => ({repo: `r${n}`, pr_number: n, pr_url: url(n)}));
+  newest.pass = {n: 2, of: 2, kind: "re-review", why: "x"};
+  newest.findings.verdicts = {[url(1)]: "approve", [url(2)]: "request-changes"};
+  newest.posts = [{pr_url: url(1), event: "APPROVE", at: "2026-12-16T09:00:00Z"}];
+  review.review_drafts.push({...newest, id: "f".repeat(32), updated_at: "2026-12-15T08:00:00Z",
+    pass: {n: 1, of: 2, kind: "review", why: "first"},
+    findings: {...newest.findings, verdicts: {[url(2)]: "comment", [url(3)]: "comment"}},
+    posts: [{pr_url: url(2), event: "COMMENT", at: "2026-12-15T09:00:00Z"}]});
+  const cell = context.reviewRowHtml(review).split(/(?=<td)/)[6];
+  const lines = cell.split("<li").slice(1);
+  assert.match(cell, /^<td data-sort-value="3">/);
+  assert.equal(lines.length, 5);
+  assert.match(lines[0], /#1<\/span> <b class="rv-verdict rv-verdict-approve">approve<[^]*✓ posted</);
+  assert.match(lines[1], /#2<[^]*>request-changes<[^]*Posted from pass 1[^]*>on GitHub: comment</);
+  assert.match(lines[2], /#3<[^]*>comment<\/b> <small[^>]*>pass 1<[^]*not posted</);
+  assert.match(lines[3], /#4<[^]*>not reviewed</);
+  assert.doesNotMatch(lines[3], /approve|posted/);
+  assert.match(lines[4], /#5<[^]*>—</);
+  assert.match(context.reviewFindingsHtml(newest), /recommends<\/span> <span class="rv-pr-verdict">r1#1 <b[^>]*>approve<\/b><\/span> <span class="rv-pr-verdict">r2#2 <b[^>]*>request-changes</);
 });
 
 test("a review row shows the day it was added and which pass its newest review is", () => {
@@ -1982,6 +2012,7 @@ test("task deep links clear conflicting filters and reveal completed records", (
   Object.assign(context, {
     selectSection: id => events.push(id),
     render() {},
+    taskOpenRows: new Set(),
     setHash: hash => events.push(hash),
     CSS: {escape: value => value},
   });
@@ -2158,7 +2189,7 @@ test("PRs feature table keeps the widths and sort saved before Added and Changed
   assert.deepEqual(plain(tableStd["pr-list"]), stored["pr-list"]);
   assert.equal(tableStdSaved(tableStd["pr-list"], "title", 1), 300);
   assert.equal(tableStdSaved(tableStd["pr-list"], "opened", 6), 0);
-  const header = fs.readFileSync(path.join(__dirname, "..", "portal.py"), "utf8")
+  const header = template
     .split('<table id="pr-feature-tbl">')[1].split("</thead>")[0];
   assert.deepEqual([...header.matchAll(/data-col-key="([a-z]+)"/g)].map(match => match[1]),
     ["sel", "feature", "priority", "state", "prs", "added", "changed", "actions"]);
@@ -2448,6 +2479,68 @@ test("queue popup keeps polling waiting jobs instead of treating queued as compl
   assert.equal(requests(),3);
 });
 
+test("failures of one cause are one group that opens on request", () => {
+  const {context,elements}=bannerHarness();
+  const zstd=n=>({id:"r"+n,kind:"auto-review",task_id:"T-28"+n,title:"Review T-28"+n,status:"error",repos:[],
+    message:`sync of review_0${n} failed: not declared: /home/x/review_0${n}/fw/zstd`});
+  const other={id:"o",kind:"pr-scan",slot:"PRs",status:"error",message:"GitHub said 502",repos:[]};
+  const ok={id:"k",kind:"pr-scan",slot:"PRs",status:"done",message:"sync of review_01 failed: x",repos:[]};
+  const rows=context.actionGroups([zstd(1),other,zstd(2),ok,zstd(3)]);
+  assert.deepEqual(plain(rows.map(r=>r.jobs.length)),[3,1,1]);
+  const data={actions:[zstd(1),other,zstd(2),zstd(3)]};
+  context.renderActionQueue(data);
+  assert.match(elements["action-queue"].innerHTML,/1 cause, 3 failures · blocks automatic reviews/);
+  assert.doesNotMatch(elements["action-queue"].innerHTML,/data-action-id="r2"/);
+  vm.runInContext("ACTION_GROUPS_OPEN.add(actionCause(ACTION_UI.jobs[0]))",context);
+  context.renderActionQueue(data);
+  assert.match(elements["action-queue"].innerHTML,/data-action-id="r2"/);
+});
+
+test("an outage of automatic reviews is named until one runs again", () => {
+  const context=vm.createContext({});
+  vm.runInContext(block("function reviewOutage(","function renderReviewOutage("),context);
+  const down=(at,n)=>({status:"todo",auto_review:{state:"failed",environment:n,at,detail:"sync failed "+at}});
+  assert.equal(context.reviewOutage([down("2026-12-21",1)]),null);
+  assert.deepEqual(plain(context.reviewOutage([down("2026-12-22",1),down("2026-12-21",1)])),
+    {count:2,since:"2026-12-21",cause:"sync failed 2026-12-22"});
+  assert.equal(context.reviewOutage([down("2026-12-22",1),down("2026-12-21",1),
+    {status:"todo",auto_review:{state:"done",at:"2026-12-23"}}]),null);
+});
+
+test("bulk review actions report each refusal and keep it selected", async () => {
+  const calls=[], notes=[];
+  const context=vm.createContext({confirm:text=>{ notes.push(text); return true; },
+    SERVED:true, taskHasOpenReview:()=>true, esc:x=>x, document:{getElementById:()=>null},
+    renderReviews(){}, buildSections(){}, reviewTasksReload:async()=>{}, refreshActionQueue(){},
+    reviewPostCall:async(url,body)=>{ calls.push([url,body]); if(body.task_id==="T-2") throw new Error("busy"); return {}; }});
+  vm.runInContext(block("const reviewPicked=","// Automatic reviews that keep failing"),context);
+  vm.runInContext('["T-1","T-2","T-3"].forEach(id=>reviewPicked.add(id))',context);
+  await context.reviewBulk("again");
+  assert.match(notes[0],/Queue 3 automatic reviews now \(T-1, T-2, T-3\)/);
+  assert.deepEqual(plain(calls.map(c=>c[0])),Array(3).fill("/api/reviews/auto-review"));
+  assert.equal(vm.runInContext("[...reviewPicked].join()+'|'+reviewBulkNote",context),"T-2|2 queued · 1 not: T-2: busy");
+  await context.reviewBulk("handled");
+  assert.deepEqual(plain(calls.at(-1)),["/api/reviews/handled",{task_id:"T-2",handled:true}]);
+  assert.equal(notes.length,1);
+});
+
+test("rebuilding the task filter options keeps what was picked", () => {
+  const boxes=[];
+  const context=vm.createContext({STATUS_ORDER:["todo","done"],PRI_ORDER:[],CPX_ORDER:[],uniq:a=>[...new Set(a)],
+    workTasks:()=>context.tasks, buildReviewFilters(){}, updateDdLabel(){}, DD_GROUPS:["status","category"],
+    ddItem:(_,value,__,group)=>boxes.push({value,group,checked:false}),
+    checkedVals:g=>boxes.filter(b=>b.group===g&&b.checked).map(b=>b.value),
+    document:{getElementById:id=>({set innerHTML(_){ for(let i=boxes.length;i--;) if("f-"+boxes[i].group===id) boxes.splice(i,1); }}),
+      querySelectorAll:q=>boxes.filter(b=>q.includes(`"${b.group}"`))}});
+  context.tasks=[{status:"todo",category:"a"},{status:"done",category:"b"}];
+  vm.runInContext(block("function buildFilters(","function checkedVals("),context);
+  context.buildFilters();
+  boxes.filter(b=>["todo","b"].includes(b.value)).forEach(b=>{ b.checked=true; });
+  context.tasks=[{status:"todo",category:"a"}];
+  context.buildFilters();
+  assert.deepEqual(boxes.filter(b=>b.checked).map(b=>b.value),["todo"]);
+});
+
 test("queue popup lists positions and errors, selects jobs, and retains collapse/dismiss state", () => {
   const {context,elements,toggle,click}=bannerHarness();
   const running={id:"one",kind:"workspace-action",action:"sync",slot:"one",status:"running",steps:[]};
@@ -2621,7 +2714,7 @@ function workspaceEditHarness({holder=null, mirror=null, served=true, result={ok
       return result;
     },
   });
-  vm.runInContext(block("function wsAllows(", "let wsPurposeFilter=")+
+  vm.runInContext(sharedHelpers()+block("function wsAllows(", "let wsPurposeFilter=")+
     block("function wsUntrackDialog(", '// Modal for "+ Track workspace"'),context);
   if(untrack) context.wsUntrackDialog(workspace.slot);
   else context.wsEditDialog(workspace.slot);
@@ -2827,15 +2920,15 @@ test("workspace purpose filter matches any selected purpose and empty means all"
   const context=vm.createContext({
     wsRoster:()=>rows,wsPurposeFilter:[],document:{getElementById:()=>({})},
   });
-  vm.runInContext(block("function renderWorkspaces(){","  const occupied=")+
+  vm.runInContext(block("function drawWorkspaces(){","  const occupied=")+
     "\nreturn roster;\n}",context);
-  assert.equal(context.renderWorkspaces().length,5);
+  assert.equal(context.drawWorkspaces().length,5);
   context.wsPurposeFilter=["review","development"];
-  assert.deepEqual(Array.from(context.renderWorkspaces(),r=>r.slot),["r","d"]);
+  assert.deepEqual(Array.from(context.drawWorkspaces(),r=>r.slot),["r","d"]);
   context.wsPurposeFilter=["general"];
-  assert.deepEqual(Array.from(context.renderWorkspaces(),r=>r.slot),["legacy"]);
+  assert.deepEqual(Array.from(context.drawWorkspaces(),r=>r.slot),["legacy"]);
   context.wsPurposeFilter=[];
-  assert.equal(context.renderWorkspaces().length,5);
+  assert.equal(context.drawWorkspaces().length,5);
 });
 
 test("workspace metadata editor preserves edits after server or network failures", async () => {
@@ -2875,6 +2968,34 @@ test("untrack dialog requires an explicit unchecked-by-default override", async 
   }
   assert.match(source,/\.ws-untrack"\)\.forEach.*wsUntrackDialog\(b\.dataset\.slot\)/);
   assert.equal(workspaceEditHarness({untrack:true,served:false}).appended,false);
+});
+
+test("the shared dialog shell asks before typed text is lost, traps Tab and gives focus back", () => {
+  const handlers={}, asked=[]; let answer=false, busy=false, back=0, removed=0;
+  const first={focus(){ context.document.activeElement=first; }}, last={focus(){ context.document.activeElement=last; }};
+  const overlay={remove(){ removed++; }, querySelectorAll:()=>[first,{disabled:true},last],
+    addEventListener(type,fn){ handlers[type]=fn; }};
+  const context=vm.createContext({confirm:text=>{ asked.push(text); return answer; },
+    document:{activeElement:{focus(){ back++; }},body:{appendChild(){}}}});
+  vm.runInContext(sharedHelpers(),context);
+  const close=context.dialogShell(overlay,{busy:()=>busy});
+  const key=(k,shiftKey=false)=>handlers.keydown({key:k,shiftKey,preventDefault(){}});
+  context.document.activeElement=last; key("Tab"); assert.equal(context.document.activeElement,first);
+  key("Tab",true); assert.equal(context.document.activeElement,last);
+  handlers.input(); key("Escape");
+  assert.deepEqual([asked.length,removed],[1,0]);
+  answer=true; busy=true; key("Escape"); close(); assert.equal(removed,0);
+  busy=false; handlers.mousedown({target:first}); handlers.click({target:overlay}); assert.equal(removed,0);
+  key("Escape"); assert.deepEqual([removed,back],[1,1]);
+});
+
+test("rarely used settings are folded and say how many differ from the default", () => {
+  const context=vm.createContext({esc:value=>String(value),SETTINGS:{defaults:{maintenance:{lock_lease_min:45,lock_dead_grace_min:10}}}});
+  vm.runInContext(block("const SETTING_GROUPS=", "let groupsMsg="),context);
+  const html=vm.runInContext('settingGroupHtml(SETTING_GROUPS.find(([g])=>g==="maintenance"),{lock_lease_min:60,lock_dead_grace_min:10},"")',context);
+  assert.match(html,/<details class="set-advanced"><summary>Advanced \(2, 1 changed from default\)/);
+  const unknown=vm.runInContext('Object.entries(SETTING_ADVANCED).flatMap(([g,keys])=>{ const known=new Set(SETTING_GROUPS.find(([x])=>x===g)[2].map(([k])=>k)); return keys.filter(k=>!known.has(k)); })',context);
+  assert.deepEqual(plain(unknown),[]);
 });
 
 test("untrack failures keep the dialog open without automatically forcing a retry", async () => {
@@ -2929,7 +3050,7 @@ function workspaceReturnHarness({blocked=false,served=true,result={status:"done"
       return result;
     },
   });
-  vm.runInContext(block("function wsReturnApprovalDialog(", "async function wsReviewApproval("),context);
+  vm.runInContext(sharedHelpers()+block("function wsReturnApprovalDialog(", "async function wsReviewApproval("),context);
   context.wsReturnApprovalDialog(workspace.slot,job);
   return {context,workspace,job,overlays,requests,restoredFocus:()=>restoredFocus,
     submit:index=>overlays[index].handlers.submit({preventDefault(){}})};
@@ -3515,4 +3636,47 @@ test("pilot job rows show the functional name over the job id", () => {
   const derived = context.vmJobName({source: "pilot-local", ws_label: "BMC: netstat", tag: "t1", name_derived: true});
   assert.match(derived, /<b class="vm-derived" title="[^"]*--label[^"]*">BMC: netstat<\/b>/);
   assert.doesNotMatch(context.vmJobName({source: "delegated", ws_label: "fw", tag: "d1"}), /vm-jid/);
+});
+
+// ---- unsaved edits ----
+function field(props){
+  return {tagName:"INPUT",type:"text",value:"",defaultValue:"",disabled:false,...props};
+}
+function draftHarnessDom(){
+  const context=vm.createContext({document:{querySelectorAll:()=>context.editors},editors:[]});
+  vm.runInContext(block("const DRAFT_EDITORS=","function hasOpenEditor(){"),context);
+  const editor=(id,fields,visible=true)=>({className:"editor",offsetParent:visible?{}:null,fields,
+    closest:sel=>sel==="tr"?null:{dataset:{id}},querySelectorAll:()=>fields});
+  return {context,editor};
+}
+const select=(values,preset,current=preset)=>({tagName:"SELECT",type:"select-one",disabled:false,selectedIndex:current,
+  options:values.map((value,i)=>({value,defaultSelected:i===preset,selected:i===current}))});
+
+test("a field is a draft only when its value differs from what was rendered", () => {
+  const {context}=draftHarnessDom();
+  assert.equal(context.draftDirty(field({value:"a",defaultValue:"a"})),false);
+  assert.equal(context.draftDirty(field({value:"b",defaultValue:"a"})),true);
+  assert.equal(context.draftDirty(field({value:"b",defaultValue:"a",disabled:true})),false);
+  assert.equal(context.draftDirty(field({type:"checkbox",checked:true,defaultChecked:false})),true);
+  assert.equal(context.draftDirty(select(["x","y"],1)),false);
+  assert.equal(context.draftDirty(select(["x","y"],1,0)),true);
+  assert.equal(context.draftDirty(select(["x","y"],-1,0)),false);   // nothing preselected: the first option shows
+  assert.equal(context.draftDirty(select([],-1,-1)),false);
+});
+
+test("a redraw puts unsaved input back in its own row and nowhere else; saved input is not put back", () => {
+  const {context,editor}=draftHarnessDom();
+  const one=[field({}),field({value:"typed",defaultValue:"old"})], two=[field({}),field({value:"same",defaultValue:"same"})];
+  context.editors=[editor("T-1",one),editor("T-2",two)];
+  assert.equal(context.hasUnsavedEdit(),true);
+  const fresh=()=>[field({}),field({value:"newer",defaultValue:"newer"})];
+  const redraw=()=>{ context.editors=[editor("T-2",fresh()),editor("T-1",fresh())]; };
+  context.keepDrafts(redraw);
+  assert.deepEqual(context.editors.map(e=>e.fields[1].value),["newer","typed"]);
+  context.settleDraft(context.editors[1]);
+  assert.equal(context.hasUnsavedEdit(),false);
+  context.keepDrafts(redraw);
+  assert.deepEqual(context.editors.map(e=>e.fields[1].value),["newer","newer"]);
+  context.editors=[editor("T-1",[field({value:"typed"})],false)];
+  assert.equal(context.hasUnsavedEdit(),false);                     // a collapsed row does not hold updates back
 });

@@ -135,6 +135,17 @@ sqlite3 ~/.copilot-private/team-portal/state/portal-maintenance.db \
 process is alive and, once stale, the reason. Break a lock only when the user
 asks for it; a stale one needs no break, the next `acquire` takes it.
 
+## Downtime record
+
+The minute tick of `automations.py` (cron) also asks `/health`. From the second minute
+without an answer it records a downtime in `state/portal-outages.json` (`since`, `until`),
+which the next morning brief reports. It never restarts the portal: a stop may be on purpose.
+
+## History size
+
+`delegation.db` and `prs.db` record in `audit` what each write changed (changed fields, a text
+diff), not a copy of the whole state. To go back to an earlier state use the daily snapshot.
+
 ## Daily maintenance (timer)
 
 `portal-maintenance.timer` runs `routine.py daily`. The unit default is daily
@@ -159,6 +170,7 @@ portal's HTTP API so the action queue, scan locks and owner validation apply.
 |------|--------------|
 | health | `/health`; if unhealthy **and** no action is queued/running, restarts `task-dashboard` once |
 | queue | Reports failed (24 h), approval-pending and >6 h running actions |
+| automations | Automation runs that failed or died since the last brief |
 | integrity | `PRAGMA integrity_check` on portal DBs and `~/tasks/*.db` opened read-only |
 | reviews | `POST /api/review-scan {"scope":"all"}`: state refresh of the reviews already tracked (merged PRs complete their review). It discovers nothing and starts no review; finding new HSI reviews is the "Automatic HSI reviews" automation's |
 | prs | `POST /api/pr-scan {"jira_sync":false}` — GitHub only, never transitions Jira |
@@ -166,7 +178,7 @@ portal's HTTP API so the action queue, scan locks and owner validation apply.
 | ref_sync | For each **main-VM** workspace with purpose Read-only: `POST /api/ws-sync/<slot>` (the guarded owner Sync, same as the button: local changes are stashed, `octl ws sync`, clean baseline verified). Stashes and failures are listed in the brief's "Reference workspaces" section and mark the step `warn`; remote read-only workspaces are not synced |
 | workspaces | `POST /api/ws-refresh` (main-VM workspaces, read-only status) |
 | team | Per-member `activity-scan`, then activity summary over the configured window (default 24 h) |
-| housekeeping | Portal DB snapshots to `state/backups/daily/YYYY-MM-DD/` (keep N, default 14; other backups untouched), `POST /api/maintenance/queue-retention {"days":N}` (default 90; deletes only `done` and `cancelled` actions), journal `VACUUM`, static export |
+| housekeeping | Snapshots of the portal DBs and of the owners' `tasks`, `team`, `bugs`, `raid`, `workspaces`, `prs`, `pldm` and `pr_failures` DBs (not `delegation.db`: large, and observable again) to `state/backups/daily/YYYY-MM-DD/` (keep N, default 14; other backups untouched), `POST /api/maintenance/queue-retention {"days":N}` (default 90; deletes only `done` and `cancelled` actions), journal `VACUUM`, static export |
 | selftest | Portal Python and JS test suites |
 
 Steps are isolated; the run writes `state/morning-brief.json` (Overview

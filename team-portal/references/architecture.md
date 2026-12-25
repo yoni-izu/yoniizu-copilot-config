@@ -106,6 +106,8 @@ routine's `PRAGMA integrity_check`, which opens `~/tasks/*.db` with
   answer, and an answer that team-manager validates (`check_ai_result`) before
   the lead sees proposals. `lib/confluence_reader.py` is the only Confluence
   access of the portal and can send nothing but GET to `/wiki/api/v2/pages/`.
+- **Page and DevOps modules**: `page_template.py` holds the page's static HTML, `devops.py`
+  the read-only Grafana, PR-stage and sherlock lookups; `portal.py` renders and routes.
 - **Automatic reviews** (`review_auto.py` and the `auto-review` actions in `portal.py`)
   run Claude through `ai-run`, not the Copilot CLI. They write only through owners:
   workspace sync/occupy/free via the workspace actions, review tracking, state and

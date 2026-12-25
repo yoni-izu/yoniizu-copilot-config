@@ -181,25 +181,35 @@ class ActionQueue:
             self._condition.notify_all()
         return "cancelled"
 
-    def snapshot(self) -> dict:
+    def snapshot(self, results: bool = True) -> dict:
+        """Active actions, then the last finished ones, newest first.
+
+        ``results=False`` leaves out each action's ``result`` (megabytes for a
+        scan), for callers that only list. Only the returned jobs are copied.
+        """
         with self._condition, self._connect() as conn:
             ids = [row[0] for row in conn.execute(
                 "SELECT id FROM actions ORDER BY sequence")]
+            hidden = {"request"} if results else {"request", "result"}
             with self.lock:
-                jobs = [copy.deepcopy(self.jobs[ident]) for ident in ids]
-            for job in jobs:
-                if job["id"] in self._running:
-                    job.update(status="running", finished=None)
-            active = [job for job in jobs if job["status"] in {"queued", "running"}]
-            recent = [job for job in jobs if job["status"] not in {"queued", "running"}][-20:]
+                def view(ident):
+                    job = copy.deepcopy({key: value for key, value in self.jobs[ident].items()
+                                         if key not in hidden})
+                    if ident in self._running:
+                        job.update(status="running", finished=None)
+                    return job
+                live = [ident for ident in ids if ident in self._running
+                        or self.jobs[ident]["status"] in {"queued", "running"}]
+                over = set(live)
+                active = [view(ident) for ident in live]
+                recent = [view(ident) for ident in
+                          [ident for ident in ids if ident not in over][-20:]]
             position = 0
             for job in active:
                 if job["status"] == "queued":
                     position += 1
                     job["queue_position"] = position
-            # Execution descriptors are private; the browser needs only job readings.
-            for job in active + recent:
-                job.pop("request", None)
+            # Execution descriptors ("request") are private; the browser needs only job readings.
             result: dict = {"actions": active + list(reversed(recent))}
             result["max_workers"] = self.max_workers
             if self._failure:

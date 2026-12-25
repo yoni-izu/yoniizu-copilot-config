@@ -9,6 +9,7 @@ HTML template/rendering, payload aggregation, the HTTP server and its jobs.
     portal.py dashboard [-o PATH]
 """
 import argparse
+import gzip
 import hashlib
 import json
 import logging
@@ -21,7 +22,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from datetime import date, datetime
 from html import escape
 from pathlib import Path
@@ -65,6 +65,8 @@ import one_on_one  # noqa: E402
 import confluence_reader  # noqa: E402
 import jobs_view  # noqa: E402
 import automations  # noqa: E402
+import devops  # noqa: E402
+from page_template import DASHBOARD_TEMPLATE  # noqa: E402
 import review_auto  # noqa: E402
 import review_evidence  # noqa: E402
 
@@ -137,574 +139,6 @@ except ImportError:
 # ----------------------------------------------------------------------------
 # Subcommand: dashboard / serve (HTML view; serve adds editing via a local API)
 # ----------------------------------------------------------------------------
-
-DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Task Dashboard</title>
-__STYLES__
-</head>
-<body>
-<div class="portal-shell" id="portal-shell">
-<aside class="portal-sidebar">
-  <div class="portal-brand">
-    <span class="portal-mark" aria-hidden="true">✦</span>
-    <span class="portal-brand-copy"><b>TEAM PORTAL</b><small>HSI FIRMWARE</small></span>
-  </div>
-  <nav class="sections" id="sections" aria-label="Portal sections"></nav>
-  <div class="sidebar-footer">
-    <div class="orbit-card" title="Local stores only — no Jira or GitHub calls on render">
-      <span class="orbit-icon" aria-hidden="true">◉</span>
-      <span><b>LOCAL STORES</b><small>Generated __GENERATED__</small></span>
-      <i aria-hidden="true"></i>
-    </div>
-    <button type="button" class="nav-collapse" id="nav-collapse" aria-label="Collapse navigation">
-      <span aria-hidden="true">⇤</span><span class="collapse-label">Collapse navigation</span>
-    </button>
-  </div>
-</aside>
-<div class="portal-main">
-<header class="portal-topbar">
-  <div class="topbar-heading">
-    <span class="topbar-orbit" id="active-section-icon" aria-hidden="true">◈</span>
-    <div>
-      <h1><span id="active-section-title">Overview</span> <span id="modebadge" class="mode ro">read-only</span></h1>
-      <div class="sub">Generated __GENERATED__ · <span id="total"></span></div>
-    </div>
-  </div>
-  <div class="topbar-tools">
-    <div class="aq-anchor" id="updates-anchor">
-      <button class="aq-card" id="updates-open" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="updates-panel" hidden>
-        <span class="aq-text"><small>UPDATES</small><b id="updates-summary">No updates yet</b></span>
-        <span class="aq-caret" aria-hidden="true">▾</span>
-      </button>
-      <div id="updates-panel" hidden>
-        <div class="ab-head">
-          <b>Recent updates</b>
-          <button id="updates-clear" type="button" class="ab-link">Clear</button>
-          <button id="updates-close" type="button" class="ab-close" aria-label="Dismiss updates">&times;</button>
-        </div>
-        <div id="updates-list"></div>
-        <div id="updates-detail"></div>
-      </div>
-    </div>
-    <div class="aq-anchor" id="aq-anchor">
-      <button class="aq-card" id="action-queue-open" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="align-banner" hidden>
-        <span class="aq-spin" id="aq-spin" aria-hidden="true"></span>
-        <span class="aq-text"><small>ACTIONS</small><b id="aq-summary">Idle</b></span>
-        <span class="aq-caret" aria-hidden="true">▾</span>
-      </button>
-      <div id="align-banner">
-        <div class="ab-head">
-          <span id="align-spin" class="ab-spin"></span>
-          <b id="align-title">Aligning workspace…</b>
-          <button id="align-toggle" type="button" class="ab-toggle" aria-expanded="true" aria-controls="align-body action-queue">Collapse</button>
-          <button id="align-close" class="ab-close" aria-label="Dismiss">&times;</button>
-        </div>
-        <div id="action-queue"></div>
-        <div id="align-body"></div>
-      </div>
-    </div>
-    <div class="clock-chip"><span aria-hidden="true">◷</span><time id="local-clock"></time><small>LOCAL</small></div>
-    <div class="refresh-wrap">
-      <button class="refresh ai-btn" id="ai-open" type="button" hidden aria-haspopup="dialog"><span class="ico" aria-hidden="true">✦</span> AI</button>
-      <button class="refresh cmdk-btn" id="cmdk-open" title="Jump to anything (Ctrl/⌘+K)"><span class="ico">⌕</span> Jump <kbd>⌘K</kbd></button>
-      <button class="refresh" id="refresh" title="Reload entry values without losing filters, tab, or sort"><span class="ico">↻</span> Refresh</button>
-      <div class="refresh-note" id="refresh-note"></div>
-    </div>
-  </div>
-</header>
-<div class="wrap">
-
-  <div id="sec-overview">
-    <div class="rpt-head">
-      <div>
-        <h2>HSI Firmware — team report</h2>
-        <p class="sub" id="ov-asof"></p>
-      </div>
-    </div>
-
-    <div class="ov-canvas">
-      <div class="tile t12 brief-tile" style="--tk:#118DFF;" data-overview-tile="brief">
-        <h3>Morning brief</h3>
-        <p class="cap" id="ov-brief-cap"></p>
-        <div id="ov-brief"></div>
-      </div>
-      <div class="fresh-strip t12" id="ov-fresh" aria-label="How old each data source is"></div>
-      <div class="tile t12 pulse-tile" style="--tk:#1AAB40;" data-overview-tile="pulse">
-        <h3>Live pulse</h3>
-        <p class="cap" id="ov-pulse-cap"></p>
-        <div class="pulse-grid" id="ov-pulse"></div>
-      </div>
-      <div class="tile t12 chg-tile" style="--tk:#9E8FE9;" data-overview-tile="changes">
-        <h3>What changed since your last visit</h3>
-        <p class="cap" id="ov-chg-cap"></p>
-        <div id="ov-changes"></div>
-      </div>
-    </div>
-  </div><!-- /sec-overview -->
-
-  <div id="sec-work" style="display:none;">
-  <div class="stats" id="stats"></div>
-
-  <div class="controls">
-    <div class="row">
-      <div class="grp search-wrap">
-        <span class="lbl">Search</span>
-        <input type="search" id="q" placeholder="Search title, description, jira, context, notes…">
-      </div>
-      <div class="grp">
-        <span class="lbl">Status</span>
-        <div class="dd" id="dd-status">
-          <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-          <div class="dd-panel" id="f-status"></div>
-        </div>
-      </div>
-      <div class="grp" id="grp-category">
-        <span class="lbl">Category</span>
-        <div class="dd" id="dd-category">
-          <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-          <div class="dd-panel" id="f-category"></div>
-        </div>
-      </div>
-      <div class="grp">
-        <span class="lbl">Priority</span>
-        <div class="dd" id="dd-priority">
-          <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-          <div class="dd-panel" id="f-priority"></div>
-        </div>
-      </div>
-    </div>
-    <div class="row" style="margin-top:12px;">
-      <div class="grp">
-        <span class="lbl">Complexity</span>
-        <div class="dd" id="dd-complexity">
-          <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-          <div class="dd-panel" id="f-complexity"></div>
-        </div>
-      </div>
-      <div class="grp">
-        <span class="lbl">Workspace</span>
-        <div class="dd" id="dd-workspace">
-          <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-          <div class="dd-panel" id="f-workspace"></div>
-        </div>
-      </div>
-      <div class="grp">
-        <span class="lbl">Sort by</span>
-        <select id="sort">
-          <option value="priority">Priority</option>
-          <option value="created">Created (newest)</option>
-          <option value="worked">Last worked (recent)</option>
-          <option value="age">Age (oldest)</option>
-          <option value="cost">Est. cost</option>
-          <option value="id">ID</option>
-        </select>
-      </div>
-      <div class="grp">
-        <span class="lbl">Options</span>
-        <div class="chips">
-          <label class="chip on"><input type="checkbox" id="o-hidedone" checked> Hide done/cancelled</label>
-          <label class="chip"><input type="checkbox" id="o-jira"> Has Jira</label>
-          <label class="chip"><input type="checkbox" id="o-ws"> Has workspace</label>
-        </div>
-      </div>
-    </div>
-    <div class="toolbar">
-      <button id="task-bulk-edit" class="btn" style="display:none;" disabled>Edit selected…</button>
-      <div class="grp" style="flex-direction:row; align-items:center; gap:8px;">
-        <span class="lbl" style="color:var(--muted);font-size:11px;">Columns</span>
-        <div class="dd" id="dd-cols">
-          <button type="button" class="dd-btn"><span class="dd-label">Columns</span><span class="dd-caret">▾</span></button>
-          <div class="dd-panel" id="cols"></div>
-        </div>
-      </div>
-      <button class="link" id="reset" style="margin-left:auto;">Reset filters</button>
-    </div>
-  </div>
-
-  <div id="task-selectionbar" class="task-selectionbar" aria-live="polite"></div>
-  <div class="count" id="count"></div>
-  <table id="tbl">
-    <thead><tr id="head"></tr></thead>
-    <tbody id="body"></tbody>
-  </table>
-  </div><!-- /sec-work -->
-
-  <div id="sec-reviews" style="display:none;">
-  <div class="stats" id="rv-stats"></div>
-
-  <div class="controls">
-    <div class="row">
-      <div class="grp search-wrap">
-        <span class="lbl">Search</span>
-        <input type="search" id="rv-q" placeholder="Search feature, PR, repo, author, jira, notes…">
-      </div>
-      <div class="grp">
-        <span class="lbl">State</span>
-        <select id="rv-state" data-filter><option value="">All</option></select>
-      </div>
-      <div class="grp">
-        <span class="lbl">Impact</span>
-        <select id="rv-impact" data-filter><option value="">All</option></select>
-      </div>
-      <div class="grp">
-        <span class="lbl">Author</span>
-        <select id="rv-author" data-filter><option value="">All</option></select>
-      </div>
-      <div class="grp">
-        <span class="lbl">Repo</span>
-        <select id="rv-repo" data-filter><option value="">All</option></select>
-      </div>
-      <div class="grp">
-        <span class="lbl">Options</span>
-        <div class="chips">
-          <label class="chip on"><input type="checkbox" id="rv-hidedone" checked> Hide done/cancelled</label>
-          <label class="chip on" title="Hide reviews that need nothing from me now: my review is posted, or I marked them handled. They come back when something new happens."><input type="checkbox" id="rv-hidehandled" checked> Hide handled</label>
-          <label class="chip"><input type="checkbox" id="rv-hasdraft"> Has review draft</label>
-          <label class="chip" title="New commits, reviews or comments since your last review"><input type="checkbox" id="rv-updated"> Changed since review</label>
-        </div>
-      </div>
-    </div>
-    <div class="toolbar">
-      <button id="review-auto-run" class="btn" style="display:none;" disabled title="Look for open, ready PRs in the HSI repos now and queue an automatic review for each new or updated feature.">✦ Find HSI reviews</button>
-      <button id="review-scan" class="btn" style="display:none;" disabled title="Probe GitHub for the unresolved PRs of the listed open reviews and re-derive their state.">↻ Scan open reviews</button>
-      <span class="ro-note" id="review-scan-note" style="display:none;"></span>
-      <button class="link" id="rv-reset" style="margin-left:auto;">Reset filters</button>
-    </div>
-  </div>
-
-  <div class="count" id="rv-count"></div>
-  <table id="rv-tbl">
-    <thead><tr>
-      <th scope="col" data-col-key="id">ID</th>
-      <th scope="col" data-col-key="feature">Feature</th>
-      <th scope="col" data-col-key="prs">PRs</th>
-      <th scope="col" data-col-key="author">Author</th>
-      <th scope="col" data-col-key="state" data-sort-type="number">State</th>
-      <th scope="col" data-col-key="impact" data-sort-type="number" title="Impact on overall project functionality, assessed by the review (1-5), and the attention it suggests">Impact</th>
-      <th scope="col" data-col-key="verdict" data-sort-type="number" title="What the newest review pass recommends, and what was posted to GitHub">Verdict</th>
-      <th scope="col" data-col-key="review" data-sort-type="date" title="When the newest review pass was written, which pass it is and what it found">Review</th>
-      <th scope="col" data-col-key="jira">Jira</th>
-      <th scope="col" data-col-key="added" data-sort-type="date" title="When the review was added to the portal">Added</th>
-      <th scope="col" data-col-key="age" data-sort-type="number">Age</th>
-      <th scope="col" data-col-key="actions" data-no-sort data-no-resize aria-label="Actions"></th>
-    </tr></thead>
-    <tbody id="rv-body"></tbody>
-  </table>
-  </div><!-- /sec-reviews -->
-  <div id="sec-ws" style="display:none;">
-    <div id="wsview"></div>
-  </div>
-
-  <div id="sec-bugs" style="display:none;">
-    <nav class="tabs" id="bug-tabs"></nav>
-    <div class="stats" id="bug-stats"></div>
-
-    <div class="bug-controls" id="bug-controls">
-      <div class="row">
-        <div class="grp search-wrap">
-          <span class="lbl">Search</span>
-          <input type="search" id="bq" placeholder="Search key, summary, description, root cause, notes…">
-        </div>
-        <div class="grp">
-          <span class="lbl">Signal</span>
-          <div class="chips" id="bug-signals"></div>
-        </div>
-      </div>
-      <div class="row" style="margin-top:12px;">
-        <div class="grp">
-          <span class="lbl">Owner</span>
-          <select id="b-owner" data-filter><option value="">All</option></select>
-        </div>
-        <div class="grp">
-          <span class="lbl">Priority</span>
-          <select id="b-priority" data-filter><option value="">All</option></select>
-        </div>
-        <div class="grp">
-          <span class="lbl">Component</span>
-          <select id="b-component" data-filter><option value="">All</option></select>
-        </div>
-        <div class="grp">
-          <span class="lbl">Family</span>
-          <select id="b-family" data-filter><option value="">All</option></select>
-        </div>
-        <div class="grp">
-          <span class="lbl">Evidence</span>
-          <select id="b-evidence" data-filter title="bug-triage evidence linked to the bug">
-            <option value="">All</option>
-            <option value="ph">🔬 Linked phenomenon</option>
-            <option value="note">📄 Investigation note</option>
-            <option value="mention">… Mentioned in a note</option>
-            <option value="any">Any evidence</option>
-            <option value="none">No evidence</option>
-          </select>
-        </div>
-        <div class="grp">
-          <span class="lbl">Origin</span>
-          <select id="b-origin" data-filter title="Who raised the bug: the customer (aqua-external, customer sightings) or internal">
-            <option value="">All</option>
-            <option value="customer">Customer</option>
-            <option value="internal">Internal</option>
-          </select>
-        </div>
-        <div class="grp">
-          <span class="lbl">Sort by</span>
-          <select id="b-sort">
-            <option value="signal">Signal (worst first)</option>
-            <option value="idle">Idle (longest)</option>
-            <option value="age">Age (oldest)</option>
-            <option value="pings">Pings from Oded (most)</option>
-            <option value="evidence">Triage evidence (most)</option>
-            <option value="priority">Priority</option>
-            <option value="key">Key</option>
-          </select>
-        </div>
-        <div class="grp">
-          <span class="lbl">Options</span>
-          <div class="chips">
-            <label class="chip on"><input type="checkbox" id="b-openonly" checked> Open only</label>
-            <label class="chip"><input type="checkbox" id="b-untriaged"> Untriaged only</label>
-            <label class="chip"><input type="checkbox" id="b-flagged"> Has hygiene flag</label>
-            <label class="chip on"><input type="checkbox" id="b-hidemuted" checked> Hide muted</label>
-          </div>
-        </div>
-      </div>
-      <div class="toolbar">
-        <button id="bug-scan" class="btn" title="Re-read every in-scope bug from Jira into the local mirror. No model, no tokens.">↻ Scan Jira</button>
-        <span class="ro-note" id="bug-scanline"></span>
-        <button class="link" id="b-reset" style="margin-left:auto;">Reset filters</button>
-      </div>
-    </div>
-
-    <div class="bulk-bar" id="b-bulk" hidden>
-      <b id="b-bulk-n"></b>
-      <button class="ci-btn" id="b-bulk-ping" title="Record one more chase from Oded on every ticked bug">📣 +1 ping</button>
-      <select id="b-bulk-state" title="Set the local triage state on every ticked bug (never Jira)"></select>
-      <button class="ci-btn" id="b-bulk-clear">clear</button>
-      <span class="bulk-msg" id="b-bulk-msg"></span>
-    </div>
-    <div class="count" id="bug-count"></div>
-    <table id="bug-tbl">
-      <thead><tr id="bug-head"></tr></thead>
-      <tbody id="bug-body"></tbody>
-    </table>
-    <div id="famview" style="display:none;"></div>
-    <div id="phview" style="display:none;"></div>
-  </div><!-- /sec-bugs -->
-
-  <div id="sec-prs" style="display:none;">
-    <div class="rpt-head">
-      <div>
-        <h2>My feature PRs</h2>
-        <p class="sub" id="pr-asof"></p>
-      </div>
-      <div class="slicer">
-        <button id="pr-collapse" class="btn" title="Collapse or expand the PR rows of every feature">⇱ Collapse all</button>
-        <button id="pr-track" class="btn" title="Track a new feature by hand: a name, an optional description, and its PRs">＋ Track feature</button>
-        <div class="dd pe-menu" title="Open the CI/CD pipeline explorer (Oded's dashboard) on a view"><button type="button" class="dd-btn"><span class="dd-label">⇢ Pipelines</span><span class="dd-caret">▾</span></button><div class="dd-panel" id="pe-menu"></div></div>
-        <button id="pr-scan" class="btn primary" title="Re-probe tracked PRs, sync opted-in Jira tickets assigned to you, retry archived Jira syncs, and retire fully merged features. No model, no tokens.">↻ Scan PRs</button>
-        <button id="pr-scan-sel" class="btn" hidden title="Re-probe selected features and sync their opted-in Jira tickets; archived Jira retries may also run">↻ Scan selected PRs</button>
-        <span id="pr-scan-note" class="ro-note"></span>
-      </div>
-    </div>
-    <div class="kpis" id="pr-kpis"></div>
-    <div class="controls pr-controls">
-      <div class="row">
-        <div class="grp search-wrap">
-          <span class="lbl">Search</span>
-          <input id="pr-q" type="search" placeholder="feature, description, repo">
-        </div>
-        <div class="grp">
-          <span class="lbl">Feature status</span>
-          <div class="dd" id="dd-pr-feature">
-            <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-            <div class="dd-panel" id="pf-feature"></div>
-          </div>
-        </div>
-        <div class="grp">
-          <span class="lbl">Priority</span>
-          <div class="dd" id="dd-pr-priority">
-            <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-            <div class="dd-panel" id="pf-priority"></div>
-          </div>
-        </div>
-        <div class="grp">
-          <span class="lbl">PLDM</span>
-          <div class="dd" id="dd-pr-pldm">
-            <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-            <div class="dd-panel" id="pf-pldm"></div>
-          </div>
-        </div>
-        <div class="grp">
-          <span class="lbl">Repository</span>
-          <div class="dd" id="dd-pr-repo">
-            <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-            <div class="dd-panel" id="pf-repo"></div>
-          </div>
-        </div>
-        <div class="grp">
-          <span class="lbl">PR status</span>
-          <div class="dd" id="dd-pr-prStatus">
-            <button type="button" class="dd-btn"><span class="dd-label">All</span><span class="dd-caret">▾</span></button>
-            <div class="dd-panel" id="pf-prStatus"></div>
-          </div>
-        </div>
-      </div>
-    </div>
-    <div class="count" id="pr-count"></div>
-    <table id="pr-feature-tbl">
-      <thead>
-        <tr>
-          <th class="prf-sel" data-col-key="sel"><input type="checkbox" id="pr-sel-all" title="Select all shown features"></th>
-          <th style="width:36%" data-col-key="feature">Feature</th>
-          <th style="width:10%" data-col-key="priority">Priority</th>
-          <th style="width:13%" data-col-key="state">State</th>
-          <th style="width:7%" data-col-key="prs">PRs</th>
-          <th style="width:9%" data-col-key="added" data-sort-type="date" title="When the feature was first tracked">Added</th>
-          <th style="width:10%" data-col-key="changed" data-sort-type="date" title="Newest change: the latest GitHub update of one of its PRs (as of the last scan) or the latest activity note">Changed</th>
-          <th style="width:15%" data-col-key="actions">Actions</th>
-        </tr>
-      </thead>
-      <tbody id="pr-body"></tbody>
-    </table>
-  </div><!-- /sec-prs -->
-
-  <div id="sec-vm" style="display:none;">
-    <div class="rpt-head">
-      <div>
-        <h2>Machines</h2>
-        <p class="sub" id="vm-asof"></p>
-      </div>
-      <div class="slicer">
-        <select id="vm-target" data-filter><option value="">All targets</option></select>
-        <select id="vm-source" data-filter title="Which runner wrote the job record: mctl delegation, the local fw-flash runner, the local job runner (pilot or ad-hoc), or a job left on a BMC by the retired bmcjob">
-          <option value="">All sources</option>
-          <option value="delegated">Delegated (mctl)</option>
-          <option value="flash">Flash (local runner)</option>
-          <option value="pilot-local">Local job (pilot / ad-hoc)</option>
-          <option value="pilot-bmc">Legacy bmcjob (BMC)</option>
-        </select>
-        <label class="chip"><input type="checkbox" id="vm-livefirst" checked> Live on top</label>
-        <button id="vm-add" class="btn">+ Add machine</button>
-        <button id="vm-console" class="btn" title="Open several machine shells, BMCs and UART consoles at once: Windows Terminal split panes or a browser grid with shared input (broadcast).">&#8862; Console</button>
-        <button id="vm-vms" class="btn" title="Query `octl vm list` for the power state, lease and IP of every EC2 instance. Does not touch the targets over ssh.">&#9741; Check VM status</button>
-        <button id="vm-sync" class="btn" title="Mirror VM and lab-machine job logs into ~/.mctl/jobs. Each target keeps only the newest log per workspace and overwrites it on the next run, so syncing makes an old log openable later.">&#8595; Sync logs</button>
-        <button id="vm-refresh" class="btn primary" title="Refresh job state and logs for every VM and lab-machine target, then re-read EC2 power state. One ssh round trip per machine plus an octl call. No model, no tokens.">&#8635; Refresh status</button>
-        <span id="vm-refresh-note" class="ro-note"></span>
-      </div>
-    </div>
-    <div id="vm-machines"></div>
-    <div id="vm-now"></div>
-    <div class="kpis" id="vm-kpis"></div>
-    <table id="vm-tbl">
-      <thead><tr>
-        <th style="width:8%;">Target</th><th style="width:6%;">Kind</th>
-        <th style="width:19%;">Workspace</th><th style="width:17%;">Command</th>
-        <th style="width:12%;">Started</th><th style="width:7%;">Duration</th>
-        <th style="width:19%;">Status</th><th style="width:12%;">Log</th>
-      </tr></thead>
-      <tbody id="vm-body"></tbody>
-    </table>
-
-  </div><!-- /sec-vm -->
-
-  <div id="sec-raid" style="display:none;">
-    <div class="rpt-head">
-      <div>
-        <h2>RAID log</h2>
-        <p class="sub" id="raid-asof"></p>
-      </div>
-      <div class="slicer">
-        <label class="chip"><input type="checkbox" id="raid-showclosed"> Show closed</label>
-        <button id="raid-new" class="btn primary">+ New row</button>
-      </div>
-    </div>
-    <div class="kpis" id="raid-kpis"></div>
-    <div id="raid-form" class="raid-new" style="display:none;"></div>
-    <table id="raid-tbl">
-      <thead><tr>
-        <th style="width:8%;">ID</th><th style="width:34%;">Title</th>
-        <th style="width:9%;">RAG</th><th style="width:7%;">Score</th>
-        <th style="width:11%;">Owner</th><th style="width:12%;">Due</th>
-        <th style="width:19%;">Status</th>
-      </tr></thead>
-      <tbody id="raid-body"></tbody>
-    </table>
-  </div><!-- /sec-raid -->
-
-  <div id="sec-automations" style="display:none;">
-    <div class="rpt-head">
-      <div>
-        <h2>Automations</h2>
-        <p class="sub" id="automations-asof"></p>
-      </div>
-      <div class="slicer">
-        <select id="au-kind"><option value="">All kinds</option><option value="ai">AI (Claude via ai-run)</option><option value="shell">Shell</option></select>
-        <label class="chip"><input type="checkbox" id="au-enabled-only"> Enabled only</label>
-        <button id="au-new" class="btn primary">+ New automation</button>
-        <button id="au-refresh" class="btn" title="Re-read definitions and run states. Starts nothing.">&#8635; Refresh</button>
-        <span id="au-note" class="ro-note"></span>
-      </div>
-    </div>
-    <div class="kpis" id="au-kpis"></div>
-    <table id="au-tbl">
-      <thead><tr>
-        <th style="width:24%;">Name</th><th style="width:6%;">Kind</th>
-        <th style="width:13%;">Schedule</th><th style="width:13%;">Next run</th>
-        <th style="width:16%;">Last run</th><th style="width:28%;">Actions</th>
-      </tr></thead>
-      <tbody id="au-body"></tbody>
-    </table>
-    <h3 class="au-h3">Runs</h3>
-    <table id="au-runs-tbl">
-      <thead><tr>
-        <th style="width:24%;">Automation</th><th style="width:8%;">Trigger</th>
-        <th style="width:15%;">Started</th><th style="width:9%;">Duration</th>
-        <th style="width:14%;">Status</th><th style="width:30%;">Output</th>
-      </tr></thead>
-      <tbody id="au-runs-body"></tbody>
-    </table>
-  </div><!-- /sec-automations -->
-
-  <div id="sec-team" style="display:none;">
-    <div id="team-root"></div>
-  </div>
-
-  <div id="sec-settings" style="display:none;">
-    <div class="rpt-head">
-      <div>
-        <h2>Settings</h2>
-        <p class="sub">Portal settings are saved on the server and journaled; browser preferences stay in this browser only.</p>
-      </div>
-    </div>
-    <div class="ov-canvas">
-      <div class="tile t7" style="--tk:#118DFF;"><h3>Daily routine</h3>
-        <p class="cap">Portal setting · applies to the maintenance timer and <code>routine.py</code>.</p>
-        <div id="set-routine"></div></div>
-      <div class="tile t5" style="--tk:#6B007B;"><h3>Routine status</h3>
-        <p class="cap">Live from systemd and the latest morning brief.</p>
-        <div id="set-status"></div></div>
-      <div class="tile t12" style="--tk:#12239E;"><h3>AI, machines &amp; notifications</h3>
-        <p class="cap">Portal setting · AI runs (Copilot CLI), browser terminals, the live ssh status link and pop-up notifications.</p>
-        <div id="set-groups"></div></div>
-      <div class="tile t12" style="--tk:#E66C37;"><h3>Display &amp; live behaviour</h3>
-        <p class="cap">Browser preference · saved instantly in this browser.</p>
-        <div id="set-prefs"></div></div>
-    </div>
-  </div>
-</div><!-- /wrap -->
-</div><!-- /portal-main -->
-</div><!-- /portal-shell -->
-
-<script>window.__PORTAL__ = __BOOTDATA__;</script>
-__SCRIPTS__
-</body>
-</html>
-"""
-
 
 def handled_wake_kinds() -> tuple[str, ...]:
     """What brings a handled review back, from Settings > Reviews (handled_back_*)."""
@@ -910,12 +344,6 @@ def vmlog_payload() -> dict:
     if POWER_SCHEDULE is not None:
         POWER_SCHEDULE.wake.set()
     return body
-
-
-def is_pinned_slot(slot: str) -> bool:
-    """True for slots whose manifest default revision is not main."""
-    rec = next((r for r in wm.roster() if r["slot"] == slot), None)
-    return bool(rec and rec["rev"] != "main")
 
 
 def viable_slots() -> list[str]:
@@ -1166,169 +594,12 @@ def term_launch(data: dict, client: str) -> dict:
                               if env.get("SSH_AUTH_SOCK") else {})
 
 
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
 def asset_stamp() -> str:
     """Cache-buster derived from the assets' mtimes."""
-    return str(int(max((ASSETS / n).stat().st_mtime for n in ("portal.css", "pulse.js", "portal.js", "team.js", "flash.js"))))
-
-
-# Oded's CI/CD pipeline explorer (~/odeds_sandbox, pipeline-explorer.service).
-# The portal only deep-links into it; it never calls it.
-PIPELINE_EXPLORER_URL = os.environ.get("PIPELINE_EXPLORER_URL", "http://127.0.0.1:8080")
-
-# Platform DevOps surfaces (see the devops-expert skill). The portal deep-links
-# into Grafana / the Platform portal and runs a few read-only octl queries.
-GRAFANA_URL = os.environ.get("GRAFANA_URL", "https://grafana.elmnt.local").rstrip("/")
-PLATFORM_URL = os.environ.get("PLATFORM_URL", "https://portal.ai.elmnt.local").rstrip("/")
-OCTL_PROJECT = os.environ.get("PORTAL_OCTL_PROJECT", "iridium")
-OCTL_MANIFEST = os.environ.get("PORTAL_OCTL_MANIFEST", "psoc-fw-ci")
-DEVOPS_SKILL_DIR = Path.home() / ".copilot/skills/devops-expert"
-GRAFANA_DASHBOARDS = {
-    "ci_build_overview": ("CI Build Overview", "/d/ci-build-overview"),
-    "ci_failure_reasons": ("CI Failure Reasons", "/d/ci-failure-reasons"),
-    "merge_queue_health": ("Merge Queue Health", "/d/merge-queue-health"),
-    "workflow_general": ("Workflow general view", "/d/df0453g684wzkf/workflow-general-view"),
-    "tests_results": ("Tests results", "/d/begsnb827dse8d/tests-results"),
-    "update_manifest": ("Update manifest", "/d/ce4fbxj65q6f4s2/update-manifest"),
-    "integration_manifest": ("Integration manifest", "/d/devkmoy145edcc/integration-manifest"),
-    "pldm_queue": ("PLDM job queue", "/d/pldm-job-queue-v1/pldm-job-queue"),
-    "ec2_autostop": ("EC2 auto-stop monitor", "/d/ec2-auto-stop-monitor"),
-    "ec2_cost": ("EC2 personal VM cost", "/d/ec2-personal-usage-cost/ec2-personal-vm-usage-cost?from=now/M&to=now"),
-    "alerts": ("Alerts overview", "/d/alerts-overview/alerts-overview?orgId=1&var-datasource=P4169E866C3094E38"),
-    "runner_details": ("Runner details", "/d/ce4fbxj65q6f4b/runner-details"),
-    "job_lookup": ("Runner dispatcher job lookup", "/d/runner-dispatcher-lookup/runner-dispatcher-e28094-job-lookup?orgId=1&var-dc_job=dc"),
-}
-_PR_URL_RE = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$")
-_JOB_URL_RE = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+/job/\d+$")
-_DEVOPS_CACHE: dict[str, tuple[float, dict]] = {}
-_DEVOPS_LOCK = threading.Lock()
-
-
-def grafana_links() -> dict:
-    return {key: {"title": title, "url": GRAFANA_URL + path}
-            for key, (title, path) in GRAFANA_DASHBOARDS.items()}
-
-
-def _devops_cached(key: str, ttl: float, fn) -> dict:
-    now = time.time()
-    with _DEVOPS_LOCK:
-        hit = _DEVOPS_CACHE.get(key)
-        if hit and now - hit[0] < ttl:
-            return hit[1]
-    value = fn()
-    with _DEVOPS_LOCK:
-        _DEVOPS_CACHE[key] = (time.time(), value)
-        if len(_DEVOPS_CACHE) > 256:
-            for k in sorted(_DEVOPS_CACHE, key=lambda k: _DEVOPS_CACHE[k][0])[:64]:
-                _DEVOPS_CACHE.pop(k, None)
-    return value
-
-
-def grafana_health() -> dict:
-    """Unauthenticated Grafana /api/health probe, cached for 60s."""
-    def probe() -> dict:
-        import ssl
-        import urllib.request
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE   # internal CA; read-only health probe
-        try:
-            with urllib.request.urlopen(GRAFANA_URL + "/api/health", timeout=4, context=ctx) as r:
-                body = json.loads(r.read(4096).decode() or "{}")
-            return {"ok": body.get("database") == "ok", "version": body.get("version"),
-                    "checked_at": ai.now_iso()}
-        except (OSError, ValueError) as error:
-            return {"ok": False, "error": str(error)[:200], "checked_at": ai.now_iso()}
-    return _devops_cached("grafana-health", 60, probe)
-
-
-def _octl(args: list[str], timeout: int = 90) -> tuple[int, str, str]:
-    try:
-        cp = subprocess.run(["octl", *args], capture_output=True, text=True, timeout=timeout,
-                            stdin=subprocess.DEVNULL)
-        return cp.returncode, cp.stdout, cp.stderr
-    except FileNotFoundError:
-        return 127, "", "octl not found on PATH"
-    except subprocess.TimeoutExpired:
-        return 124, "", f"octl timed out after {timeout}s"
-
-
-def pr_stage(url: str) -> dict:
-    """Which artifact versions contain a PR and their integration status (read-only)."""
-    if not _PR_URL_RE.match(url or ""):
-        raise ValueError("expected https://github.com/<owner>/<repo>/pull/<n>")
-
-    def query() -> dict:
-        rc, out, err = _octl(["artifacts", "versions", "--pr", url, "-p", OCTL_PROJECT,
-                              "-m", OCTL_MANIFEST, "--top", "5", "-o", "json"])
-        base = {"url": url, "project": OCTL_PROJECT, "manifest": OCTL_MANIFEST,
-                "checked_at": ai.now_iso()}
-        if rc != 0:
-            return {**base, "ok": False, "error": (err or out).strip()[-600:] or f"octl exit {rc}"}
-        try:
-            raw = json.loads(out or "[]")
-        except ValueError:
-            return {**base, "ok": False, "error": "unparseable octl output", "raw": out[-2000:]}
-        rows = raw if isinstance(raw, list) else raw.get("versions") or raw.get("items") or []
-        versions = [{"version": r.get("Version") or r.get("version"),
-                     "status": r.get("IntegrationStatus") or r.get("integration_status"),
-                     "cd_manifests": r.get("CDManifests") or r.get("cd_manifests") or []}
-                    for r in rows if isinstance(r, dict)]
-        if not versions:
-            stage = "not-in-version"
-        elif any(v["status"] == "Passed" for v in versions):
-            stage = "integration-passed"
-        elif any(v["status"] == "Failed" for v in versions):
-            stage = "integration-failed"
-        else:
-            stage = "integration-pending"
-        if any(v["cd_manifests"] for v in versions):
-            stage = "in-cd"
-        return {**base, "ok": True, "stage": stage, "versions": versions}
-    return _devops_cached("stage:" + url, 300, query)
-
-
-def _job_grafana_links(job_url: str) -> dict:
-    from urllib.parse import quote
-    run_url = job_url.split("/job/")[0]
-    return {"runner_details": GRAFANA_URL + GRAFANA_DASHBOARDS["runner_details"][1]
-            + "?var-workflow_link=" + quote(run_url + "/attempts/1", safe=""),
-            "job_lookup": GRAFANA_URL + GRAFANA_DASHBOARDS["job_lookup"][1]
-            + "&var-job_link=" + quote(job_url, safe="")}
-
-
-def sherlock(job_url: str) -> dict:
-    """`octl workflow sherlock` failure classification for one job (read-only)."""
-    if not _JOB_URL_RE.match(job_url or ""):
-        raise ValueError("expected https://github.com/<o>/<r>/actions/runs/<run>/job/<job>")
-
-    def query() -> dict:
-        rc, out, err = _octl(["workflow", "sherlock", job_url], timeout=180)
-        text = (out or "").strip()
-        result = {"job": job_url, "ok": rc == 0, "checked_at": ai.now_iso(),
-                  "links": _job_grafana_links(job_url), "raw": text[-6000:]}
-        if rc != 0:
-            result["error"] = (err or out).strip()[-600:] or f"octl exit {rc}"
-            return result
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                result["classification"] = {k: parsed[k] for k in parsed
-                                            if isinstance(parsed[k], (str, int, float, bool))}
-        except ValueError:
-            fields = {}
-            for line in text.splitlines():
-                m = re.match(r"^\s*([A-Za-z][\w /-]{1,30}):\s+(.+)$", line)
-                if m and m.group(1).strip().lower() not in fields:
-                    fields[m.group(1).strip().lower()] = m.group(2).strip()[:300]
-            result["classification"] = fields
-        return result
-    return _devops_cached("sherlock:" + job_url, 900, query)
-
-
-def sherlock_cached(job_url: str) -> dict | None:
-    with _DEVOPS_LOCK:
-        hit = _DEVOPS_CACHE.get("sherlock:" + job_url)
-    return hit[1] if hit else None
+    return str(max((ASSETS / name).stat().st_mtime_ns for name in ASSET_NAMES) // 1_000_000)
 
 
 def _journal_automation(detail: str, status: str = "completed") -> None:
@@ -1367,9 +638,9 @@ def boot_payload(tasks: list[dict], wd: dict) -> str:
         "vmlog": vmlog_payload(),
         "automations": automations_payload(),
         "team": team_api.payload(),
-        "explorer": {"url": PIPELINE_EXPLORER_URL.rstrip("/")},
-        "grafana": {"url": GRAFANA_URL, "dashboards": grafana_links()},
-        "platform": {"url": PLATFORM_URL},
+        "explorer": {"url": devops.PIPELINE_EXPLORER_URL.rstrip("/")},
+        "grafana": {"url": devops.GRAFANA_URL, "dashboards": devops.grafana_links()},
+        "platform": {"url": devops.PLATFORM_URL},
         "settings": portal_settings.payload(include_status=False),
     }, ensure_ascii=False).replace("</", "<\\/")
 
@@ -1941,12 +1212,50 @@ def _is_dirty(repo_dir: Path) -> bool:
     return bool(r.stdout.strip())
 
 
+def _reach_pr_head(repo_dir: Path, branch: str, pr_number: int | None) -> tuple[bool, str]:
+    """Bring the checked-out ``branch`` to the PR's head on GitHub.
+
+    An existing local branch is as old as the last time it was used, so being on
+    it proves nothing. It moves only when nothing is lost: a fast-forward, or a
+    rewritten PR whose old head was itself fetched from origin. Local-only
+    commits stay, and the detail says that this is not the PR's head.
+    """
+    if not pr_number:
+        return True, f"on {branch}"
+    # Every head origin/<branch> has had here ("old new ..." per line of its reflog; git
+    # reflog itself hides the first old one): commits known to be on GitHub.
+    log = repo_dir / _git(repo_dir, "rev-parse", "--git-path",
+                          f"logs/refs/remotes/origin/{branch}", timeout=15).stdout.strip()
+    pushed = ({sha for line in log.read_text(errors="replace").splitlines()
+               for sha in line.split()[:2]} if log.is_file() else set())
+    fetched = _git(repo_dir, "fetch", "origin", f"+refs/pull/{int(pr_number)}/head", timeout=180)
+    head = _git(repo_dir, "rev-parse", "--verify", "FETCH_HEAD^{commit}", timeout=15).stdout.strip()
+    if fetched.returncode or not head:
+        why = (fetched.stderr.strip() or "fetch failed").splitlines()[-1]
+        return False, f"on {branch}, but the head of PR #{pr_number} could not be read: {why}"
+    local = _git(repo_dir, "rev-parse", "HEAD", timeout=15).stdout.strip()
+    at = f"on {branch} @ {head[:12]}"
+    if local == head:
+        return True, at
+    behind = _git(repo_dir, "merge-base", "--is-ancestor", local, head, timeout=30).returncode == 0
+    if behind or local in pushed:
+        moved = _git(repo_dir, *(("merge", "--ff-only", "--quiet", head) if behind
+                                 else ("reset", "--keep", "--quiet", head)), timeout=120)
+        if moved.returncode == 0:
+            return True, at + f" (was {local[:12]})"
+        why = (moved.stderr.strip() or "update failed").splitlines()[-1]
+        return False, f"{branch} could not be moved to the head of PR #{pr_number}: {why}"
+    count = _git(repo_dir, "rev-list", "--count", f"{head}..{local}", timeout=30).stdout.strip()
+    return True, (f"on {branch} @ {local[:12]} with {count or 'some'} local commit(s) kept; "
+                  f"NOT at the head of PR #{pr_number} ({head[:12]})")
+
+
 def _checkout_pr_branch(repo_dir: Path, branch: str, pr_number: int | None) -> tuple[bool, str]:
-    """Fetch + checkout a PR branch; fall back to pull/<n>/head. Non-destructive."""
+    """Check a PR branch out at the PR's current head; fall back to pull/<n>/head."""
     _git(repo_dir, "fetch", "origin", branch, timeout=180)
     r = _git(repo_dir, "checkout", branch, timeout=60)
     if r.returncode == 0:
-        return True, f"on {branch}"
+        return _reach_pr_head(repo_dir, branch, pr_number)
     if pr_number:
         f = _git(repo_dir, "fetch", "origin",
                  f"pull/{pr_number}/head:{branch}", timeout=180)
@@ -2013,12 +1322,12 @@ def _try_snapshot_restore(ws_dir: Path, worktrees: list, pr_by_repo: dict,
         if pr:
             seen.add(key)
             exp = pr.get("branch") or ""
-            ok = bool(exp) and cur == exp
+            ok, detail = ((False, f"expected {exp}, on {cur}") if not exp or cur != exp
+                          else _reach_pr_head(repo_dir, exp, pr.get("pr_number")))
             add_repo({"name": pr.get("repo") or f"{key[0]}/{key[1]}",
                       "role": "review",
                       "action": "checked-out" if ok else "error",
-                      "detail": (f"on {cur} (snapshot)" if ok
-                                 else f"expected {exp}, on {cur}")})
+                      "detail": detail})
         else:
             if not key or cur == "HEAD":
                 continue
@@ -2071,83 +1380,6 @@ def _octl_ws_root(ws_dir: Path) -> Path:
         if r.name == "fw":
             return r
     return roots[0]
-
-
-def _find_ssh_auth_sock() -> str | None:
-    """Locate an ssh-agent socket that actually has an identity loaded.
-
-    The dashboard runs as a systemd user service, whose `SSH_AUTH_SOCK` may
-    point at an empty gpg-agent emulation while the user's real, key-bearing
-    agent lives at a per-login `/tmp/ssh-*/agent.*` path. Probe every candidate
-    with `ssh-add -l` and return the first one that reports a key, so git auth
-    works without the user pre-loading anything into a specific agent.
-    """
-    import glob
-    xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    candidates = []
-    if os.environ.get("SSH_AUTH_SOCK"):
-        candidates.append(os.environ["SSH_AUTH_SOCK"])
-    candidates += sorted(glob.glob("/tmp/ssh-*/agent.*"), reverse=True)
-    candidates += [f"{xdg}/ssh-agent.socket", f"{xdg}/keyring/ssh",
-                   f"{xdg}/gnupg/S.gpg-agent.ssh"]
-    seen = set()
-    for sock in candidates:
-        if sock in seen or not os.path.exists(sock):
-            continue
-        seen.add(sock)
-        try:
-            r = subprocess.run(["ssh-add", "-l"], env=dict(os.environ, SSH_AUTH_SOCK=sock),
-                               capture_output=True, text=True, timeout=10, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if r.returncode == 0 and r.stdout.strip():
-            return sock
-    return None
-
-
-def _sync_octl_roots(ws_dir: Path, upd, add_repo) -> tuple[int, int, str]:
-    """Run `octl ws sync` in every repo-tool root under a slot, one at a time,
-    reporting each directory to the job as it starts and finishes so the UI
-    banner can narrate progress instead of going silent for the whole batch.
-
-    Returns (ok_count, total_roots, combined output across all roots).
-    """
-    roots = _octl_ws_roots(ws_dir)
-    ok_n = 0
-    chunks = []
-    # Without a usable SSH agent, git falls back to the identity file and
-    # blocks on a passphrase prompt with no tty to answer it — BatchMode
-    # turns that into an immediate failure instead of a multi-minute hang.
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0",
-               GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10")
-    # Point git at whichever agent actually holds a key (the service's own
-    # SSH_AUTH_SOCK is often an empty gpg-agent emulation).
-    sock = _find_ssh_auth_sock()
-    if sock:
-        env["SSH_AUTH_SOCK"] = sock
-    for i, root in enumerate(roots, 1):
-        label = str(root.relative_to(ws_dir)) if root != ws_dir else "."
-        upd(current=f"octl ws sync · {label} ({i}/{len(roots)})")
-        try:
-            r = subprocess.run([_octl_bin(), "ws", "sync"], cwd=str(root), env=env,
-                                capture_output=True, text=True, timeout=120, check=False)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            add_repo({"name": label, "role": "sync", "action": "error",
-                      "detail": f"failed to run: {e}"})
-            chunks.append(f"== {label} ==\n{e}")
-            continue
-        out = (r.stdout or "") + (r.stderr or "")
-        chunks.append(f"== {label} ==\n{out}")
-        if r.returncode == 0:
-            ok_n += 1
-            add_repo({"name": label, "role": "sync", "action": "checked-out",
-                      "detail": "synced"})
-        else:
-            tail = [ln for ln in out.splitlines() if ln.strip()][-1:] or ["see output"]
-            add_repo({"name": label, "role": "sync", "action": "error",
-                      "detail": f"exited {r.returncode}: {tail[0][:150]}"})
-    return ok_n, len(roots), "\n".join(chunks)[-8000:]
-
 
 
 def run_workspace_alignment(job: dict, store_lock=None) -> None:
@@ -2316,21 +1548,6 @@ def run_workspace_alignment(job: dict, store_lock=None) -> None:
             store_lock.release()
 
 
-def run_workspace_reset(job: dict, store_lock=None) -> None:
-    """Compatibility worker using guarded return-to-revision and Sync."""
-    try:
-        wm.workspace_request(job["slot"], "free")
-        with (store_lock or _threading.Lock()):
-            ok, msg = apply_workspace_edit(job["slot"], {"action": "free"})
-        if not ok:
-            raise ValueError(msg)
-        status, message = "done", "returned to manifest revisions and synced"
-    except ValueError as e:
-        status, message = "error", str(e)
-    with ALIGN_LOCK:
-        job.update(status=status, message=message, current=None, finished=wm.stamp())
-
-
 # ----------------------------------------------------------------------------
 # PLDM (Palladium) test submission
 # ----------------------------------------------------------------------------
@@ -2362,7 +1579,27 @@ def _unpushed(repo_dir: Path) -> str | None:
 
 
 def run_pldm_submit(job: dict) -> None:
-    """Background worker: align a slot to a feature's PRs and enqueue a PLDM job."""
+    """Background worker: align a slot to a feature's PRs and enqueue a PLDM job.
+
+    Whatever goes wrong, the reserved workspace is freed and the job settles.
+    """
+    try:
+        _run_pldm_submit(job)
+    except Exception as error:                                   # noqa: BLE001
+        logging.exception("PLDM submission failed")
+        sent = " after the build was dispatched; check the PLDM queue before retrying" \
+            if job.get("dispatched") else ""
+        with ALIGN_LOCK:
+            job.update(status="error", current=None, finished=tm.NOW,
+                       message=f"failed{sent}: {error}")
+    finally:
+        if job.get("held"):
+            wm.release(job["slot"])
+            with ALIGN_LOCK:
+                job["held"] = False
+
+
+def _run_pldm_submit(job: dict) -> None:
     def upd(**kw):
         with ALIGN_LOCK:
             job.update(kw)
@@ -2453,6 +1690,7 @@ def run_pldm_submit(job: dict) -> None:
         tail = [ln for ln in out.splitlines() if ln.strip()][-1:] or ["see output"]
         return fail(f"octl exited {r.returncode}: {tail[0][:200]}")
 
+    upd(dispatched=True)
     m = _RUN_URL_RE.search(out)
     url = m.group(0) if m else ""
     detail = f"{job['display_name']} · {url or 'run URL not printed'} · updated {tm.TODAY}"
@@ -2999,9 +2237,9 @@ def ai_section_data(section: str, private: bool) -> Any:
     if section == "team":
         return team_api.payload("private" if private else "shared", None)
     if section == "devops":
-        return {"grafana_url": GRAFANA_URL, "grafana": grafana_links(),
-                "platform_url": PLATFORM_URL, "octl_project": OCTL_PROJECT,
-                "octl_manifest": OCTL_MANIFEST, "skill": str(DEVOPS_SKILL_DIR)}
+        return {"grafana_url": devops.GRAFANA_URL, "grafana": devops.grafana_links(),
+                "platform_url": devops.PLATFORM_URL, "octl_project": devops.OCTL_PROJECT,
+                "octl_manifest": devops.OCTL_MANIFEST, "skill": str(devops.DEVOPS_SKILL_DIR)}
     raise ValueError("unknown section")
 
 
@@ -3122,8 +2360,8 @@ def run_ai_job(job: dict) -> None:
             label = AI_SECTIONS[run["section"]]
             focus = run["focus"]
             if run["section"] == "devops":
-                focus = (f"Answer from the devops-expert skill: read {DEVOPS_SKILL_DIR}/SKILL.md "
-                         f"and the relevant {DEVOPS_SKILL_DIR}/references/*.md first. "
+                focus = (f"Answer from the devops-expert skill: read {devops.DEVOPS_SKILL_DIR}/SKILL.md "
+                         f"and the relevant {devops.DEVOPS_SKILL_DIR}/references/*.md first. "
                          + (focus or "")).strip()
             prompt = (ai.explain_prompt(run["section"], label, text, read_at, cut, focus)
                       if run["kind"] == "explain" else
@@ -3134,7 +2372,7 @@ def run_ai_job(job: dict) -> None:
         argv = ai.build_argv(prompt, model=cfg["model"], profile=run.get("profile") or "read",
                              allow_reads=cfg["allow_jira_github_reads"],
                              resume=run.get("resume"),
-                             read_dirs=((str(DEVOPS_SKILL_DIR),)
+                             read_dirs=((str(devops.DEVOPS_SKILL_DIR),)
                                         if run.get("section") == "devops" else ()))
         timeout = max(cfg["timeout_s"], 600) if run["kind"] == "ci-triage" else cfg["timeout_s"]
         with ai_cancellable(job) as cancel:
@@ -3374,7 +2612,7 @@ def start_ci_triage(feature_id, force: bool = False) -> dict:
     known = {}
     for p in feature.get("prs") or []:
         for u in p.get("failed_runs") or []:
-            hit = sherlock_cached(u) if isinstance(u, str) and _JOB_URL_RE.match(u) else None
+            hit = devops.sherlock_cached(u) if isinstance(u, str) and devops._JOB_URL_RE.match(u) else None
             if hit and hit.get("ok"):
                 known[u] = hit.get("classification") or hit.get("raw", "")[-1500:]
     if known:
@@ -3539,17 +2777,26 @@ def pick_review_workspace(tid: str, need: dict, exclude: set[str] | None = None)
             raise ValueError(f"{tid} holds {rec['label']}, which cannot review "
                              f"{_need_text(need)}: {why}; free it in Workspaces first")
         return rec, True
-    busy, unfit = [], []
+    # A queued review holds its workspace only once it runs; until then it is promised.
+    # A scan waits for such a workspace, a review asked for by hand queues behind it.
+    promised = [job.get("ws_slot") for other, job in _live_auto_reviews().items() if other != tid]
+    busy, unfit, behind = [], [], []
     for rec in wm.roster(cached_only=True):
         if rec.get("purpose") != "review":
             continue
         why = review_workspace_mismatch(rec, need)
         if why:
             unfit.append(f"{rec['label']}: {why}")
-        elif rec["slot"] in (exclude or ()) or not wm.is_free(rec["slot"]):
+        elif rec["slot"] in (exclude or ()):
+            busy.append(rec["label"])
+        elif rec["slot"] in promised:
+            (behind if exclude is None else busy).append(rec if exclude is None else rec["label"])
+        elif not wm.is_free(rec["slot"]):
             busy.append(rec["label"])
         else:
             return rec, False
+    if behind:
+        return min(behind, key=lambda rec: promised.count(rec["slot"])), False
     if busy:
         raise WorkspaceBusy(f"every review workspace with {_need_text(need)} is busy ("
                             + ", ".join(busy) + ")")
@@ -4238,7 +3485,14 @@ def _review_outcome(draft: dict) -> str:
     if not summary:
         return "review registered without a findings file (it can be viewed, not posted)"
     scores = [entry.get("score") for entry in (summary.get("impact") or {}).values()]
-    verdicts = sorted(set((summary.get("verdicts") or {}).values()))
+    by_pr = summary.get("verdicts") or {}
+    verdicts = sorted(set(by_pr.values()))
+    if len(verdicts) > 1:                        # mixed: say which PR got which
+        verdicts = [", ".join(
+            f"{verdict} for " + ", ".join(
+                re.sub(r".*/([^/]+)/pull/(\d+)/?$", r"\1#\2", url)
+                for url, value in by_pr.items() if value == verdict)
+            for verdict in verdicts)]
     count = sum((summary.get("counts") or {}).values())
     return (f"review registered: {count} finding(s), "
             f"recommends {' / '.join(verdicts) or 'no verdict'}, impact {max(scores, default='?')}")
@@ -4277,8 +3531,13 @@ def run_auto_review(job: dict) -> None:
         step("", "", "error", left)
         return left
 
-    def close(state: str, message: str, rec: dict | None = None, draft: dict | None = None) -> None:
-        """Record the outcome on the review, free the workspace, finish the job."""
+    def close(state: str, message: str, rec: dict | None = None, draft: dict | None = None,
+              refund: str = "") -> None:
+        """Record the outcome on the review, free the workspace, finish the job.
+
+        ``refund``: why the review never ran ("busy" or "environment"); such a
+        failure does not use up one of its attempts.
+        """
         step("", "", "done" if state == "done" else "error", message)
         left = release(rec) if rec is not None and held else ""
         posted = ""
@@ -4294,9 +3553,13 @@ def run_auto_review(job: dict) -> None:
                 posted = f"automatic posting failed: {error}"
         detail = "; ".join(part for part in (message, posted, left) if part)
         try:
-            tm.set_auto_review(tid, state, detail, slot=slot if left else "")
+            tm.set_auto_review(tid, state, detail, slot=slot if left else "", refund=refund)
             if state != "skipped":
                 tm_note(tid, f"automatic review: {detail}")
+            down = review_auto.outage(tm.load()["tasks"]) if refund == "environment" else None
+            if down and down["failures"] == review_auto.OUTAGE_AFTER:
+                EVENTS.publish("queue", "Automatic reviews are down",
+                               outage_text(down)[:300], "bad", "#reviews")
         except (LookupError, ValueError):
             pass
         with ALIGN_LOCK:
@@ -4314,25 +3577,27 @@ def run_auto_review(job: dict) -> None:
             target = wm.record(slot)
             need = job["need"]
             if not held and not wm.is_free(slot):
-                return close("failed", f"{target['label']} was taken while the review was queued")
+                return close("failed", f"{target['label']} was taken while the review was queued",
+                             refund="busy")
             step("sync", f"Syncing {target['label']} to the latest {need['revision']}")
             sub = _wait_action(start_workspace_job("sync", slot, {}))
             if sub.get("status") != "done":
                 return close("failed", f"sync of {target['label']} failed: "
                                        f"{sub.get('message') or sub.get('status')}",
-                             target if held else None)
+                             target if held else None, refund="environment")
             # Re-read after the sync: it may have moved the deployed manifest.
             why = review_workspace_mismatch(target, need)
             if why:
                 return close("failed", f"{target['label']} cannot review {_need_text(need)}: {why}",
-                             target if held else None)
+                             target if held else None, refund="environment")
             if not held:
                 step("occupy", f"Occupying {target['label']}")
                 sub = _wait_action(start_workspace_job("occupy", slot, {
                     "action": "occupy", "type": "task", "task_id": tid, "align": False}))
                 if sub.get("status") != "done":
                     return close("failed", f"{target['label']} could not be occupied: "
-                                           f"{sub.get('message') or sub.get('status')}")
+                                           f"{sub.get('message') or sub.get('status')}",
+                                 refund="environment")
                 held = True
             rec = target
             if cancel.is_set():
@@ -4416,6 +3681,11 @@ def run_auto_review(job: dict) -> None:
     except Exception as error:                                   # noqa: BLE001
         logging.exception("automatic review of %s failed", tid)
         close("failed", str(error), rec or (wm.record(slot) if held else None))
+
+
+def outage_text(down: dict) -> str:
+    return (f"{down['failures']} automatic review(s) in a row could not prepare a workspace: "
+            f"{down['cause']}")
 
 
 def reconcile_auto_reviews() -> list[str]:
@@ -4529,13 +3799,20 @@ def run_auto_review_scan(job: dict) -> None:
         running, started, claimed = len(_live_auto_reviews()), 0, set()
         day_left = cfg["auto_max_per_day"] - tm.auto_review_starts()
         day_spent = _day_budget_spent(cfg)
-        for number, feature in enumerate(found["features"], 1):
-            upd(current=f"{feature['key']} ({number}/{len(found['features'])})", scanned=number)
+        # While workspaces cannot be prepared, one review per run tests whether they can again.
+        down = review_auto.outage(data["tasks"])
+        per_run = min(1, cfg["auto_max_per_run"]) if down else cfg["auto_max_per_run"]
+        tracked_by, taken = {}, set()
+        for feature in found["features"]:
             tracking = [tasks[tid] for tid in dict.fromkeys(
                 index.get((pr["owner"], pr["repo"], pr["pr_number"])) for pr in feature["prs"])
                 if tid in tasks]
-            task = next((t for t in tracking if t.get("status") not in ("done", "cancelled")),
-                        tracking[0] if tracking else None)
+            tracked_by[feature["key"]] = next(
+                (t for t in tracking if t.get("status") not in ("done", "cancelled")),
+                tracking[0] if tracking else None)
+        for number, feature in enumerate(review_auto.order(found["features"], tracked_by), 1):
+            upd(current=f"{feature['key']} ({number}/{len(found['features'])})", scanned=number)
+            task = tracked_by[feature["key"]]
             kind, _ = review_auto.ignored(feature, cfg)
             if kind == "base" or (kind == "old" and task is None):
                 left_out[kind] = left_out.get(kind, 0) + 1
@@ -4561,7 +3838,7 @@ def run_auto_review_scan(job: dict) -> None:
             if day_spent:
                 row(feature, "later", day_spent)
                 continue
-            if started >= cfg["auto_max_per_run"]:
+            if started >= per_run:
                 row(feature, "later", f"this run already started {started} review(s)")
                 continue
             if day_left - started <= 0:
@@ -4621,6 +3898,7 @@ def run_auto_review_scan(job: dict) -> None:
                 row(feature, "skipped", f"{tid}: {error}")
                 continue
             claimed.add(queued["slot"])
+            taken.add(feature["key"])
             started += 1
             row(feature, "queued", f"{tid}: {len(prs)} PR(s) in {queued['workspace']}"
                 + (f"; {why}" if why else ""))
@@ -4642,10 +3920,18 @@ def run_auto_review_scan(job: dict) -> None:
         parts.append(f"{left_out['base']} on " + ", ".join(cfg["auto_skip_bases"]) + " left out")
     for problem in found["errors"]:
         row({"key": "GitHub"}, "error", problem)
-    upd(status="error" if found["errors"] and not found["features"] else "done",
+    if down:
+        parts.insert(0, "Automatic reviews are down: " + outage_text(down)
+                     + ". One review per run tests whether they work again")
+    never = sum(1 for f in found["features"] if f["key"] not in taken
+                and not (tracked_by[f["key"]] or {}).get("review_drafts")
+                and not review_auto.ignored(f, cfg)[0])
+    if never and not dry:
+        parts.append(f"{never} never reviewed")
+    upd(status="error" if down or (found["errors"] and not found["features"]) else "done",
         finished=tm.NOW, current=None, message=" · ".join(parts),
         result={"features": len(found["features"]), "started": done, "dry_run": dry,
-                "left_out": left_out})
+                "left_out": left_out, "outage": down, "never_reviewed": never})
 
 
 def live_payload() -> dict:
@@ -5165,27 +4451,6 @@ def start_alignment_job(task_id: str, slot_root: str, store_lock=None) -> str:
     return enqueue_action(job)
 
 
-def start_reset_job(slot_root: str, store_lock=None) -> str:
-    """Compatibility entry point for guarded Free."""
-    return start_workspace_job("free", slot_root, store_lock=store_lock)
-
-
-def run_workspace_sync(job: dict) -> None:
-    """Compatibility worker using the same guarded Sync as the portal."""
-    try:
-        wm.workspace_request(job["slot"], "sync")
-        status, message = "done", "synced"
-    except ValueError as e:
-        status, message = "error", str(e)
-    with ALIGN_LOCK:
-        job.update(status=status, message=message, current=None, finished=wm.stamp())
-
-
-def start_sync_job(slot_root: str) -> str:
-    """Compatibility entry point for guarded Sync."""
-    return start_workspace_job("sync", slot_root)
-
-
 WORKSPACE_BUSY: set[str] = set()
 
 
@@ -5468,8 +4733,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
         def _send(self, code, body, ctype="application/json"):
             data = body.encode() if isinstance(body, str) else body
+            packed = (len(data) > 2048 and ctype.startswith(("text/", "application/j"))
+                      and "gzip" in (getattr(self, "headers", None) or {}).get("Accept-Encoding", ""))
+            if packed:
+                data = gzip.compress(data, 4, mtime=0)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            if packed:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            if code == 200 and self.path.startswith("/assets/"):
+                # The page names each asset with its version; that exact URL never changes.
+                current = self.path.endswith(f"?v={asset_stamp()}")
+                self.send_header("Cache-Control",
+                                 "private, max-age=31536000, immutable" if current else "no-cache")
             self.send_header("Content-Length", str(len(data)))
             if (self.path.startswith(("/api/team", "/api/vm-sat"))
                     or self.path in ("/", "/index.html")):
@@ -5633,11 +4910,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 query = parse_qs(urlparse(self.path).query)
                 try:
                     if route == "/api/grafana-health":
-                        body = {**grafana_health(), "url": GRAFANA_URL}
+                        body = {**devops.grafana_health(), "url": devops.GRAFANA_URL}
                     elif route == "/api/pr-stage":
-                        body = pr_stage(query.get("url", [""])[0])
+                        body = devops.pr_stage(query.get("url", [""])[0])
                     else:
-                        body = sherlock(query.get("job", [""])[0])
+                        body = devops.sherlock(query.get("job", [""])[0])
                 except ValueError as error:
                     return self._send(400, json.dumps({"error": str(error)}))
                 return self._send(200, json.dumps(body))
@@ -5694,10 +4971,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             if self.path == "/api/tasks":
                 with lock:
                     wd = wm.load()
-                    return self._send(200, json.dumps(
-                        {"tasks": _annotate_tasks(tm.load()["tasks"], wd),
-                         "workspaces": ws_ui_payload(wd, cached_only=True)},
-                        ensure_ascii=False))
+                    body = {"tasks": _annotate_tasks(tm.load()["tasks"], wd),
+                            "workspaces": ws_ui_payload(wd, cached_only=True)}
+                return self._send(200, json.dumps(body, ensure_ascii=False))
             if urlparse(self.path).path == "/api/team":
                 query = parse_qs(urlparse(self.path).query)
                 audience = query.get("audience", ["shared"])[0]
@@ -5728,10 +5004,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     return self._send(400, json.dumps({"error": str(e)}))
             if self.path == "/api/bugs":
                 with lock:
-                    return self._send(200, json.dumps(bug_payload(), ensure_ascii=False))
+                    body = bug_payload()
+                return self._send(200, json.dumps(body, ensure_ascii=False))
             if self.path == "/api/triage":
                 with lock:
-                    return self._send(200, json.dumps(triage_payload(), ensure_ascii=False))
+                    body = triage_payload()
+                return self._send(200, json.dumps(body, ensure_ascii=False))
             if self.path.startswith("/api/investigation?"):
                 if bugdb is None:
                     return self._send(404, json.dumps({"error": "bug-triage not installed"}))
@@ -5745,10 +5023,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 return self._send(200, json.dumps(portal_settings.payload(), ensure_ascii=False))
             if self.path == "/api/overview":
                 with lock:
-                    return self._send(200, json.dumps(overview_payload(), ensure_ascii=False))
+                    body = overview_payload()
+                return self._send(200, json.dumps(body, ensure_ascii=False))
             if self.path == "/api/prs":
                 with lock:
-                    return self._send(200, json.dumps(pr_payload(), ensure_ascii=False))
+                    body = pr_payload()
+                return self._send(200, json.dumps(body, ensure_ascii=False))
             if self.path == "/api/raid":
                 with RAID_LOCK:
                     return self._send(200, json.dumps(raid_payload(), ensure_ascii=False))
@@ -5761,7 +5041,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 if ACTION_QUEUE is None:
                     return self._send(503, json.dumps({"error": "Action queue unavailable"}))
                 try:
-                    snapshot = ACTION_QUEUE.snapshot()
+                    snapshot = ACTION_QUEUE.snapshot(results=False)
                 except (sqlite3.Error, OSError) as e:
                     return self._send(503, json.dumps({"error": f"Action queue storage unavailable: {e}"}))
                 return self._send(503 if snapshot.get("error") else 200,
@@ -5813,8 +5093,28 @@ def cmd_serve(args: argparse.Namespace) -> int:
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
 
+        def _foreign(self) -> str:
+            """Why this write does not come from the portal's own page, or ''.
+
+            Another website open in the same browser can post here, directly or by
+            pointing its own name at 127.0.0.1. Local tools send no Origin and pass.
+            """
+            host = self.headers.get("Host") or ""
+            origin, site = self.headers.get("Origin"), self.headers.get("Sec-Fetch-Site")
+            if host and urlparse(f"//{host}").hostname not in LOCAL_HOSTS:
+                return f"The portal does not answer to the name {host}"
+            if origin and origin != f"http://{host}":
+                return "cross-origin request rejected"
+            if site and site not in ("same-origin", "none"):
+                return "cross-origin request rejected"
+            return ""
+
         def do_POST(self):
             from urllib.parse import unquote
+
+            foreign = self._foreign()
+            if foreign:
+                return self._send(403, json.dumps({"error": foreign}))
 
             posted = re.fullmatch(r"/review-drafts/(T-[0-9]+)/([0-9a-f]{32})/feedback", self.path)
             if posted:
@@ -6565,13 +5865,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             if self.path == "/api/pldm-test":
                 if pm is None:
                     return self._send(503, json.dumps({"error": "pr-monitor not installed"}))
-                with PLDM_LOCK:
-                    feats = [f for f in pm.records()
-                             if f["id"] == payload.get("feature_id")]
-                    if not feats:
-                        return self._send(404, json.dumps(
-                            {"error": f"feature [{payload.get('feature_id')}] not found"}))
-                    jid, msg = start_pldm_job(feats[0], payload)
+                # Validates and queues only; the action itself serialises on PLDM_LOCK.
+                feats = [f for f in pm.records() if f["id"] == payload.get("feature_id")]
+                if not feats:
+                    return self._send(404, json.dumps(
+                        {"error": f"feature [{payload.get('feature_id')}] not found"}))
+                jid, msg = start_pldm_job(feats[0], payload)
                 if not jid:
                     if payload.get("dry") and msg.startswith("dry run OK"):
                         return self._send(200, json.dumps(
@@ -6661,6 +5960,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     httpd = Server(("127.0.0.1", args.port), Handler)
     if vd is not None:
         observe_machine_jobs()
+    AI_STORE.settle_interrupted()               # before the queue starts new ones
     ACTION_QUEUE = ActionQueue(
         STATE_DIR / "action-queue.db",
         lambda job: execute_and_notify(job, lock), ALIGN_JOBS, ALIGN_LOCK,

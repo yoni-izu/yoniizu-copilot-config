@@ -552,6 +552,49 @@ function wsStepRow(st){
   return `<div class="ab-row ab-step ab-step-${esc(st.state)}"><span class="ab-${tone}">${WS_STEP_ICONS[st.state]||"\u00b7"}</span> `
     +`${esc(st.label)}${count}${live}${errs}</div>`;
 }
+// ---- one shell for every overlay dialog ----
+// Shows the overlay and wires what each dialog needs: Escape and a click on the backdrop
+// close it (asking first when something was typed), Tab stays inside, and focus returns to
+// where it was. `busy()` true blocks closing, `keepsText` skips the question. Returns
+// close(); the dialog's own buttons call it and are not asked.
+function dialogShell(overlay,{busy=()=>false,keepsText=false}={}){
+  const previousFocus=document.activeElement;
+  let pressed=null, typed=false;
+  document.body.appendChild(overlay);
+  const close=()=>{
+    if(busy()) return;
+    overlay.remove();
+    if(previousFocus&&previousFocus.isConnected!==false) previousFocus.focus?.();
+  };
+  const leave=()=>{
+    if(busy()) return;
+    if(!typed||keepsText||confirm("Close and discard what you typed?")) close();
+  };
+  overlay.addEventListener("input",()=>{ typed=true; });
+  // A text selection dragged out of a box ends on the backdrop: only a click that began there closes.
+  overlay.addEventListener("mousedown",event=>{ pressed=event.target; });
+  overlay.addEventListener("click",event=>{
+    if(event.target===overlay&&(!pressed||pressed===overlay)) leave(); });
+  overlay.addEventListener("keydown",event=>{
+    if(event.key==="Escape"){ event.preventDefault(); event.stopPropagation?.(); leave(); }
+    else if(event.key==="Tab"){
+      const controls=[...overlay.querySelectorAll("button,input,select,textarea,a[href],summary")].filter(el=>!el.disabled);
+      const first=controls[0], last=controls[controls.length-1];
+      if(!first) return;
+      if(event.shiftKey&&document.activeElement===first){ event.preventDefault(); last.focus(); }
+      else if(!event.shiftKey&&document.activeElement===last){ event.preventDefault(); first.focus(); }
+    }
+  });
+  return close;
+}
+// One JSON POST: the answer, or an Error with the server's reason.
+async function postJson(path,body={}){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok||data.error) throw new Error(data.error||`request failed (${r.status})`);
+  return data;
+}
+
 const ACTION_UI={jobs:[],selected:null,dismissed:false,refreshing:false,open:false,cleared:new Set()};
 // "Clear finished" only hides rows in this browser; the queue store is untouched.
 const AQ_CLEARED_KEY="portal.actionQueue.cleared";
@@ -636,11 +679,41 @@ function actionLabel(job){
     align:"Align workspace",pldm:"Submit PLDM test"};
   return (job.kind==="workspace-action"?job.action:labels[job.kind]||job.kind)+" · "+(job.slot||"");
 }
+// Pure: what made an action fail, without the parts that differ between two failures
+// of the same cause (paths, task, workspace and commit names, numbers).
+function actionCause(job){
+  if(job.status!=="error") return "";
+  return String(job.message||"failed").replace(/\S*\/(\S+)/g,"$1")
+    .replace(/\b(T-\d+|\w+_\d+|[0-9a-f]{7,40}|\d+)\b/g,"#");
+}
+// Pure: the rows of the list; failures that share a cause become one group.
+function actionGroups(jobs){
+  const groups=new Map(), rows=[];
+  for(const job of jobs){
+    const cause=actionCause(job), held=cause&&groups.get(cause);
+    if(held){ held.jobs.push(job); continue; }
+    const row={cause,jobs:[job]};
+    if(cause) groups.set(cause,row);
+    rows.push(row);
+  }
+  return rows;
+}
+const ACTION_GROUPS_OPEN=new Set();
+const ACTION_BLOCKS={"auto-review":"blocks automatic reviews","review-scan":"reviews are out of date",
+  "auto-review-scan":"no new reviews are found","pr-scan":"PRs are out of date"};
+function actionGroupHtml(row,item){
+  if(row.jobs.length===1) return item(row.jobs[0]);
+  const open=ACTION_GROUPS_OPEN.has(row.cause), first=row.jobs[0];
+  const effect=[...new Set(row.jobs.map(j=>ACTION_BLOCKS[j.kind]).filter(Boolean))].join(", ");
+  return `<button type="button" class="ab-queue-item ab-group" data-aq-group="${esc(row.cause)}" aria-expanded="${open}" title="${esc(first.message||"")}">
+      <span>${open?"\u25be":"\u25b8"} ${esc(first.message||"failed")}</span><b class="ab-bad">1 cause, ${row.jobs.length} failures${effect?" \u00b7 "+esc(effect):""}</b></button>`
+    +(open?`<div class="ab-group-items">${row.jobs.map(item).join("")}</div>`:"");
+}
 function renderActionQueue(data){
   const reviewKey=()=>typeof runningReviewTasks==="function"?[...runningReviewTasks()].sort().join():"";
   const reviewsBefore=reviewKey();
   ACTION_UI.jobs=data.actions;
-  if(reviewKey()!==reviewsBefore&&typeof render==="function"&&typeof TASKS!=="undefined") render();
+  if(reviewKey()!==reviewsBefore&&typeof render==="function"&&typeof TASKS!=="undefined"&&!hasUnsavedEdit()) render();
   const panel=document.getElementById("action-queue");
   if(!panel) return;
   const active=data.actions.filter(job=>["queued","running"].includes(job.status));
@@ -668,9 +741,9 @@ function renderActionQueue(data){
     +(hiddenCount?`<button type="button" class="ab-link" data-aq-restore>Show ${hiddenCount} cleared</button>`:"");
   panel.innerHTML=`<div class="ab-queue-count"><span role="status">${active.filter(job=>job.status==="running").length} running · ${active.filter(job=>job.status==="queued").length} waiting</span>${tools}</div>`
     +(shown.length?"":`<div class="ab-queue-empty">No actions in view.</div>`)
-    +shown.map(job=>`<button type="button" class="ab-queue-item${job.id===ACTION_UI.selected?" selected":""}"
+    +actionGroups(shown).map(row=>actionGroupHtml(row,job=>`<button type="button" class="ab-queue-item${job.id===ACTION_UI.selected?" selected":""}"
       data-action-id="${esc(job.id)}" aria-pressed="${job.id===ACTION_UI.selected}">
-      <span>${esc(actionLabel(job))}</span><b class="${job.status==="error"?"ab-bad":job.status==="cancelled"?"ab-muted":""}">${esc(actionStateText(job))}</b></button>`).join("");
+      <span>${esc(actionLabel(job))}</span><b class="${job.status==="error"?"ab-bad":job.status==="cancelled"?"ab-muted":""}">${esc(actionStateText(job))}</b></button>`)).join("");
   if(focused) [...panel.querySelectorAll("[data-action-id]")].find(button=>button.dataset.actionId===focused)?.focus();
   const selected=shown.find(job=>job.id===ACTION_UI.selected);
   if(selected&&!ACTION_UI.dismissed) renderAlign(selected);
@@ -711,11 +784,10 @@ async function refreshActionResult(job){
     TASKS=data.tasks;
     if(data.workspaces) WORKSPACES=data.workspaces;
     buildFilters(); render();
-  }else if(job.kind==="pr-scan"&&job.result){
-    PRS=job.result; renderPrs();
-  }else if(job.kind==="vm-refresh"&&job.result){
-    vmAdoptPayload(job.result); renderVmlog();
-  }else if(job.kind==="vm-cancel"){
+  }else if(job.kind==="pr-scan"){
+    const response=await fetch("/api/prs",{cache:"no-store"});
+    if(response.ok){ PRS=await response.json(); renderPrs(); }
+  }else if(job.kind==="vm-refresh"||job.kind==="vm-cancel"){
     const response=await fetch("/api/vm-jobs",{cache:"no-store"});
     if(response.ok){ vmAdoptPayload(await response.json()); renderVmlog(); }
   }
@@ -841,6 +913,11 @@ document.addEventListener("click",e=>{
   const cancelId=e.target?.closest?.("[data-aq-cancel]")?.dataset.aqCancel;
   if(cancelId){ cancelAction(cancelId).catch(error=>alert(error.message)); return; }
   // Re-rendering detaches the clicked button, so stop before the outside-click check.
+  const cause=e.target?.closest?.("[data-aq-group]")?.dataset.aqGroup;
+  if(cause){
+    if(!ACTION_GROUPS_OPEN.delete(cause)) ACTION_GROUPS_OPEN.add(cause);
+    renderActionQueue({actions:ACTION_UI.jobs}); return;
+  }
   if(e.target?.closest?.("[data-aq-clear]")){ clearFinishedActions(); return; }
   if(e.target?.closest?.("[data-aq-restore]")){ restoreClearedActions(); return; }
   const actionId=e.target?.closest?.("[data-action-id]")?.dataset.actionId;
@@ -900,6 +977,8 @@ function updateDdLabel(group){
   lbl.textContent = vals.length===0 ? "All" : (vals.length===1 ? vals[0] : vals.length+" selected");
 }
 function buildFilters(){
+  // The options are rebuilt after every save; what was picked stays picked.
+  const keep=new Map(DD_GROUPS.map(g=>[g,new Set(checkedVals(g))]));
   DD_GROUPS.forEach(g=>{ const el=document.getElementById("f-"+g); if(el) el.innerHTML=""; });
   const tasks=workTasks();
   STATUS_ORDER.filter(s=>tasks.some(t=>t.status===s))
@@ -912,6 +991,8 @@ function buildFilters(){
     .forEach(c=>ddItem(document.getElementById("f-complexity"),c,c,"complexity"));
   uniq(tasks.map(t=>t.workspace).filter(Boolean)).sort()
     .forEach(w=>ddItem(document.getElementById("f-workspace"),w,w,"workspace"));
+  keep.forEach((vals,g)=>document.querySelectorAll(`input[data-group="${g}"]`)
+    .forEach(cb=>{ if(vals.has(cb.value)) cb.checked=true; }));
   DD_GROUPS.forEach(updateDdLabel);
   buildReviewFilters();
 }
@@ -1165,15 +1246,46 @@ function reviewPosted(draft){
   return {posts,verdicts:[...new Set(posts.map(post=>RV_EVENT_VERDICT[post.event]||post.event))],
     title:posts.map(post=>`${prLabel((draft.heads||[]).find(h=>h.pr_url===post.pr_url)||{})}: ${RV_EVENT_VERDICT[post.event]||post.event}, ${formatPortalDate(post.at)}${post.stale?" (head had moved)":""}`).join("\n")};
 }
+// Per PR of the review, in the order the row lists them: the newest verdict on it, the
+// pass that gave it, and the last post that reached GitHub. A PR no pass covered has no
+// verdict; "approve" for the reviewed PRs must never read as an approval of that one.
+function reviewPrVerdicts(t){
+  const drafts=reviewDraftList(t), newest=drafts[0];
+  return prs(t).map(r=>{
+    const given=drafts.find(d=>((d.findings||{}).verdicts||{})[r.pr_url]);
+    const posts=d=>(d.posts||[]).filter(post=>post.pr_url===r.pr_url);
+    const from=drafts.find(d=>posts(d).length), list=from?posts(from):[], post=list[list.length-1];
+    return {pr:r,label:prLabel(r),verdict:given?given.findings.verdicts[r.pr_url]:"",draft:given||null,
+      older:!!given&&given!==newest,post:post||null,postDraft:from||null,postCurrent:!!post&&from===given};
+  });
+}
+function reviewPassName(draft){ return draft&&draft.pass?`pass ${draft.pass.n}`:"an earlier review"; }
+function reviewPrVerdictHtml(v){
+  if(!v.verdict) return `<span class="rv-unreviewed" title="${esc(`${v.label}: no review pass covered this PR.`)}">${v.pr.merged||v.pr.closed?"—":"not reviewed"}</span>`;
+  return reviewVerdictsHtml([v.verdict])+(v.older?` <small class="muted" title="The newest pass did not cover this PR.">${esc(reviewPassName(v.draft))}</small>`:"");
+}
+function reviewPrPostHtml(v){
+  if(!v.post) return v.verdict?'<span class="muted">not posted</span>':"";
+  const event=RV_EVENT_VERDICT[v.post.event]||v.post.event;
+  const when=`${v.label}: ${event}, ${formatPortalDate(v.post.at)}${v.post.stale?" (head had moved)":""}`;
+  if(v.postCurrent) return `<span class="rv-posted" title="${esc(when)}">✓ posted${event===v.verdict?"":" "+esc(event)}</span>`;
+  return `<span class="rv-posted-old" title="${esc(`Posted from ${reviewPassName(v.postDraft)}; the newest verdict is not posted.\n${when}`)}">on GitHub: ${esc(event)}</span>`;
+}
 function reviewPostedHtml(draft){
   const {posts,verdicts,title}=reviewPosted(draft), of=Object.keys((draft.findings||{}).verdicts||{}).length;
   return posts.length?`<span class="rv-posted" title="${esc(title)}">✓ posted ${esc(verdicts.join(", "))}${posts.length<of?` (${posts.length} of ${of} PRs)`:""}</span>`:"";
+}
+// What a pass recommends: one verdict when its PRs agree, else each PR with its own.
+function reviewRecommendsHtml(draft){
+  const verdicts=reviewVerdicts(draft), per=Object.entries((draft.findings||{}).verdicts||{});
+  if(verdicts.length<2) return reviewVerdictsHtml(verdicts)+(per.length>1?` <small class="muted">(all ${per.length} PRs it covered)</small>`:"");
+  return per.map(([url,v])=>`<span class="rv-pr-verdict">${esc(prLabel((draft.heads||[]).find(h=>h.pr_url===url)||{}))} ${reviewVerdictsHtml([v])}</span>`).join(" ");
 }
 function reviewFindingsHtml(draft){
   if(!draft||!draft.findings) return "";
   const verdicts=reviewVerdicts(draft), posted=reviewPostedHtml(draft);
   return `<div class="rv-findings">${reviewCountsHtml(draft)}`
-    +(verdicts.length?` <span class="muted">· recommends</span> ${reviewVerdictsHtml(verdicts)}`:"")
+    +(verdicts.length?` <span class="muted">· recommends</span> ${reviewRecommendsHtml(draft)}`:"")
     +(posted?" · "+posted:"")+`</div>`;
 }
 // Impact: pr-review's assessment, per PR, of how much the change can affect overall
@@ -1204,10 +1316,12 @@ function reviewImpactWhy(t){
 function detailRow(t,ncols){
   const p=prs(t);
   const autoBtn=reviewNowButton(t);
+  const judged=isReviewTask(t)&&reviewDraftList(t).some(d=>reviewVerdicts(d).length)
+    ?new Map(reviewPrVerdicts(t).map(v=>[v.pr,v])):new Map();
   const prHtml = p.length ? `<div><h4>Pull Requests <span class="badge rv-${esc(consolidateReviewStatus(p))}">overall: ${esc(consolidateReviewStatus(p))}</span>${autoBtn}</h4><div class="pr-list">`+
     p.map(r=>`<div class="pr"><a href="${esc(r.pr_url)}" target="_blank">${esc(r.repo)}#${esc(r.pr_number)}</a> `+
       `by ${esc(r.author||"?")} · <code>${esc(r.branch||"?")}</code> · ${r.files_changed||0} files `+
-      `+${r.additions||0}/-${r.deletions||0} · <b>${esc(r.review_status||"")}</b>${r.merged?" · merged":""}</div>`).join("")+
+      `+${r.additions||0}/-${r.deletions||0} · <b>${esc(r.review_status||"")}</b>${r.merged?" · merged":""}${judged.has(r)?` · my review: ${reviewPrVerdictHtml(judged.get(r))} ${reviewPrPostHtml(judged.get(r))}`:""}</div>`).join("")+
     `</div>${reviewHandledLine(t)}${reviewWorkspaceLine(t)}${autoReviewLine(t)}${reviewInstructionsLine(t)}${reviewUpdatesHtml(t)}${reviewDraftsHtml(t)}${reviewFeedbackHtml(t)}${relatedPrsHtml(t)}</div>` : "";
   // Notes and the editor fold into collapsed disclosures so the expanded row
   // leads with the description, metadata and (for reviews) the PR list.
@@ -1258,8 +1372,10 @@ function wireEditor(detEl,t){
         method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
       const data=await res.json();
       if(!res.ok){ msg.textContent="Error: "+(data.error||res.status); btn.disabled=false; return; }
+      settleDraft(ed);
       TASKS=data.tasks; buildFilters(); render();
-      msg.textContent="Saved.";
+      const fresh=document.querySelector(`#body .editor[data-id="${CSS.escape(t.id)}"] .msg,#rv-body .editor[data-id="${CSS.escape(t.id)}"] .msg`);
+      (fresh||msg).textContent="Saved.";
       if(data.align_job) pollAlign(data.align_job);
     }catch(err){ msg.textContent="Network error: "+err; btn.disabled=false; }
   });
@@ -1567,7 +1683,6 @@ function taskBulkDialog(tasks){
       <span class="task-bulk-error" role="status"></span>
       <button type="submit" class="primary" data-bulk-save>Save selected</button></div>
   </form>`;
-  document.body.appendChild(overlay);
   const form=overlay.querySelector("form");
   overlay.querySelectorAll("[data-bulk-enabled]").forEach(input=>{
     input.addEventListener("change",()=>{
@@ -1576,9 +1691,8 @@ function taskBulkDialog(tasks){
       if(input.checked) control.focus();
     });
   });
-  const close=()=>overlay.remove();
+  const close=dialogShell(overlay);
   overlay.querySelector("[data-bulk-cancel]").addEventListener("click",close);
-  overlay.addEventListener("click",event=>{ if(event.target===overlay) close(); });
   form.addEventListener("submit",async event=>{
     event.preventDefault();
     const error=overlay.querySelector(".task-bulk-error");
@@ -1627,7 +1741,9 @@ function taskBulkDialog(tasks){
   });
 }
 
-function render(){
+const taskOpenRows=new Set();                 // expanded rows survive a redraw
+function render(){ keepDrafts(drawTasks); }
+function drawTasks(){
   const bulkButton=document.getElementById("task-bulk-edit");
   bulkButton.style.display=SERVED?"":"none";
   const cols=COLUMNS.filter(c=>c.on);
@@ -1686,9 +1802,8 @@ function render(){
     const det=document.createElement("template");
     det.innerHTML=detailRow(t,cols.length+1);
     const detEl=det.content.firstChild; detEl.style.display="none";
-    tr.addEventListener("click",event=>{
-      if(event.target.closest(".task-row-select")) return;
-      const show=detEl.style.display==="none";
+    const setOpen=show=>{
+      if(show) taskOpenRows.add(t.id); else taskOpenRows.delete(t.id);
       detEl.style.display = show?"":"none";
       const toggle=tr.querySelector(".task-toggle");
       if(toggle){
@@ -1697,6 +1812,9 @@ function render(){
         toggle.setAttribute("aria-expanded",String(show));
       }
       if(show) wireEditor(detEl,t);
+    };
+    tr.addEventListener("click",event=>{
+      if(!event.target.closest(".task-row-select")) setOpen(detEl.style.display==="none");
     });
     const checkbox=tr.querySelector(".task-row-select");
     checkbox.addEventListener("click",event=>event.stopPropagation());
@@ -1706,6 +1824,7 @@ function render(){
       render();
     });
     body.appendChild(tr); body.appendChild(detEl);
+    if(taskOpenRows.has(t.id)) setOpen(true);
   });
   taskSelectionMessage="";
   document.getElementById("count").textContent=`Showing ${data.length} of ${workTasks().length} tasks`;
@@ -1792,9 +1911,8 @@ async function wsShowLog(slot){
     <p class="ro-note">Latest 200 controller and 200 last-fetched machine events. Full logs remain on disk.</p>
     <pre>${esc(data.events.map(e=>`${formatPortalDate(e.at)} · ${e.origin||"controller"} · ${e.action} · ${e.outcome}\n${e.detail||""}`).join("\n\n")||"No actions recorded yet.")}</pre>
     <button class="btn">Close</button></div>`;
-  document.body.appendChild(ov);
-  ov.querySelector("button").addEventListener("click",()=>ov.remove());
-  ov.addEventListener("click",e=>{ if(e.target===ov) ov.remove(); });
+  const close=dialogShell(ov);
+  ov.querySelector("button").addEventListener("click",close);
 }
 
 function wsReturnApprovalDialog(slot, job){
@@ -1826,24 +1944,12 @@ function wsReturnApprovalDialog(slot, job){
       <button type="button" class="ws-modal-cancel">Cancel</button>
       <button type="submit" class="primary ws-modal-ok"${blockers.length?" disabled":""}>${syncing?"Force sync":"Stash and return"}</button></div>
   </form>`;
-  const previousFocus=document.activeElement;
-  document.body.appendChild(ov);
   const form=ov.querySelector("form");
   const submit=ov.querySelector(".ws-modal-ok");
   const msg=ov.querySelector(".ws-modal-msg");
   let saving=false;
-  const close=()=>{ if(!saving){ ov.remove(); previousFocus?.focus(); } };
+  const close=dialogShell(ov,{busy:()=>saving});
   ov.querySelector(".ws-modal-cancel").addEventListener("click",close);
-  ov.addEventListener("click",e=>{ if(e.target===ov) close(); });
-  ov.addEventListener("keydown",e=>{
-    if(e.key==="Escape"){ e.preventDefault(); close(); }
-    if(e.key==="Tab"){
-      const controls=[...form.querySelectorAll("button")].filter(button=>!button.disabled);
-      const first=controls[0], last=controls[controls.length-1];
-      if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
-      else if(!e.shiftKey&&document.activeElement===last){ e.preventDefault(); first.focus(); }
-    }
-  });
   ov.querySelector(".ws-modal-cancel").focus();
   form.addEventListener("submit",async e=>{
     e.preventDefault();
@@ -2062,24 +2168,12 @@ function wsUntrackDialog(slot){
       <button type="button" class="ws-modal-cancel">Cancel</button>
       <button type="submit" class="primary ws-modal-ok">Stop tracking</button></div>
   </form>`;
-  const previousFocus=document.activeElement;
-  document.body.appendChild(ov);
   const form=ov.querySelector("form");
   const submit=ov.querySelector(".ws-modal-ok");
   const msg=ov.querySelector(".ws-modal-msg");
   let saving=false;
-  const close=()=>{ if(!saving){ ov.remove(); previousFocus?.focus(); } };
+  const close=dialogShell(ov,{busy:()=>saving});
   ov.querySelector(".ws-modal-cancel").addEventListener("click",close);
-  ov.addEventListener("click",e=>{ if(e.target===ov) close(); });
-  ov.addEventListener("keydown",e=>{
-    if(e.key==="Escape"){ e.preventDefault(); close(); }
-    if(e.key==="Tab"){
-      const controls=[...form.querySelectorAll("input, button")];
-      const first=controls[0], last=controls[controls.length-1];
-      if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
-      else if(!e.shiftKey&&document.activeElement===last){ e.preventDefault(); first.focus(); }
-    }
-  });
   ov.querySelector(".ws-modal-cancel").focus();
   form.addEventListener("submit",async e=>{
     e.preventDefault();
@@ -2128,24 +2222,12 @@ function wsEditDialog(slot){
       <button type="button" class="ws-modal-cancel">Cancel</button>
       <button type="submit" class="primary ws-modal-ok">Save</button></div>
   </form>`;
-  const previousFocus=document.activeElement;
-  document.body.appendChild(ov);
   const form=ov.querySelector("form");
   const save=ov.querySelector(".ws-modal-ok");
   const msg=ov.querySelector(".ws-modal-msg");
   let saving=false;
-  const close=()=>{ if(!saving){ ov.remove(); previousFocus?.focus(); } };
+  const close=dialogShell(ov,{busy:()=>saving});
   ov.querySelector(".ws-modal-cancel").addEventListener("click",close);
-  ov.addEventListener("click",e=>{ if(e.target===ov) close(); });
-  ov.addEventListener("keydown",e=>{
-    if(e.key==="Escape"){ e.preventDefault(); close(); }
-    if(e.key==="Tab"){
-      const controls=[...form.querySelectorAll("input:not(:disabled), select, button")];
-      const first=controls[0], last=controls[controls.length-1];
-      if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
-      else if(!e.shiftKey&&document.activeElement===last){ e.preventDefault(); first.focus(); }
-    }
-  });
   form.elements.namedItem("label").focus();
   form.addEventListener("submit",async e=>{
     e.preventDefault();
@@ -2199,9 +2281,7 @@ function wsTrackDialog(){
       <button class="primary ws-modal-ok">Track</button>
     </div>
   </div>`;
-  document.body.appendChild(ov);
-  const close=()=>ov.remove();
-  ov.addEventListener("click",e=>{ if(e.target===ov) close(); });
+  const close=dialogShell(ov);
   ov.querySelector(".ws-modal-cancel").addEventListener("click",close);
   const path=ov.querySelector("#wstk-path"); path.focus();
   const submit=async()=>{
@@ -2288,7 +2368,8 @@ function wsSetGroupCollapsed(key,on){
 
 let wsGroupPanelOpen=false;
 
-function renderWorkspaces(){
+function renderWorkspaces(){ keepDrafts(drawWorkspaces); }
+function drawWorkspaces(){
   const box=document.getElementById("wsview");
   const roster=wsRoster().filter(s=>!wsPurposeFilter.length||wsPurposeFilter.includes(s.purpose||"general"));
   const occupied=roster.filter(s=>wsHolder(s.slot)||(s.status||{}).mirror).length;
@@ -2532,6 +2613,67 @@ function reviewRows(){
   const rows=reviewMatches();
   return document.getElementById("rv-hidehandled").checked?rows.filter(t=>!reviewIsHandled(t)):rows;
 }
+// ---- several reviews at once: Mark handled, Re-review ----
+const reviewPicked=new Set();
+let reviewBulkNote="", reviewBulkBusy=false;
+function renderReviewBulk(rows){
+  const bar=document.getElementById("rv-bulk"); if(!bar) return;
+  const can=rows.filter(t=>SERVED&&taskHasOpenReview(t)), ids=new Set(can.map(t=>t.id));
+  [...reviewPicked].forEach(id=>{ if(!ids.has(id)) reviewPicked.delete(id); });   // never act on a hidden row
+  const n=reviewPicked.size, off=n&&!reviewBulkBusy?"":" disabled";
+  bar.style.display=can.length?"":"none";
+  bar.innerHTML=`<label><input type="checkbox" id="rv-pick-all" aria-label="Select all visible open reviews"> Select visible</label>
+    <span role="status">${n} selected</span>
+    <button type="button" class="btn" data-rv-bulk="handled"${off}>\u2713 Mark handled</button>
+    <button type="button" class="btn" data-rv-bulk="again"${off}>\u21bb Review again\u2026</button>
+    <span role="status">${esc(reviewBulkNote)}</span>`;
+  const all=bar.querySelector("#rv-pick-all");
+  all.checked=n>0&&n===can.length; all.indeterminate=n>0&&n<can.length;
+  all.addEventListener("change",()=>{
+    reviewPicked.clear(); if(all.checked) can.forEach(t=>reviewPicked.add(t.id));
+    reviewBulkNote=""; renderReviews();
+  });
+  bar.querySelectorAll("[data-rv-bulk]").forEach(b=>b.addEventListener("click",()=>reviewBulk(b.dataset.rvBulk)));
+}
+async function reviewBulk(what){
+  const ids=[...reviewPicked];
+  if(!ids.length||reviewBulkBusy) return;
+  const again=what==="again";
+  if(again&&!confirm(`Queue ${ids.length} automatic review${ids.length===1?"":"s"} now (${ids.join(", ")})?\n\nEach one starts a Claude run. They share the review workspaces, so some wait their turn, and they do not count against the scan's daily limit. Nothing is posted unless automatic posting is on in Settings.`)) return;
+  reviewBulkBusy=true; reviewBulkNote=`Working on ${ids.length}\u2026`; renderReviews();
+  const failed=[];
+  for(const id of ids){
+    try{
+      await reviewPostCall(again?"/api/reviews/auto-review":"/api/reviews/handled",
+        again?{task_id:id}:{task_id:id,handled:true});
+      reviewPicked.delete(id);
+    }catch(e){ failed.push(`${id}: ${e.message}`); }
+  }
+  reviewBulkBusy=false;
+  reviewBulkNote=`${ids.length-failed.length} ${again?"queued":"marked handled"}`+(failed.length?` \u00b7 ${failed.length} not: ${failed.join("; ")}`:"");
+  try{ await reviewTasksReload(); }
+  catch(e){ reviewBulkNote+=" \u00b7 the list could not be refreshed"; }
+  buildSections(); renderReviews();
+  if(again) refreshActionQueue();
+}
+// Automatic reviews that keep failing before they start (same rule as review_auto.outage).
+function reviewOutage(tasks){
+  let ran=""; const failed=[];
+  tasks.forEach(t=>{
+    const a=t.auto_review||{};
+    if(a.environment){ if(!["done","cancelled"].includes(t.status)) failed.push(a); }
+    else if(["done","failed"].includes(a.state)&&String(a.at||"")>ran) ran=String(a.at||"");
+  });
+  const now=failed.filter(a=>String(a.at||"")>ran).sort((x,y)=>String(x.at)<String(y.at)?-1:1);
+  const count=now.reduce((n,a)=>n+Number(a.environment),0);
+  return count<2?null:{count,since:now[0].at,cause:now[now.length-1].detail||""};
+}
+function renderReviewOutage(){
+  const box=document.getElementById("rv-outage"); if(!box) return;
+  const out=reviewOutage(reviewTasks());
+  box.hidden=!out;
+  box.textContent=out?`Automatic reviews are down: ${out.count} could not start since ${formatPortalDate(out.since)}. Cause: ${out.cause}`:"";
+}
 function reviewRowHtml(t){
   const p=prs(t), state=reviewState(t), draft=reviewDraftList(t)[0];
   const closed=["done","cancelled"].includes(t.status);
@@ -2547,7 +2689,7 @@ function reviewRowHtml(t){
   const impactCell=!impact.score?`<td data-sort-value="0"><span class="muted">—</span></td>`
     :`<td data-sort-value="${impact.score}" title="${esc(impact.prs.map(p=>`${p.label}: ${p.score}/5 ${RV_IMPACT_LABELS[p.score]||""}. ${p.reason}`).join("\n"))}">`
       +`${reviewImpactBadge(impact)}<br><small class="rv-attn rv-attn-${impact.level}">${RV_ATTN_LEVELS[impact.level]}</small></td>`;
-  return `<td class="id">${esc(t.id)}</td>`+
+  return `<td class="id">${SERVED&&taskHasOpenReview(t)?`<input type="checkbox" class="rv-pick" value="${esc(t.id)}" aria-label="Select ${esc(t.id)}"${reviewPicked.has(t.id)?" checked":""}> `:""}${esc(t.id)}</td>`+
     `<td class="title-cell"><div class="title-line">`+
       `<button class="task-toggle" aria-expanded="false" title="Expand review details">▸</button>`+
       `<span class="title-text">${esc(t.title)}</span>${aiReviewMarker(t)}${reviewHoldMarker(t)}${reviewFeedbackMarker(t)}${reviewInstructionsMarker(t)}</div></td>`+
@@ -2563,12 +2705,18 @@ function reviewRowHtml(t){
     `<td data-sort-value="${age==null?-1:age}">${age==null?"—":age+"d"}</td>`+
     `<td class="rv-actions-cell">${SERVED?`<button type="button" class="btn rv-actions" aria-haspopup="menu" aria-expanded="false" title="Actions" aria-label="Actions for ${esc(t.id)}">⋯</button>`:""}</td>`;
 }
-// Verdict column: what the newest pass recommends, then what GitHub already got -
-// from that pass, or from an earlier one when the newest was not posted.
+// Verdict column. One PR: what the newest pass recommends, then what GitHub already got -
+// from that pass, or from an earlier one when the newest was not posted. Several PRs: one
+// line per PR, in the order of the PRs column.
 const RV_VERDICT_RANK={approve:1,comment:2,"request-changes":3};
 function reviewVerdictCell(t){
   const drafts=reviewDraftList(t), draft=drafts[0], verdicts=reviewVerdicts(draft);
-  if(!verdicts.length) return `<td data-sort-value="0"><span class="muted"${draft?' title="This review has no findings file: its verdict is in the report."':""}>—</span></td>`;
+  if(!verdicts.length&&!drafts.some(d=>reviewVerdicts(d).length)) return `<td data-sort-value="0"><span class="muted"${draft?' title="This review has no findings file: its verdict is in the report."':""}>—</span></td>`;
+  if(prs(t).length>1){
+    const per=reviewPrVerdicts(t);
+    return `<td data-sort-value="${Math.max(0,...per.map(v=>RV_VERDICT_RANK[v.verdict]||0))}"><ul class="rv-verdicts">`
+      +per.map(v=>`<li title="${esc(v.label)}"><span class="rv-pr-no">#${esc(v.pr.pr_number)}</span> ${reviewPrVerdictHtml(v)} <small>${reviewPrPostHtml(v)}</small></li>`).join("")+`</ul></td>`;
+  }
   const before=drafts.slice(1).find(d=>(d.posts||[]).length), old=before&&reviewPosted(before);
   const posted=reviewPostedHtml(draft)
     ||(old?`<span class="rv-posted-old" title="${esc(`Posted from ${before.pass?`pass ${before.pass.n}`:"an earlier review"}; the newest pass is not posted.\n${old.title}`)}">on GitHub: ${esc(old.verdicts.join(", "))}${before.pass?` · pass ${before.pass.n}`:""}</span>`
@@ -2672,12 +2820,7 @@ function reviewImpactNote(t){
     skim:"skim the review before posting",trust:"fine to post as is"}[i.level];
   return `<p class="rv-impact-note rv-attn-${i.level}">Impact ${i.score}/5 (${RV_IMPACT_LABELS[i.score]||""}): ${advice}.</p>`;
 }
-async function reviewPostCall(path,body){
-  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-  const data=await r.json().catch(()=>({}));
-  if(!r.ok||data.error) throw new Error(data.error||`request failed (${r.status})`);
-  return data;
-}
+async function reviewPostCall(path,body){ return postJson(path,body); }
 // Post comments / Post verdict: show the plan (GitHub reads only), post on confirm.
 // A PR whose head moved since the review needs a second, explicit confirmation.
 function reviewPostDialog(t,draftId,mode){
@@ -2691,14 +2834,12 @@ function reviewPostDialog(t,draftId,mode){
     <div class="task-bulk-actions"><button type="button" class="btn" data-rv-cancel>Cancel</button>
       <span class="task-bulk-error" role="status"></span>
       <button type="submit" class="primary" data-rv-submit disabled>Post</button></div></form>`;
-  document.body.appendChild(overlay);
   const planEl=overlay.querySelector(".rv-post-plan"), error=overlay.querySelector(".task-bulk-error");
   const submit=overlay.querySelector("[data-rv-submit]");
   const events={};
   let plan=null, token=0;
-  const close=()=>overlay.remove();
+  const close=dialogShell(overlay);
   overlay.querySelector("[data-rv-cancel]").addEventListener("click",close);
-  overlay.addEventListener("click",event=>{ if(event.target===overlay) close(); });
   const load=async()=>{
     const mine=++token;
     plan=null; submit.disabled=true; error.textContent="";
@@ -2807,6 +2948,14 @@ function renderReviews(){
       if(show && !detEl.dataset.wired){ detEl.dataset.wired="1"; wireEditor(detEl,t); }
     };
     tr.addEventListener("click",()=>setOpen(detEl.style.display==="none"));
+    const pick=tr.querySelector(".rv-pick");
+    if(pick){
+      pick.addEventListener("click",event=>event.stopPropagation());
+      pick.addEventListener("change",()=>{
+        if(pick.checked) reviewPicked.add(t.id); else reviewPicked.delete(t.id);
+        reviewBulkNote=""; renderReviewBulk(rows);
+      });
+    }
     body.appendChild(tr); body.appendChild(detEl);
     if(open.has(t.id)) setOpen(true);
   });
@@ -2815,6 +2964,8 @@ function renderReviews(){
     +(matches.length>rows.length?` \u00b7 ${matches.length-rows.length} handled hidden`:"")
     +(spent?` \u00b7 automatic reviews today: ${tokensOfBudget(spent,reviewsCfg().auto_budget_day_ktok||0)}`:"");
   renderReviewStats();
+  renderReviewOutage();
+  renderReviewBulk(rows);
   renderReviewScanButton(matches);
   applyTableStandards(document.getElementById("sec-reviews"));
   if(typing) typing();
@@ -2861,8 +3012,6 @@ document.getElementById("rv-reset").addEventListener("click",()=>{ resetReviewFi
 // ============================================================================
 const SIGNALS = ["dormant","stalled","slow","moving","closed"];
 const SIGNAL_ICON = {moving:"🟢", slow:"🟡", stalled:"🟠", dormant:"🔴", closed:"✅"};
-const SIGNAL_COLOR = {moving:"#1AAB40", slow:"#D9B300", stalled:"#E66C37",
-                      dormant:"#D64550", closed:"#9B9B9B"};
 const TRIAGE_STATES = ["untriaged","in-triage","triaged","deferred"];
 const TRIAGE_VERDICTS = ["new","reproduction","duplicate","known-error","not-a-bug","not-ours"];
 const BUG_SEVERITIES = ["critical","high","medium","low"];
@@ -3244,6 +3393,7 @@ function wireBugEditor(row,b){
         method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
       const data=await res.json();
       if(!res.ok){ msg.textContent="Error: "+(data.error||res.status); who.disabled=false; return; }
+      if(who===btn) settleDraft(ed);
       BUGS=data.bugs; buildBugFilters(); buildBugTabs(); buildSections(); renderBugs();
       const fresh=document.querySelector(`#bug-body .editor[data-key="${CSS.escape(b.key)}"] .msg`);
       (fresh||msg).textContent="Saved.";
@@ -3251,21 +3401,18 @@ function wireBugEditor(row,b){
   }
   btn.addEventListener("click",e=>{
     e.stopPropagation();
-    const edit={
-      triage_state: ed.querySelector(".b-state").value,
-      verdict:      ed.querySelector(".b-verdict").value,
-      severity:     ed.querySelector(".b-severity").value,
-      family:       ed.querySelector(".b-family2").value,
-      watch:        ed.querySelector(".b-watch").value,
-      origin:       ed.querySelector(".b-origin2").value,
-      oded_pings:   ed.querySelector(".b-pings").value,
-      root_cause:   ed.querySelector(".b-root").value,
-      next_step:    ed.querySelector(".b-next").value,
-      owner:        ed.querySelector(".b-owner2").value,
-      note:         ed.querySelector(".b-note").value.trim(),
-    };
-    // A linked phenomenon owns the root cause; the server rejects a change.
-    if(b.root_cause_from) delete edit.root_cause;
+    // Only what was changed goes out: an untouched field must not undo a newer value,
+    // and an untouched ping count must not become a manual override.
+    const edit={};
+    [["triage_state",".b-state"],["verdict",".b-verdict"],["severity",".b-severity"],["family",".b-family2"],
+     ["watch",".b-watch"],["origin",".b-origin2"],["oded_pings",".b-pings"],["root_cause",".b-root"],
+     ["next_step",".b-next"],["owner",".b-owner2"]].forEach(([key,selector])=>{
+      const el=ed.querySelector(selector);
+      if(el&&draftDirty(el)) edit[key]=el.value;
+    });
+    const note=ed.querySelector(".b-note").value.trim();
+    if(note) edit.note=note;
+    if(!Object.keys(edit).length){ msg.textContent="Nothing changed."; return; }
     post(edit, btn);
   });
   // Bumping a ping is its own one-click action so it never drags along a
@@ -3339,7 +3486,6 @@ function phById(id){ return phList().find(p=>p.id===id) || null; }
 function phIsOpen(p){ return PortalPulse.phIsOpen(p); }
 function phIcon(p){ return ((TRIAGE.signal_icon||{})[p.signal]) || "⚪"; }
 function invMeta(name){ return (TRIAGE.investigations||[]).find(i=>i.name===name) || {name}; }
-function noteName(path){ return String(path||"").split("/").pop(); }
 function bugPh(b){ return b.phenomena || []; }
 function bugNotes(b){ return b.investigations || []; }
 function bugStrongNotes(b){ return bugNotes(b).filter(n=>n.source!=="mention"); }
@@ -3407,11 +3553,9 @@ function bugTriageBlock(b){
   </div>`;
 }
 
-async function phPost(id, payload){
-  const r=await fetch("/api/phenomenon/"+encodeURIComponent(id),{
-    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
-  const j=await r.json();
-  if(!r.ok) throw new Error(j.error||r.status);
+async function phPost(id, payload, editor=null){
+  const j=await postJson("/api/phenomenon/"+encodeURIComponent(id),payload);
+  settleDraft(editor);
   TRIAGE=j.triage||TRIAGE; BUGS=j.bugs||BUGS;
   buildBugFilters(); buildBugTabs(); buildSections(); renderBugs();
   return j.message;
@@ -3456,6 +3600,12 @@ function goPhenomenon(id){
 function goBug(key){
   bugOpenKeys.add(key);
   selectBugTab("all");
+  document.getElementById("b-reset").click();          // no filter may hide the linked bug
+  const bug=bugList().find(b=>b.key===key);
+  [["b-openonly",bug&&!bug.open],["b-hidemuted",true]].forEach(([id,off])=>{
+    const cb=document.getElementById(id);
+    if(off&&cb.checked){ cb.checked=false; cb.closest(".chip").classList.remove("on"); }
+  });
   document.getElementById("bq").value=key;
   renderBugs();
 }
@@ -3663,7 +3813,7 @@ function wirePhDetail(det, p){
   const send=async(payload,who)=>{
     who.disabled=true; msg.textContent="Saving…";
     try{
-      const m=await phPost(p.id,payload);
+      const m=await phPost(p.id,payload,who===btn?ed:null);
       const fresh=document.querySelector(`#ph-body tr.task[data-ph="${CSS.escape(p.id)}"]`);
       const nmsg=fresh&&fresh.nextElementSibling.querySelector(".ph-editor .msg");
       if(nmsg) nmsg.textContent=m||"Saved.";
@@ -3758,11 +3908,7 @@ async function openNote(name){
         (meta.keys||[]).length?" · "+meta.keys.map(esc).join(", "):""}</div></div>
       <button class="ghost-x note-x" title="Close (Esc)">✕</button></div>
     <div class="note-b md">Loading…</div></div>`;
-  document.body.appendChild(ov);
-  const close=()=>{ ov.remove(); document.removeEventListener("keydown",onKey); };
-  const onKey=e=>{ if(e.key==="Escape") close(); };
-  document.addEventListener("keydown",onKey);
-  ov.addEventListener("click",e=>{ if(e.target===ov) close(); });
+  const close=dialogShell(ov);
   ov.querySelector(".note-x").addEventListener("click",close);
   const body=ov.querySelector(".note-b");
   if(!SERVED){
@@ -3778,7 +3924,8 @@ async function openNote(name){
   }catch(err){ body.innerHTML=`<div class="stale-note">Could not load note: ${esc(err.message)}</div>`; }
 }
 
-function renderBugs(){
+function renderBugs(){ keepDrafts(drawBugs); }
+function drawBugs(){
   if(bugTab===FAM_TAB){ renderFamilies(); return; }
   if(bugTab===PH_TAB){ renderPhenomena(); return; }
   renderBugStats();
@@ -4462,7 +4609,8 @@ function pldmBadge(f){
   return badge+links.join("");
 }
 
-function renderPrs(){
+function renderPrs(){ keepDrafts(drawPrs); }
+function drawPrs(){
   const feats=PRS.features||[], counts=PRS.counts||{};
   ciTriageLoad(false);
   if(!PR_COLLAPSE_INIT){
@@ -5252,7 +5400,7 @@ document.addEventListener("click",e=>{
 // ---------------- feature / PR tracking ----------------
 // Every mutation returns the whole refreshed payload, so the section re-renders
 // from the server instead of from a guess about what changed.
-async function prPost(path, body){
+async function prPost(path, body, editor=null){
   if(!SERVED) throw new Error("Read-only \u2014 run portal.py serve to edit tracking");
   if(body && body.feature_id!==undefined) body.feature_id=Number(body.feature_id);
   if(path==="/api/feature-edit" && body && body.feature_id!==undefined){
@@ -5263,6 +5411,7 @@ async function prPost(path, body){
     body:JSON.stringify(body||{})});
   const j=await r.json();
   if(!r.ok||j.error) throw new Error(j.error||("Error "+r.status));
+  settleDraft(editor);
   if(j.prs){ PRS=j.prs; renderPrs(); buildSections(); }
   return j;
 }
@@ -5335,7 +5484,7 @@ async function saveFeatureMeta(fid){
   if(Object.keys(body).length===1){ say("Nothing changed."); return; }
   say("Saving\u2026");
   try{
-    const j=await prPost("/api/feature-edit",body);
+    const j=await prPost("/api/feature-edit",body,ed);
     say(j.message||"Saved.");
   }catch(e){
     say(e.message);
@@ -5354,9 +5503,7 @@ function prModal(html, onOk){
   const ov=document.createElement("div");
   ov.className="ws-modal-ov";
   ov.innerHTML='<div class="ws-modal">'+html+'</div>';
-  document.body.appendChild(ov);
-  const close=()=>ov.remove();
-  ov.addEventListener("click",e=>{ if(e.target===ov) close(); });
+  const close=dialogShell(ov);
   ov.querySelector(".ws-modal-cancel").addEventListener("click",close);
   ov.querySelector(".ws-modal-ok").addEventListener("click",()=>onOk(ov,close));
   return ov;
@@ -6444,10 +6591,7 @@ async function vmSsoPoll(){
   }catch(e){ clearTimeout(VMSSO.timer); VMSSO.timer=setTimeout(vmSsoPoll,5000); }
 }
 async function vmSsoPost(target,action){
-  const r=await fetch("/api/sso-login",{method:"POST",
-    headers:{"Content-Type":"application/json"},body:JSON.stringify({target,action})});
-  const j=await r.json();
-  if(!r.ok) throw new Error(j.error||"SSO login failed");
+  const j=await postJson("/api/sso-login",{target,action});
   VMSSO.logins[target]=j.login;
   vmSsoAdopt(VMSSO.logins);
   return j.login;
@@ -7230,10 +7374,7 @@ function auWire(){
   });
 }
 async function auPost(body){
-  const r=await fetch("/api/automations",{method:"POST",
-    headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-  const j=await r.json();
-  if(!r.ok) throw new Error(j.error||"Automation request failed");
+  const j=await postJson("/api/automations",body);
   if(j.payload){ AUTOMATIONS=j.payload; renderAutomations(); buildSections(); }
   document.getElementById("au-note").textContent=j.message||"";
   if(auOpenRun) auLoadOutput(auOpenRun);
@@ -7336,7 +7477,8 @@ function auDialog(a){
   dialog.showModal();
 }
 
-function renderRaid(){
+function renderRaid(){ keepDrafts(drawRaid); }
+function drawRaid(){
   const c=RAID.counts||{}, rows=raidRows(), today=isoDay(new Date());
   document.getElementById("raid-asof").innerHTML=
     "<b>"+(c.open||0)+"</b> open \u00b7 <b>"+(c.hot||0)+"</b> red / orange \u00b7 <b>"
@@ -7456,6 +7598,7 @@ function wireRaidEditor(id){
         {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const j=await res.json();
       if(!res.ok||j.error) throw new Error(j.error||"save failed");
+      settleDraft(root);
       RAID=j.payload; raidOpenRow=id; renderRaid(); buildSections(); renderOverview();
     }catch(e){ msg.textContent="Failed: "+e.message; }
   };
@@ -7475,10 +7618,10 @@ function wireRaidEditor(id){
         el.setCustomValidity("");
         v=iso;
       }
-      if(!v) return;
-      const orig=el.dataset.orig;
-      if(orig!==undefined && v===orig.trim()) return;   // untouched
-      body[el.dataset.f]=v;
+      if(!draftDirty(el)) return;                       // untouched
+      // A field that shows its value can be emptied; "leave blank to keep" ones cannot.
+      if(!v&&(el.dataset.orig===undefined||["title","type","p","i"].includes(el.dataset.f))) return;
+      body[el.dataset.f]=v||"";
     });
     if(invalidDue){ msg.textContent="Enter a valid due date as dd/mm/yyyy."; return; }
     msg.textContent="";
@@ -7806,8 +7949,17 @@ function notifyCard(ev){
     stack.setAttribute("role","status"); stack.setAttribute("aria-live","polite");
     document.body.appendChild(stack);
   }
+  // A failure with the cause of a card still shown counts there instead of adding one.
+  const cause=ev.tone==="bad"?actionCause({status:"error",message:ev.body||ev.title}):"";
+  const same=cause&&[...stack.children].find(c=>c.dataset.cause===cause);
+  if(same){
+    same.dataset.count=Number(same.dataset.count||1)+1;
+    same.querySelector("b").textContent=`${same.dataset.count} failures, 1 cause`;
+    return;
+  }
   const card=document.createElement("div");
   card.className="nt "+(ev.tone||"");
+  if(cause) card.dataset.cause=cause;
   card.innerHTML="<b>"+esc(ev.title)+"</b>"+(ev.body?"<span>"+esc(ev.body)+"</span>":"");
   card.title="Click to open \u00b7 dismisses in 12 s";
   card.addEventListener("click",()=>{ if(ev.link) location.hash=ev.link; card.remove(); });
@@ -7983,10 +8135,63 @@ function clearDomainStaleForSection(section){
     }
   }
 }
+// ---- unsaved edits ----
+// The inline editors live inside rows that every render rebuilds. An automatic update
+// waits while one holds unsaved input; any other redraw puts the input back.
+const DRAFT_EDITORS=".editor,.raid-edit,.ws-occupy-box,.team-inline-editor";
+const DRAFT_FIELDS="input,textarea,select";
+function draftDirty(el){
+  if(el.disabled||["button","submit","file","hidden"].includes(el.type)) return false;
+  if(el.type==="checkbox"||el.type==="radio") return el.checked!==el.defaultChecked;
+  if(el.tagName==="SELECT"){
+    const options=[...el.options], preset=options.findIndex(o=>o.defaultSelected);
+    return el.selectedIndex!==(preset<0?(options.length?0:-1):preset);
+  }
+  return el.value!==el.defaultValue;
+}
+function draftFields(editor){ return [...editor.querySelectorAll(DRAFT_FIELDS)]; }
+function draftEditorKey(editor){
+  const at=editor.closest("[data-id],[data-key],[data-fid],[data-for],[data-slot]"), d=at?at.dataset:{};
+  return editor.className+"|"+(d.id||d.key||d.fid||d.for||d.slot||editor.closest("tr")?.previousElementSibling?.dataset.ph||"");
+}
+function hasUnsavedEdit(){
+  return [...document.querySelectorAll(DRAFT_EDITORS)]
+    .some(editor=>editor.offsetParent!==null&&draftFields(editor).some(draftDirty));
+}
+// After a save: what the fields hold now is the stored value, not a draft to put back.
+function settleDraft(editor){
+  if(editor) draftFields(editor).forEach(el=>{
+    if(el.type==="checkbox"||el.type==="radio") el.defaultChecked=el.checked;
+    else if(el.tagName==="SELECT") [...el.options].forEach(o=>{ o.defaultSelected=o.selected; });
+    else el.defaultValue=el.value;
+  });
+}
+function keepDrafts(draw){
+  const kept=[...document.querySelectorAll(DRAFT_EDITORS)].map(editor=>({key:draftEditorKey(editor),
+    fields:draftFields(editor).map((el,i)=>draftDirty(el)?{i,value:el.value,checked:el.checked}:null).filter(Boolean)}))
+    .filter(editor=>editor.fields.length);
+  const out=draw();
+  if(kept.length) document.querySelectorAll(DRAFT_EDITORS).forEach(editor=>{
+    const draft=kept.find(k=>k.key===draftEditorKey(editor));
+    if(draft){ const fields=draftFields(editor);
+      draft.fields.forEach(f=>{ const el=fields[f.i]; if(!el||el.disabled) return;
+        if(el.type==="checkbox"||el.type==="radio") el.checked=f.checked; else el.value=f.value; }); }
+  });
+  return out;
+}
 function hasOpenEditor(){
   // An open 1:1 notepad or loop form counts too: an automatic reload would re-render it mid-typing.
   return !!document.querySelector(".ws-modal-ov,.team-dialog-overlay,.task-bulk-overlay,[role='dialog'][aria-modal='true']")
-    ||(activeSection==="team"&&!!document.querySelector("#team-root .oo-focus-mode,#team-root .oo-add,#team-root .oo-editing"));
+    ||(activeSection==="team"&&!!document.querySelector("#team-root .oo-focus-mode,#team-root .oo-add,#team-root .oo-editing,#team-root .team-inline-editor"))
+    ||hasUnsavedEdit();
+}
+// An update held back by an open editor is retried until the editor is done.
+let domainWaitTimer=null;
+function waitForEditor(){
+  const note=document.getElementById("refresh-note");
+  if(note) note.textContent="Update waiting: finish or save your edit";
+  if(domainWaitTimer) return;
+  domainWaitTimer=setTimeout(()=>{ domainWaitTimer=null; refreshVisibleDomains(); },3000);
 }
 function scheduleDomainRefresh(){
   if(domainRefreshTimer) clearTimeout(domainRefreshTimer);
@@ -8058,10 +8263,11 @@ function renderDomainUpdate(section){
   else if(section==="raid") renderRaid();
 }
 async function refreshVisibleDomains(){
-  if(!SERVED||document.hidden||domainRefreshBusy||hasOpenEditor()||!liveCfg().auto_reload) return;
+  if(!SERVED||document.hidden||domainRefreshBusy||!liveCfg().auto_reload) return;
   const section=activeSection;
   const domains=[...DOMAIN_STALE].filter(domain=>domainAffectsSection(domain,section));
   if(!domains.length) return;
+  if(hasOpenEditor()){ waitForEditor(); return; }
   const generations=new Map(domains.map(domain=>[domain,DOMAIN_GENERATION.get(domain)||0]));
   domainRefreshBusy=true;
   let reschedule=false;
@@ -8073,7 +8279,9 @@ async function refreshVisibleDomains(){
       if(DOMAIN_GENERATION.get(domain)===generations.get(domain)) DOMAIN_STALE.delete(domain);
       else reschedule=true;
     }
-    if(activeSection===section) renderDomainUpdate(section);
+    // An edit begun while the data loaded waits too; the data is in, the redraw is not.
+    if(activeSection===section&&hasOpenEditor()) domains.forEach(domain=>DOMAIN_STALE.add(domain));
+    else if(activeSection===section) renderDomainUpdate(section);
     const note=document.getElementById("refresh-note");
     if(note) note.textContent="Updated automatically";
   }catch(error){
@@ -8466,18 +8674,12 @@ async function init(){
       SERVED=true;
       const badge=document.getElementById("modebadge");
       badge.textContent="editable"; badge.className="mode edit";
-      const r=await fetch("/api/tasks",{cache:"no-store"});
-      if(r.ok){ const j=await r.json(); TASKS=j.tasks||j; if(j.workspaces) WORKSPACES=j.workspaces; }
-      const rb=await fetch("/api/bugs",{cache:"no-store"});
-      if(rb.ok) BUGS=await rb.json();
-      const ro=await fetch("/api/overview",{cache:"no-store"});
-      if(ro.ok) OVERVIEW=await ro.json();
-      const rp=await fetch("/api/prs",{cache:"no-store"});
-      if(rp.ok) PRS=await rp.json();
-      const rr=await fetch("/api/raid",{cache:"no-store"});
-      if(rr.ok) RAID=await rr.json();
-      const ra=await fetch("/api/automations",{cache:"no-store"});
-      if(ra.ok) AUTOMATIONS=await ra.json();
+      // The page was rendered for this request with every section's data in it
+      // (never cached); only the settings status is not part of it.
+      pulseLastFetch=Date.now();
+      fetch("/api/settings",{cache:"no-store"}).then(r=>r.ok?r.json():null)
+        .then(j=>{ if(j&&j.status){ PULSE_STATUS=j.status; if(activeSection==="overview") renderPulse(); } })
+        .catch(()=>{});
       notifyStart();
       const aiBtn=document.getElementById("ai-open");
       if(aiBtn){ aiBtn.addEventListener("click",()=>AI.open?aiClose():aiOpen()); aiSyncButton(); }
@@ -8528,7 +8730,6 @@ async function init(){
     refreshActionQueue();
     restartActionPoll();
     restartPulsePoll();
-    pulseTick(true);
   }
 }
 
@@ -8692,6 +8893,28 @@ function settingField(group,[key,label,hint,options],values,dis){
       value="${esc(list?(v||[]).join(", "):v==null?"":v)}"${list||def===""?"":" required"}${dis}>
     <small>${esc(hint)}</small></label>`;
 }
+// Options most people never change: folded under "Advanced" in their group.
+const SETTING_ADVANCED={
+  ai:["timeout_s"],
+  reviews:["auto_max_age_days","auto_skip_bases","auto_quiet_min","auto_timeout_s","auto_model","auto_max_attempts",
+    "auto_required_checks","auto_check_waivers","auto_budget_feature_ktok","auto_budget_day_ktok",
+    "handled_back_code","handled_back_author","handled_back_others"],
+  machines:["live_interval_s","power_grace_s","power_retry_s","power_retry_limit","job_retention_days",
+    "pilot_bmc_on_refresh","pilot_poll_s"],
+  terminals:["wt_window","wt_distro","max_sessions","idle_close_min"],
+  automations:["max_concurrent","retention_days","history_limit"],
+  maintenance:["lock_lease_min","lock_dead_grace_min"],
+  live_updates:["scan_interval_s","quiet_ms","replay_events","push_stream","keepalive_s","state_interval_s",
+    "poll_interval_s","history_limit","detail_limit"]};
+function settingGroupHtml([group,title,fields],values,dis){
+  const late=new Set(SETTING_ADVANCED[group]||[]), defs=(SETTINGS.defaults||{})[group]||{};
+  const html=list=>list.map(f=>settingField(group,f,values,dis)).join("");
+  const main=fields.filter(([k])=>!late.has(k)), rest=fields.filter(([k])=>late.has(k));
+  const changed=rest.filter(([k])=>JSON.stringify(values[k])!==JSON.stringify(defs[k])).length;
+  return `<fieldset class="set-steps"><legend>${esc(title)}</legend>${html(main)}`
+    +(rest.length?`<details class="set-advanced"><summary>Advanced (${rest.length}${changed?`, ${changed} changed from default`:""})</summary>${html(rest)}</details>`:"")
+    +`</fieldset>`;
+}
 let groupsMsg={text:"",tone:""};
 function renderGroupSettings(values){
   const box=document.getElementById("set-groups"); if(!box) return;
@@ -8699,8 +8922,7 @@ function renderGroupSettings(values){
   const dis=SERVED?"":" disabled", src=values||SETTINGS.settings;
   const perm=("Notification" in window)?Notification.permission:"unsupported";
   box.innerHTML=`<form id="set-groups-form" class="set-form">
-    <div class="set-groups">${SETTING_GROUPS.map(([g,title,fields])=>`<fieldset class="set-steps"><legend>${esc(title)}</legend>
-      ${fields.map(f=>settingField(g,f,src[g]||{},dis)).join("")}</fieldset>`).join("")}</div>
+    <div class="set-groups">${SETTING_GROUPS.map(row=>settingGroupHtml(row,src[row[0]]||{},dis)).join("")}</div>
     <div class="set-row"><span class="set-lbl">Desktop notifications in this browser</span>
       <button type="button" class="btn" id="notify-perm"${perm==="granted"||perm==="unsupported"?" disabled":""}>${
         perm==="granted"?"\u2713 Allowed":perm==="denied"?"Blocked \u2014 allow in the browser\u2019s site settings":perm==="unsupported"?"Not supported":"Allow desktop notifications"}</button>
@@ -8743,17 +8965,21 @@ function groupFormValues(form){
   return out;
 }
 async function saveGroupSettings(form){
+  // An invalid field in a folded section cannot show its message: open that section first.
+  form.querySelectorAll?.("details:not([open])").forEach(d=>{ if(d.querySelector(":invalid")) d.open=true; });
   if(!form.reportValidity()) return;
   const btn=form.querySelector("button[type=submit]"); btn.disabled=true;
   form.querySelector(".set-msg").textContent="Saving\u2026";
+  let saved=false;
   try{
     const r=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({revision:SETTINGS.revision,settings:groupFormValues(form)})});
     const data=await r.json().catch(()=>({}));
     if(!r.ok){
-      groupsMsg={text:(r.status===409?"Someone else changed settings \u2014 reloaded. ":"")+(data.error||"HTTP "+r.status),tone:"bad"};
-      if(r.status===409) await loadSettings();
+      groupsMsg={text:(r.status===409?"Someone else changed settings meanwhile; Save again to apply yours. ":"")+(data.error||"HTTP "+r.status),tone:"bad"};
+      if(r.status===409) await reloadSettingsValues();
     }else{
+      saved=true;
       SETTINGS={settings:data.settings,defaults:data.defaults,revision:data.revision,limits:data.limits,
         group_limits:data.group_limits,status:data.status};
       BOOT.settings=SETTINGS;
@@ -8761,7 +8987,20 @@ async function saveGroupSettings(form){
       applyLiveSettings();
     }
   }catch(error){ groupsMsg={text:"Save failed: "+error.message,tone:"bad"}; }
-  renderGroupSettings(); renderRoutineSettings();
+  // Only a saved form is drawn again; a failed one keeps what was typed, the other is untouched.
+  if(saved) renderGroupSettings(); else settingsFormMessage(form,groupsMsg);
+}
+function settingsFormMessage(form,message){
+  const box=form.querySelector(".set-msg");
+  box.textContent=message.text; box.className="set-msg "+message.tone;
+  form.querySelector("button[type=submit]").disabled=false;
+}
+// Someone else saved first: take their values and revision, so a second Save applies this
+// form on purpose, without redrawing the forms being edited.
+async function reloadSettingsValues(){
+  const r=await fetch("/api/settings",{cache:"no-store"});
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  SETTINGS=await r.json(); BOOT.settings=SETTINGS;
 }
 const ROUTINE_NUMBERS=[
   ["snapshot_keep","Daily DB snapshots kept","days"],
@@ -8843,14 +9082,16 @@ async function saveRoutineSettings(form){
   const btn=form.querySelector("button[type=submit]"); btn.disabled=true;
   settingsMsg={text:"Saving…",tone:""};
   form.querySelector(".set-msg").textContent=settingsMsg.text;
+  let saved=false;
   try{
     const r=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({revision:SETTINGS.revision,settings:{routine:routineFormValues(form)}})});
     const data=await r.json().catch(()=>({}));
     if(!r.ok){
-      settingsMsg={text:(r.status===409?"Someone else changed settings — reloaded. ":"")+(data.error||"HTTP "+r.status),tone:"bad"};
-      if(r.status===409) await loadSettings();
+      settingsMsg={text:(r.status===409?"Someone else changed settings meanwhile; Save again to apply yours. ":"")+(data.error||"HTTP "+r.status),tone:"bad"};
+      if(r.status===409) await reloadSettingsValues();
     }else{
+      saved=true;
       SETTINGS={settings:data.settings,defaults:data.defaults,revision:data.revision,limits:data.limits,
         group_limits:data.group_limits,status:data.status};
       BOOT.settings=SETTINGS;
@@ -8858,7 +9099,8 @@ async function saveRoutineSettings(form){
       if(typeof renderBrief==="function") renderBrief();
     }
   }catch(error){ settingsMsg={text:"Save failed: "+error.message,tone:"bad"}; }
-  renderRoutineSettings(); renderSettingsStatus();
+  if(saved) renderRoutineSettings(); else settingsFormMessage(form,settingsMsg);
+  renderSettingsStatus();
 }
 function renderSettingsStatus(){
   const box=document.getElementById("set-status"); if(!box) return;
@@ -9021,7 +9263,7 @@ function goItem(kind,id){
     }
     document.getElementById("q").value=id; render();
     const tr=document.querySelector(`#body tr.task[data-id="${CSS.escape(id)}"]`);
-    if(tr){ tr.click(); tr.scrollIntoView({block:"center"}); }
+    if(tr){ if(!taskOpenRows.has(id)) tr.click(); tr.scrollIntoView({block:"center"}); }
     setHash("task/"+id); return;
   }
   if(kind==="pr"){
@@ -9032,6 +9274,9 @@ function goItem(kind,id){
       const openOnly=document.getElementById("pr-openonly");
       openOnly.checked=false; openOnly.closest(".chip").classList.remove("on");
     }
+    // No other filter may hide the linked feature.
+    PR_FILTERS.q=""; document.getElementById("pr-q").value="";
+    ["feature","priority","pldm","repo","prStatus"].forEach(k=>PR_FILTERS[k].clear());
     selectSection("prs");
     setPrCollapsed(id,false);
     const tr=document.querySelector('tr.prf-row[data-fid="'+CSS.escape(String(id))+'"]');

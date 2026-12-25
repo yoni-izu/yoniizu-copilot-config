@@ -28,8 +28,11 @@
 
   function esc(s){ return String(s??"").replace(/[&<>"]/g, m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[m])); }
   function fmtDate(s){ return window.PortalDates.display(s); }
+  // A stored ISO date is shown as dd/mm/yyyy; text still being typed is kept as it is, so a
+  // redraw never blanks a field whose value would then be read back as "no date".
   function dateInput(name,value,attributes=""){
-    return `<input type="text" ${name?`name="${esc(name)}"`:""} data-date-field inputmode="numeric" autocomplete="off" placeholder="dd/mm/yyyy" pattern="[0-9]{2}/[0-9]{2}/[0-9]{4}" title="Enter date as dd/mm/yyyy" value="${esc(window.PortalDates.input(value))}" ${attributes}>`;
+    const text=String(value??"").trim(), shown=window.PortalDates.input(text)||(/^\d{4}-\d{2}-\d{2}/.test(text)?"":text);
+    return `<input type="text" ${name?`name="${esc(name)}"`:""} data-date-field inputmode="numeric" autocomplete="off" placeholder="dd/mm/yyyy" pattern="[0-9]{2}/[0-9]{2}/[0-9]{4}" title="Enter date as dd/mm/yyyy" value="${esc(shown)}" ${attributes}>`;
   }
   function normalizedDateFormData(form){
     const data=new FormData(form);
@@ -911,7 +914,14 @@
     ooPoll(ai.run, ()=>oo.review===review&&ai.state==="running", run=>ooAiDone(review, run));
   }
   async function ooPropose(){
+    if(oo.proposing) return;                 // a second click must not pay for a second AI pass
+    oo.proposing=true;
+    try{ await ooProposeOnce(); }finally{ oo.proposing=false; }
+  }
+  async function ooProposeOnce(){
     const live=oo.live;
+    // Back from the notes with nothing changed there: the review as it was left.
+    const kept=oo.keptReview;
     if(!await ooSave(false, live)) throw new Error("Save the notes first: "+live.status);
     // An AI pass over the same notes is not paid for twice.
     let ai=oo.ai&&oo.ai.id===live.id&&oo.ai.hash===live.hash&&["running","done"].includes(oo.ai.state)?oo.ai:null;
@@ -924,8 +934,14 @@
       }catch(err){ Object.assign(ai, {failed:true, note:err.message}); }
     }
     oo.ai=ai;
+    if(kept&&kept.id===live.id&&kept.notes===live.text&&kept.ai===ai){
+      oo.review=kept; oo.keptReview=null; oo.pane="review";
+      render();
+      if(ai.state==="running") ooAiWatch(kept);
+      return;
+    }
     const proposal=(await mutate("one-on-one-propose", {id:live.id})).entity;
-    const review=oo.review={id:live.id, hash:proposal.notes_hash, recap:proposal.recap, edited:false, pending:false,
+    const review=oo.review={id:live.id, notes:live.text, hash:proposal.notes_hash, recap:proposal.recap, edited:false, pending:false,
       withheld:0, proposals:proposal.proposals.map(p=>({...p, accept:!p.exists})), updates:[], discussed:[], ai};
     oo.pane="review";
     if(ai.state==="done") await ooMerge(review);
@@ -1229,7 +1245,7 @@
       row[field]=["accept","private"].includes(field)?!!input.checked:input.value;
     });
     el.querySelectorAll("[data-oo-recap]").forEach(area=>area.oninput=()=>{ review.recap=area.value; review.edited=true; });
-    byId("oo-back", ()=>{ oo.review=null; oo.pane="live"; render(); });
+    byId("oo-back", ()=>{ oo.keptReview=oo.review; oo.review=null; oo.pane="live"; render(); });
     byId("oo-rebuild", async()=>{
       if(review.edited&&!confirm("Replace the edited recap with a rebuilt one?")) return;
       await ooRebuild(review);
@@ -1330,8 +1346,11 @@
     if(version!==requestVersion) return false;
     if(!res.ok) throw new Error(body.error || "Failed to load Team data");
     if(body.audience!==audience) throw new Error("Team audience mismatch");
+    // Same view, newer data: an open edit stays; ticks are dropped, their rows may be gone.
+    const editing=TEAM.audience===body.audience?inlineEdit:null;
     TEAM = body;
     resetSelection();
+    inlineEdit=editing;
     if(audience==="shared") sharedTeam = body;
     return true;
   }
@@ -1348,10 +1367,6 @@
     const body = await res.json();
     if(!res.ok) throw new Error(body.error || "Save failed");
     return body.result;
-  }
-  function parseMmDd(s){
-    const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec((s||"").trim());
-    return m ? `${m[3]}-${m[2]}-${m[1]}` : s;
   }
   function visibilitySelect(name, value="private", label="Visibility"){
     return `<label>${label}<select name="${name}"><option value="private" ${value==="private"?"selected":""}>Private</option><option value="shared" ${value==="shared"?"selected":""}>Presentation</option></select></label>`;
@@ -1388,9 +1403,14 @@
       <span class="ws-modal-msg" role="alert"></span><button type="button" class="team-cancel">Cancel</button><button type="submit" class="primary">Save</button></div></form>`;
     const form = overlay.querySelector("form");
     const close = ()=>{ overlay.remove(); previous?.focus(); };
+    let initial="";
+    const typed=()=>JSON.stringify([...form.querySelectorAll("input,textarea,select")].map(x=>["checkbox","radio"].includes(x.type)?x.checked:x.value));
     overlay.querySelector(".team-cancel").onclick = close;
     overlay.addEventListener("keydown", e=>{
-      if(e.key==="Escape"){ e.preventDefault(); close(); }
+      if(e.key==="Escape"){
+        e.preventDefault();
+        if(typed()===initial||confirm("Close and discard what you typed?")) close();
+      }
       if(e.key==="Tab"){
         const nodes=[...overlay.querySelectorAll("button,input,select,textarea")].filter(x=>!x.disabled);
         const first=nodes[0], last=nodes[nodes.length-1];
@@ -1413,6 +1433,7 @@
     };
     document.body.append(overlay);
     setup(form);
+    initial=typed();
     form.querySelector("input,textarea,select")?.focus();
     return overlay;
   }
@@ -1832,6 +1853,7 @@
     if(!entry?.record_id) return;
     const f=entry.fields||{};
     const owner=memberByKey(entry.member_key||view.member)?.display_name||"Team lead";
+    let created="";                          // a retry after a failed link must not add a second row
     formDialog("Promote roadblock to RAID", `
       <label>Title<input name="title" required value="${esc(f.blocker||entry.body||"")}"></label>
       <div class="ws-modal-row"><label>FW owner<input name="fw_owner" required value="${esc(owner)}"></label>
@@ -1842,10 +1864,14 @@
       <p class="cap">Creates a RAID issue and links it to this roadblock.</p>`, async data=>{
         if(!isPrivate()) throw new Error("Enable private mode to edit team records.");
         const payload={type:"issue",...Object.fromEntries(data)};
-        const res=await fetch("/api/raid-new",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
-        const body=await res.json();
-        if(!res.ok||body.error) throw new Error(body.error||"RAID create failed");
-        await mutate("roadblock-raid-link",{roadblock_id:entry.record_id,raid_id:body.id});
+        if(!created){
+          const res=await fetch("/api/raid-new",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+          const body=await res.json();
+          if(!res.ok||body.error) throw new Error(body.error||"RAID create failed");
+          created=body.id;
+        }
+        try{ await mutate("roadblock-raid-link",{roadblock_id:entry.record_id,raid_id:created}); }
+        catch(err){ throw new Error(`RAID ${created} was created, but linking it failed: ${err.message}. Save retries the link only.`); }
       });
   }
   function editFocus(member){
@@ -2153,13 +2179,23 @@
     applyTableStandards();
     ooRestoreFocus(el, keep);
   }
+  // The page, an open notepad included, stays as it was; the banner offers another try.
+  function refreshFailed(message){
+    const el=root(); if(!el) return;
+    el.querySelector(".team-refresh-failed")?.remove();
+    const bar=document.createElement("div");
+    bar.className="oo-bar bad team-refresh-failed"; bar.setAttribute("role","alert");
+    bar.innerHTML=`Team refresh failed: ${esc(message)} <button type="button" class="btn">Retry</button>`;
+    bar.querySelector("button").onclick=()=>refresh();
+    el.prepend(bar);
+  }
   async function refresh(){
     try{
       const loaded=await fetchTeam();
       if(loaded) render();
       return loaded;
     }catch(err){
-      const el = root(); if(el) el.innerHTML = `<div class="empty">Team refresh failed: ${esc(err.message)}</div>`;
+      refreshFailed(err.message);
       return false;
     }
   }

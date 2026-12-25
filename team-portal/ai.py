@@ -188,6 +188,23 @@ class Store:
                 break
         return out
 
+    def settle_interrupted(self) -> int:
+        """Close the runs a portal stop cut off, which nothing will ever finish."""
+        if not self.runs.is_dir():
+            return 0
+        settled = 0
+        for path in self.runs.glob("ai-*.json"):
+            try:
+                run = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if run.get("status") == "running":
+                run.update(status="error", finished=now_iso(),
+                           error="Interrupted by a portal restart; run it again.")
+                self.save(run)
+                settled += 1
+        return settled
+
     def drop_field(self, field: str, **match) -> int:
         """Remove ``field`` from every run whose fields equal ``match``; returns how many."""
         if not self.runs.is_dir() or any(value is None for value in match.values()):

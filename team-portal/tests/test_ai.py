@@ -94,6 +94,14 @@ class StoreTests(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.store = ai.Store(Path(d.name))
 
+    def test_runs_cut_off_by_a_restart_are_closed(self):
+        self.store.save({"id": "ai-" + "a" * 32, "status": "running"})
+        self.store.save({"id": "ai-" + "b" * 32, "status": "done"})
+        self.assertEqual(self.store.settle_interrupted(), 1)
+        states = {path.stem[3]: json.loads(path.read_text()) for path in self.store.runs.glob("*.json")}
+        self.assertEqual((states["a"]["status"], states["b"]["status"]), ("error", "done"))
+        self.assertIn("restart", states["a"]["error"])
+
     def test_cap(self):
         self.store.reserve(2)
         self.store.reserve(2)

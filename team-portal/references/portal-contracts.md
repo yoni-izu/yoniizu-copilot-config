@@ -706,10 +706,12 @@ review report was written, as a link to it (`/review-drafts/<task>/<draft>`, ser
 export shows the day as text), a **pass N** badge from the second [review pass](#review-passes) on
 (tooltip: which pass of how many, its kind and why it ran) and, when the report has a findings
 file, the finding counts per severity; a review without a report shows `—`. It sorts by when the
-report was written. **Verdict** shows what the newest pass recommends (one badge per distinct
-verdict of its PRs) and below it what GitHub got: `✓ posted …` when that pass was posted,
-`on GitHub: … · pass N` when only an earlier pass was posted (the newest still waits), else
-*not posted*. It sorts by severity (request-changes, comment, approve, none); a review without a
+report was written. **Verdict** of a review with one PR shows what the newest pass recommends
+and below it what GitHub got: `✓ posted …` when that pass was posted, `on GitHub: … · pass N`
+when only an earlier pass was posted (the newest still waits), else *not posted*. A review with
+several PRs shows one line per PR, in the order of the **PRs** column: the PR, the verdict of the
+newest pass that covered that PR, and what GitHub got for it. A PR no pass has covered reads
+*not reviewed*, never the verdict of its siblings. The expanded detail repeats it per PR. It sorts by severity (request-changes, comment, approve, none); a review without a
 findings file shows `—`. **Added** is the day the review record was created and sorts by date;
 **Age** is the days since then. **Impact** is the review's own assessment of how much the
 change can affect overall project functionality: a score 1-5 (None, Low, Moderate, High, Critical)
@@ -868,6 +870,41 @@ standard** — see *Filters are always multi-select* under the styling rules. In
 **Refresh** is scoped only when exactly one target is ticked; with several it probes the whole
 fleet. Switching
 sections never loses the other section's filter state.
+
+### Failures by cause
+
+Failed actions with the same cause are one row in the Actions list, *1 cause, N failures* with
+what it blocks; clicking it lists them. Two failures share a cause when their messages are equal
+apart from paths, task, workspace and commit names and numbers (`actionCause` in `portal.js`,
+`failure_lines` in `routine.py` for the morning brief). A pop-up whose cause is still on screen
+raises that card's count instead of adding a card.
+
+### Dialogs, saves and Settings groups
+
+New overlay dialogs use `dialogShell(overlay, {busy, keepsText})`: Escape and a click that began on
+the backdrop close it (asking first when something was typed), Tab stays inside, focus returns.
+New JSON saves use `postJson(path, body)`, which throws the server's reason. Settings fields
+listed in `SETTING_ADVANCED` are folded under **Advanced** in their group, with the number that
+differ from the default; a save opens a folded section that holds an invalid value.
+
+### Page load, caching and writes
+
+`/` embeds every section's data and is never cached, so the page does not fetch it again at
+start (only the settings status). Text responses over 2 KB are gzip-packed for clients that
+accept it. An asset URL with the current `?v=` stamp (newest mtime of any asset) is kept by the
+browser for good; any other asset URL is revalidated. `GET /api/actions` lists actions without
+their `result`; `GET /api/align/<id>` includes it.
+
+Every POST passes one check first (`_foreign`): a `Host` that is not localhost, an `Origin` that
+is not the portal's own, or a cross-site `Sec-Fetch-Site` answers 403. A request without these
+headers (the routine, automations, `curl`) passes; routes that need more check it themselves.
+
+### Unsaved text and live updates
+
+A live update never redraws an editor that holds unsaved text. The new data is kept, the
+section shows *update waiting*, and it is drawn once the editor is saved, closed or
+emptied of changes. Saves send only the fields that changed. A failed Settings save keeps
+the form; a 409 reloads the stored values around it.
 
 ### Overview section (morning brief + live pulse)
 
@@ -1264,7 +1301,7 @@ navigation badge continues to count confirmed running delegated jobs; the separa
   re-probed and the row shows `cancelled`. A newer run in the slot (pid mismatch)
   is refused. Containers the job started may outlive it.
 - **Shared job records** (`~/.jobs/<id>/`, spec in [`lib/jobs.md`](../../lib/jobs.md)) share the
-  table through one adapter, [`jobs_view.py`](../jobs_view.py) (`pilot_view.py` is a legacy alias).
+  table through one adapter, [`jobs_view.py`](../jobs_view.py).
   vm-delegate lists runners `mctl` and `flash` (its rows gain `source` `delegated` / `flash` and
   `runner_name`); [`pilot_jobs.py`](../../skills/machine-pilot/scripts/pilot_jobs.py) owns every
   other runner (`pilot`, ad-hoc `job run --runner NAME`) plus the dirs left on BMCs by the retired
@@ -1583,6 +1620,9 @@ a diff, patch or review thread):
    `auto_skip_bases`, and a feature that is not tracked yet whose PRs were all opened
    more than `auto_max_age_days` ago. They get no row; the result line counts them
    ("N opened more than 30 days ago left out · N on a1_power_on_branch left out").
+   The order is `review_auto.order`: reviews with feedback waiting, then features never
+   reviewed, then re-reviews; within each group the repos take turns, so one busy repo
+   cannot use up the daily limit. The result line counts the features never reviewed.
 4. *Pending* (`review_auto.pending`), per feature: skipped silently when the review is
    closed, already queued or running, or its heads were all reviewed and nothing that
    Settings count happened since; skipped when new commits arrived and `auto_rereview` is
@@ -1609,6 +1649,13 @@ a diff, patch or review thread):
    recorded `skipped` ("... review it through Neo").
 7. *Track* through `tm.ensure_feature_review` (one code-review record per feature,
    `source: auto-hsi`, with `related_prs`), then queue the review as below.
+
+**Outage.** A review that never ran does not use up an attempt: `tm.set_auto_review(...,
+refund="busy"|"environment")` takes the attempt back (the workspace was taken, or its sync or
+checkout failed). When the last two automatic reviews in a row failed on their environment
+(`review_auto.outage`, `OUTAGE_AFTER`), one *Automatic reviews are down* notification is sent,
+the scan result is an error that names the cause, and each scan queues a single review as a
+probe instead of the usual number. The first review that gets past its checkout ends the outage.
 
 Scan rows read *queued*, *would review* (dry run), *waiting*, *later*, *skipped*,
 *blocked* or *error*. A dry run changes nothing: no review is tracked, no workspace is
@@ -1797,6 +1844,15 @@ reason it is listed. Manual workspace assignment never starts a review.
 The count line of the section adds "automatic reviews today: 2.1M tokens" ("… of 20.0M
 tokens" with a budget per day) once a run was recorded today.
 
+#### Several reviews at once and the outage line
+
+Open reviews have a tick box in the ID column. **Mark handled** and **Review again…** act on the
+ticked ones, one request each; a refused one stays ticked with its reason. A filter change drops
+hidden rows from the selection. **Review again…** asks first. When every review workspace is
+promised to a queued review, a review asked for by hand queues behind the shortest line; a
+scheduled scan waits instead. While automatic reviews are down (`review_auto.outage`; same rule
+in `reviewOutage`), a line above the table names the count, the start and the cause.
+
 #### Taking a review on by hand
 
 Every open review can be reviewed by hand, whatever its automatic review did (never
@@ -1811,6 +1867,8 @@ The expanded detail carries a **Manual review** line above the automatic one:
   and its PR branches are checked out by the
   [manual-review alignment](#manual-review-alignment-on-workspace-assignment). No AI
   runs and nothing is posted. The button is disabled while no such workspace is free.
+  Each branch ends at the PR's exact current commit, also when its author rebased it. A local
+  branch with commits that were never on GitHub is not moved; the job names it instead.
 - **Held by hand:** the workspace and **Free workspace**, the same guarded free as in
   Workspaces. The collapsed row shows a `⌂ <workspace>` marker.
 - **Held by its own automatic review:** the workspace, "held by the automatic review",
