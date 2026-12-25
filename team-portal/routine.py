@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -32,13 +33,18 @@ PORTAL_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PORTAL_ROOT.parent / "lib"))
 sys.path.insert(0, str(PORTAL_ROOT))
 from private_paths import private_root  # noqa: E402
+import automations  # noqa: E402
 import maintenance  # noqa: E402
 import portal_settings  # noqa: E402
 
 STATE_DIR = private_root() / "team-portal" / "state"
 BRIEF_PATH = STATE_DIR / "morning-brief.json"
 SNAPSHOT_DIR = STATE_DIR / "backups" / "daily"
-PORTAL_DBS = ("action-queue.db", "portal-maintenance.db")
+PORTAL_DBS = ("action-queue.db", "portal-maintenance.db", "automations.db")
+# The owners' stores worth a daily copy. delegation.db is left out: it is large, and
+# every row in it can be observed again.
+OWNER_DBS = ("tasks.db", "team.db", "bugs.db", "raid.db", "workspaces.db", "prs.db",
+             "pldm.db", "pr_failures.db")
 OWNER_DB_DIR = Path(os.environ.get("ROUTINE_OWNER_DB_DIR", "~/tasks")).expanduser()
 TM = PORTAL_ROOT.parent / "skills" / "task-manager" / "tm.py"
 REVIEW_LEARN = PORTAL_ROOT.parent / "skills" / "pr-review" / "scripts" / "review_learn.py"
@@ -98,7 +104,7 @@ def wait_job(job_id: str, timeout: float = JOB_TIMEOUT, poll: float = 3.0) -> di
     deadline = time.monotonic() + timeout
     while True:
         job = api("GET", f"/api/align/{job_id}")
-        if job.get("status") in ("done", "error", "approval_required"):
+        if job.get("status") in ("done", "error", "approval_required", "cancelled"):
             return job
         if time.monotonic() > deadline:
             raise RuntimeError(f"action {job_id} still {job.get('status')} after {int(timeout)}s")
@@ -153,7 +159,10 @@ class Routine:
 
     # 1. health ------------------------------------------------------------
     def health(self) -> str:
+        down = self.outages()
         if healthy():
+            if down:
+                raise StepWarning(f"portal healthy now; it was down {down}")
             return "portal healthy"
         if not self.cfg["auto_restart"]:
             raise RuntimeError("portal unhealthy; automatic restart is off in Settings")
@@ -169,6 +178,44 @@ class Routine:
                 raise StepWarning("portal was unhealthy; restarted and healthy again")
         raise RuntimeError("portal unhealthy after automatic restart")
 
+    def outages(self) -> str:
+        """The portal's downtimes since the last brief, as seen by the minute tick."""
+        since = self.since()
+        found = [o for o in automations.portal_outages()
+                 if (o.get("until") or "9999") > iso(since.astimezone())]
+        if not found:
+            return ""
+        spans = [f"{o['since'][:16].replace('T', ' ')} to "
+                 f"{(o.get('until') or 'now')[:16].replace('T', ' ')}" for o in found]
+        self.section("outage", "Portal downtime", "warn",
+                     f"The portal did not answer {len(found)} time(s) since the last brief.",
+                     [{"text": span} for span in spans])
+        return "; ".join(spans)
+
+    def since(self) -> datetime:
+        """When the last brief ran (a weekend skips days), at most a week ago."""
+        try:
+            last = datetime.fromisoformat(json.loads(
+                BRIEF_PATH.read_text(encoding="utf-8"))["generated_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            last = self.now - timedelta(days=1)
+        return max(min(last, self.now - timedelta(hours=1)), self.now - timedelta(days=7))
+
+    def automations(self) -> str:
+        """Automation runs that did not pass since the last brief."""
+        since = self.since().timestamp()
+        recent = [r for r in automations.runs(limit=500) if (r["started_ts"] or 0) >= since]
+        names = {a["id"]: a["name"] for a in automations.list_all()}
+        bad = [r for r in recent if r["status"] in ("failed", "died")]
+        if bad:
+            self.section("automations", "Automations", "bad",
+                         f"{len(bad)} of {len(recent)} run(s) failed since the last brief.",
+                         [{"text": f"{names.get(r['automation_id'], r['automation_id'])}: {r['status']}"
+                                   f" at {datetime.fromtimestamp(r['started_ts']):%d/%m %H:%M}",
+                           "link": {"k": "section", "id": "automations"}} for r in bad])
+            raise StepWarning(f"{len(bad)} of {len(recent)} run(s) failed")
+        return f"{len(recent)} run(s), none failed"
+
     # 2. action queue ------------------------------------------------------
     def queue(self) -> str:
         actions = api("GET", "/api/actions").get("actions") or []
@@ -181,8 +228,10 @@ class Routine:
         approvals = [a for a in actions if a.get("status") == "approval_required"]
         stuck = [a for a in actions if a.get("status") == "running"
                  and (a.get("started") or "9999") < iso(self.now - timedelta(hours=6))]
-        items = [{"text": f"{a.get('kind')} {a.get('slot') or ''}: {a.get('message') or 'failed'}"[:200],
-                  "link": {"k": "section", "id": "work"}} for a in failed + approvals + stuck]
+        items = [{"text": text[:200], "link": {"k": "section", "id": "work"}} for text in
+                 failure_lines(failed)
+                 + [f"{a.get('kind')} {a.get('slot') or ''}: {a.get('message') or a.get('status')}"
+                    for a in approvals + stuck]]
         tone = "bad" if stuck else "warn" if failed or approvals else "ok"
         summary = (f"{len(actions)} stored action(s); {len(failed)} failed in 24 h, "
                    f"{len(approvals)} awaiting approval, {len(stuck)} running > 6 h")
@@ -502,6 +551,7 @@ class Routine:
     def daily(self) -> dict:
         self.run_step("health", "Health", self.health)
         self.run_step("queue", "Action queue", self.queue)
+        self.run_step("automations", "Automations", self.automations)
         self.run_step("integrity", "Integrity", self.integrity)
         portal_up = self.steps[0]["status"] != "failed"
         for ident, label, fn in (("reviews", "Reviews", self.reviews),
@@ -565,15 +615,16 @@ def find_node() -> str | None:
 
 
 def snapshot_portal_dbs(day: str, keep: int = 14) -> str:
-    """Consistent sqlite backups of the portal-owned DBs; rotate to ``keep`` days.
+    """Consistent sqlite backups of the portal's and the owners' DBs; rotate to ``keep`` days.
 
     Only ``backups/daily/`` is rotated; cutover/migration backups are untouched.
     """
     target = SNAPSHOT_DIR / day
     target.mkdir(parents=True, exist_ok=True)
     copied = 0
-    for name in PORTAL_DBS:
-        source_path = STATE_DIR / name
+    for source_path in ([STATE_DIR / name for name in PORTAL_DBS]
+                        + [OWNER_DB_DIR / name for name in OWNER_DBS]):
+        name = source_path.name
         if not source_path.is_file():
             continue
         source = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True, timeout=30)
@@ -583,11 +634,26 @@ def snapshot_portal_dbs(day: str, keep: int = 14) -> str:
         finally:
             dest.close()
             source.close()
+        (target / name).chmod(0o600)
         copied += 1
     days = sorted(p for p in SNAPSHOT_DIR.iterdir() if p.is_dir() and len(p.name) == 10)
     for old in days[:-keep] if keep > 0 else []:
         shutil.rmtree(old)
-    return f"{copied} portal DB snapshot(s) in backups/daily/{day} (keeping {keep})"
+    return f"{copied} database snapshot(s) in backups/daily/{day} (keeping {keep})"
+
+
+def failure_lines(failed: list[dict]) -> list[str]:
+    """One line per cause, not per failed action (same rule as actionCause in portal.js)."""
+    causes: dict[str, list[dict]] = {}
+    for action in failed:
+        text = re.sub(r"\S*/(\S+)", r"\1", str(action.get("message") or "failed"))
+        causes.setdefault(re.sub(r"\b(T-\d+|\w+_\d+|[0-9a-f]{7,40}|\d+)\b", "#", text), []).append(action)
+    lines = []
+    for group in causes.values():
+        first = group[0]
+        text = f"{first.get('kind')} {first.get('slot') or ''}: {first.get('message') or 'failed'}"
+        lines.append(f"{len(group)} failures, 1 cause: {text}" if len(group) > 1 else text)
+    return lines
 
 
 def write_brief(brief: dict) -> None:

@@ -18,6 +18,10 @@ NOW = datetime(2026, 11, 12, 8, 0, tzinfo=timezone.utc)
 
 class RoutineTests(unittest.TestCase):
     def setUp(self):
+        for name in ("portal_outages", "runs", "list_all"):     # never the live history
+            quiet = patch.object(routine.automations, name, return_value=[])
+            quiet.start()
+            self.addCleanup(quiet.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -50,6 +54,40 @@ class RoutineTests(unittest.TestCase):
         self.assertEqual([s["status"] for s in r.steps], ["ok", "failed", "warn"])
         self.assertIn("boom", r.steps[1]["summary"])
         self.assertEqual(r.brief()["run"]["status"], "failed")
+
+    def test_downtime_and_failed_automations_reach_the_brief(self):
+        r = routine.Routine(NOW)
+        down = [{"since": "2026-11-11T21:00:00+00:00", "until": "2026-11-12T06:00:00+00:00"},
+                {"since": "2026-11-01T21:00:00+00:00", "until": "2026-11-01T22:00:00+00:00"}]
+        stamp = NOW.timestamp()
+        runs = [{"automation_id": "A-1", "status": "failed", "started_ts": stamp - 60},
+                {"automation_id": "A-1", "status": "passed", "started_ts": stamp - 120},
+                {"automation_id": "A-1", "status": "died", "started_ts": stamp - 5 * 86400}]
+        with patch.object(routine, "healthy", return_value=True), \
+                patch.object(routine.automations, "portal_outages", return_value=down), \
+                patch.object(routine.automations, "runs", return_value=runs), \
+                patch.object(routine.automations, "list_all",
+                             return_value=[{"id": "A-1", "name": "Reviews"}]):
+            r.run_step("health", "Health", r.health)
+            r.run_step("automations", "Automations", r.automations)
+        self.assertEqual([s["status"] for s in r.steps], ["warn", "warn"])
+        self.assertEqual(len(r.sections[0]["items"]), 1)
+        self.assertIn("1 of 2 run(s) failed", r.sections[1]["summary"])
+        self.assertIn("Reviews: failed", r.sections[1]["items"][0]["text"])
+
+    def test_failures_are_listed_by_cause(self):
+        failed = [{"kind": "auto-review", "slot": f"Review T-28{n}",
+                   "message": f"sync of review_0{n} failed: not declared: /home/x/review_0{n}/fw/zstd"}
+                  for n in (1, 2, 3)] + [{"kind": "pr-scan", "message": "GitHub said 502"}]
+        lines = routine.failure_lines(failed)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("3 failures, 1 cause: auto-review Review T-281"))
+        self.assertEqual(lines[1], "pr-scan : GitHub said 502")
+
+    def test_the_owners_stores_are_copied_too(self):
+        text = routine.snapshot_portal_dbs("2026-11-12")
+        self.assertTrue((self.state / "backups/daily/2026-11-12/tasks.db").is_file())
+        self.assertIn("4 database snapshot(s)", text)
 
     def test_brief_shape_and_section_order(self):
         r = routine.Routine(NOW)
@@ -157,7 +195,7 @@ class RoutineTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_integrity_checks_portal_and_owner_dbs_read_only(self):
-        self.assertEqual(routine.Routine(NOW).integrity(), "3 database(s) ok")
+        self.assertEqual(routine.Routine(NOW).integrity(), "4 database(s) ok")
         (self.root / "tasks" / "broken.db").write_bytes(b"not a database" * 100)
         r = routine.Routine(NOW)
         with self.assertRaisesRegex(RuntimeError, "broken.db"):

@@ -48,6 +48,7 @@ import subprocess
 import sys
 import time
 from typing import Any
+import urllib.request
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lib"))
@@ -632,6 +633,48 @@ def _settings() -> dict:
         return {}
 
 
+def portal_outages() -> list[dict]:
+    """Recorded portal downtimes, oldest first: {since, until}; until is None while down."""
+    try:
+        found = json.loads((RUNS_DIR.parent / "portal-outages.json").read_text(encoding="utf-8"))
+        return found if isinstance(found, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def watch_portal(now: datetime, url: str | None = None) -> None:
+    """Record when the portal stops answering and when it is back. Never restarts it.
+
+    A downtime counts from the second minute without an answer, so an ordinary
+    restart leaves no trace.
+    """
+    url = url or os.environ.get("PORTAL_URL", "http://127.0.0.1:8787")
+    try:
+        with urllib.request.urlopen(url + "/health", timeout=5) as response:
+            up = response.status == 200
+    except (OSError, ValueError):
+        up = False
+    path = RUNS_DIR.parent / "portal-outages.json"
+    pending = RUNS_DIR.parent / "portal-down-since"
+    found = portal_outages()
+    before = json.dumps(found)
+    is_open = bool(found) and not found[-1].get("until")
+    if up:
+        pending.unlink(missing_ok=True)
+        if is_open:
+            found[-1]["until"] = _iso(now)
+    elif not is_open:
+        if pending.exists():
+            found.append({"since": pending.read_text(encoding="utf-8").strip(), "until": None})
+            pending.unlink()
+        else:
+            pending.write_text(_iso(now), encoding="utf-8")
+    if json.dumps(found) != before:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(found[-100:], indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+
+
 def tick(now: datetime | None = None, settings: dict | None = None) -> dict:
     """One scheduler pass. Safe to call every minute; serialised by a file lock."""
     now = now or now_local()
@@ -778,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "tick":
         now = datetime.fromisoformat(args.now).astimezone() if args.now else None
+        watch_portal(now or now_local())
         out = tick(now)
         if out["launched"] or out["settled"] or out["pruned"] or any(
                 "reason" in s and s["reason"] != "another tick is running" and "id" in s
