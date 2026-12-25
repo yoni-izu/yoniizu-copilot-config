@@ -74,6 +74,21 @@ def merge(old, new, current, path=""):
     raise ValueError(f"concurrent delegation change at {path}; reload and retry")
 
 
+def changes(old, new, path=""):
+    """{dotted path: new value} for every field that differs; None marks a removed one."""
+    out = {}
+    for key in sorted(old.keys() | new.keys(), key=str):
+        before, after = old.get(key, MISSING), new.get(key, MISSING)
+        if before == after:
+            continue
+        where = f"{path}.{key}" if path else str(key)
+        if isinstance(before, dict) and isinstance(after, dict):
+            out.update(changes(before, after, where))
+        else:
+            out[where] = None if after is MISSING else after
+    return out
+
+
 class Store:
     def __init__(self, path, joblog, jobstate, vmstate):
         self.path = Path(path)
@@ -86,9 +101,13 @@ class Store:
 
     @staticmethod
     def _put(c, name, value, action="observe"):
+        row = c.execute("SELECT payload FROM delegation_documents WHERE name=?", (name,)).fetchone()
         c.execute("INSERT OR REPLACE INTO delegation_documents(name,payload) VALUES(?,?)",
                   (name, json.dumps(value, ensure_ascii=False)))
-        audit(c, "observation", name, action, value)
+        # The history keeps what changed, not a full copy of the state per observation.
+        detail = changes(json.loads(row[0]), value) if row else value
+        if detail or not row:
+            audit(c, "observation", name, action, detail)
 
     def _prepare(self, c):
         row = c.execute("SELECT value FROM meta WHERE key='delegation_version'").fetchone()

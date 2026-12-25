@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import difflib
 from functools import wraps
 import hashlib
 import json
@@ -67,17 +68,36 @@ def snapshot() -> tuple[str, int, dict]:
         return row["text"], row["revision"], json.loads(row["cache"])
 
 
+def cache_changes(old: dict, new: dict) -> list[str]:
+    """The cache entries that differ, two levels deep (``features.12``)."""
+    out = []
+    for key in sorted(old.keys() | new.keys()):
+        before, after = old.get(key), new.get(key)
+        if before == after:
+            continue
+        if isinstance(before, dict) and isinstance(after, dict):
+            out += [f"{key}.{k}" for k in sorted(before.keys() | after.keys())
+                    if before.get(k) != after.get(k)]
+        else:
+            out.append(key)
+    return out
+
+
 def save(text: str, cache: dict | None = None, expected_revision: int | None = None,
          action="edit") -> int:
     with edit() as conn:
-        _, revision, previous = snapshot()
+        before, revision, previous = snapshot()
         if expected_revision is not None and expected_revision != revision:
             raise Conflict(f"PR revision conflict: expected {expected_revision}, current {revision}")
         conn.execute("UPDATE pr_document SET text=?,revision=?,cache=? WHERE id=1",
                      (text, revision + 1, json.dumps(previous if cache is None else cache,
                                                    ensure_ascii=False)))
-        audit(conn, "prs", "document", action, {"revision": revision + 1, "text": text,
-                                              "cache": previous if cache is None else cache})
+        # The history keeps what changed, not a full copy of the document per save.
+        detail = {"revision": revision + 1, "diff": "\n".join(difflib.unified_diff(
+            before.splitlines(), text.splitlines(), lineterm="", n=0))}
+        if cache is not None:
+            detail["cache_changed"] = cache_changes(previous, cache)
+        audit(conn, "prs", "document", action, detail)
         return revision + 1
 
 

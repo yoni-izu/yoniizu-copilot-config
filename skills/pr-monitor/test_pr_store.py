@@ -80,6 +80,18 @@ class PrTests(unittest.TestCase):
             self.assertEqual(row[0], LEGACY)
             self.assertEqual(json.loads(row[1]), CACHE)
 
+    def test_history_keeps_changes_not_full_copies(self):
+        self.migrate()
+        text, _, cache = db.snapshot()
+        db.save(text.replace("First **bold**", "Second **bold**"), dict(cache, last_scan="later"))
+        with db.edit() as conn:
+            detail = json.loads(conn.execute(
+                "SELECT detail FROM audit ORDER BY id DESC LIMIT 1").fetchone()[0])
+        self.assertIn("+- **Description:** Second", detail["diff"])
+        self.assertNotIn("Unknown introductory", detail["diff"])
+        self.assertEqual(detail["cache_changed"], ["last_scan"])
+        self.assertNotIn("text", detail)
+
     def test_partial_edit_notes_conflict_new_id_and_history(self):
         self.migrate()
         revision = db.snapshot()[1]

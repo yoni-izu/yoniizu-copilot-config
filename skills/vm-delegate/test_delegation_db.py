@@ -112,6 +112,23 @@ class DelegationTests(unittest.TestCase):
         self.state.write_text("corrupt after import")
         self.assertEqual(vd._read_state()["errors"]["vm"], "still offline")
 
+    def test_history_keeps_changes_not_full_copies(self):
+        state = vd._read_state()
+        state["jobs"] = {str(n): {"status": "running", "note": "x" * 200} for n in range(50)}
+        vd._write_state(state)
+        state = vd._read_state()
+        state["jobs"]["7"]["status"] = "passed"
+        del state["jobs"]["9"]
+        vd._write_state(state)
+        count = self.audit_count()
+        vd._write_state(vd._read_state())               # nothing changed: nothing recorded
+        self.assertEqual(self.audit_count(), count)
+        with sqlite3.connect(self.store.path) as c:
+            detail = json.loads(c.execute(
+                "SELECT detail FROM audit ORDER BY id DESC LIMIT 1").fetchone()[0])
+        self.assertEqual(detail, {"jobs.7.status": "passed", "jobs.9": None})
+        self.assertEqual(vd._read_state()["jobs"]["7"]["status"], "passed")
+
     def test_ingestion_dedup_rotation_and_conflicting_identity(self):
         first = self.dispatch()
         self.append(first, first)
