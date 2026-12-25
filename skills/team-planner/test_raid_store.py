@@ -105,6 +105,13 @@ class RaidTests(unittest.TestCase):
         db.export(output)
         self.assertEqual(output.read_bytes(), original)
 
+    def test_a_field_can_be_cleared_and_read_back_empty(self):
+        db.migrate(self.legacy)
+        self.assertTrue(rd.apply_edit("R-007", {"fw_owner": "", "due": ""})[0])
+        row = next(r for r in rd.parse() if r["id"] == "R-007")
+        self.assertEqual((row["owner"], row["due"], row["title"]), ("", "", "A link"))
+        self.assertIn("first bold", row["description"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,19 @@ from pathlib import Path
 import raid_store as db
 
 RAID = Path(os.path.expanduser("~/team-planner/raid.md"))
-TODAY = date.today().isoformat()
+
+def today_iso() -> str:
+    """Today's date, read at call time: the portal keeps this module loaded for days."""
+    return date.today().isoformat()
+
+
+def __getattr__(name: str) -> str:
+    """Keep ``module.TODAY`` for importers, always current."""
+    live = {"TODAY": today_iso}.get(name)
+    if live is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return live()
+
 
 TYPES = {"R": "Risk", "A": "Assumption", "I": "Issue", "D": "Dependency"}
 PREFIX = {v.lower(): k for k, v in TYPES.items()}
@@ -199,7 +211,7 @@ def apply_edit(rid: str, payload: dict) -> tuple[bool, str]:
 
 
 def close_row(rid: str, resolution: str) -> tuple[bool, str]:
-    return apply_edit(rid, {"status": f"**Closed {TODAY}** — {resolution}".rstrip(" —")})
+    return apply_edit(rid, {"status": f"**Closed {today_iso()}** — {resolution}".rstrip(" —")})
 
 
 def next_id(kind: str, rows: list[dict]) -> str:
@@ -274,7 +286,7 @@ def payload() -> dict:
             "open": len(open_rows),
             "closed": len(rows) - len(open_rows),
             "hot": len([r for r in open_rows if r["rag"] in ("red", "orange")]),
-            "overdue": len([r for r in open_rows if r["due"] and r["due"] < TODAY]),
+            "overdue": len([r for r in open_rows if r["due"] and r["due"] < today_iso()]),
         },
         "path": str(db.path()),
         "revision": db.snapshot()[1],
